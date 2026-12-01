@@ -1,5 +1,7 @@
 #!/bin/sh
 # Offline checks for the scripts, the test suites and the templates. Run from the repository root:  sh tools/check_scripts.sh
+# With --slow it also runs the Group Policy deployer's end-to-end simulation (tools/test_prereq_gpo_sim.ps1,
+# about 80 seconds more):  sh tools/check_scripts.sh --slow
 # Needs pwsh, python3 and bash. Touches no connector, domain controller or share: the scripts are parsed
 # and asked for -Help; the orchestrator is run only as '-ImportFleet <template> -DryRun' and inside
 # the test suites, which use temporary folders and stand-ins (for ssh, Windows, Group Policy, the
@@ -7,6 +9,13 @@
 # (The file name goes to pwsh in an environment variable. Text after -Command '...' would be executed.)
 set -u
 fail=0
+slow=0
+for a in "$@"; do
+  case "$a" in
+    --slow) slow=1 ;;
+    *) echo "unknown option: $a (the only option is --slow)"; exit 2 ;;
+  esac
+done
 for f in "FleetDeploy/Invoke-AccessConnectorUpgrade.ps1" "FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1" "Silent Install/Install-AccessConnector.ps1" Prerequisites/*.ps1; do
   # 1. parses, and uses nothing Windows PowerShell 5.1 lacks (connector-side scripts and the
   #    Prerequisites scripts; for these, also the code a single-quoted here-string carries, which
@@ -67,10 +76,14 @@ echo "versions: $v1 | $v2"; [ "$v1" = "$v2" ] || fail=1
 pwsh -NoLogo -NoProfile -Command '$null = Import-PowerShellDataFile -LiteralPath FleetDeploy/fleet.example.psd1; "example fleet file parses"' || fail=1
 # 4. the offline test suites: the spreadsheet import, discovery and end to end (ssh is replaced by
 #    a stand-in), then the Prerequisites scripts (stand-ins for Windows, Group Policy, the network
-#    and the installers); the macOS installer's suite runs on macOS only
+#    and the installers); the macOS installer's suite runs on macOS only, the deployer's simulation
+#    only with --slow
 for t in tools/test_fleet_import.ps1 tools/test_fleet_discover.ps1 tools/test_fleet_e2e.ps1 \
-         tools/test_prereq_openssh.ps1 tools/test_prereq_gpo_keys.ps1 tools/test_prereq_powershell7.sh tools/test_prereq_macos.sh; do
+         tools/test_prereq_openssh.ps1 tools/test_prereq_gpo_keys.ps1 tools/test_prereq_gpo_sim.ps1 \
+         tools/test_prereq_powershell7.sh tools/test_prereq_macos.sh; do
   case "$t" in
+    *_gpo_sim.ps1) [ "$slow" = "1" ] || { echo "tests: skipped (slow; use --slow)   $t"; continue; }
+                   r=$(pwsh -NoLogo -NoProfile -File "$t" 2>&1); rc=$? ;;
     *_macos.sh) [ "$(uname -s)" = "Darwin" ] || { echo "tests: skipped, macOS only   $t"; continue; }
                 r=$(/bin/bash "$t" 2>&1); rc=$? ;;
     *.sh) r=$(bash "$t" 2>&1); rc=$? ;;

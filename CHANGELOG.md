@@ -6,6 +6,7 @@ Versions are those of `Invoke-AccessConnectorUpgrade.ps1` and `Invoke-ConnectorU
 
 - **The offline checks run on GitHub on every push and pull request**, on Linux and macOS (`.github/workflows/checks.yml`), with a badge in the README. Linux has shellcheck, so `check_scripts.sh` ran it on the macOS installer for the first time.
 - **`install-powershell7-macos.sh` 2.1.1: shellcheck clean, no change to what it does.** Removed three names it never used (exit codes 3 and 5, a colour, and the variable of `--allow-plaintext-secrets`, which is still accepted and reported as ignored), and marked the deliberate match of a typed `~` for shellcheck (SC2088).
+- **The Group Policy deployer's 144-check offline simulation is in the repository (#4)** as `tools/test_prereq_gpo_sim.ps1`: `Deploy-OpenSSH-GPO.ps1` end to end against fake GroupPolicy and ActiveDirectory modules (the plan, the `YES` prompt, links, refusals, reruns, faults and their undo, the startup wrapper's fail-closed exit codes, the payload checks, the logs). It is self-contained (fake modules, keys and stand-in payloads made at run time) and takes about 80 seconds, so `tools/check_scripts.sh` runs it only with `--slow`; GitHub runs `--slow`. Offline only: it proves nothing on a real domain.
 
 ## 1.5.2 - 2026-11-24
 
