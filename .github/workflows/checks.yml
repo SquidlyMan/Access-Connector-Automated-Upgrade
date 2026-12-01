@@ -36,4 +36,5 @@ jobs:
       - name: Offline checks
         env:
           NO_COLOR: "1"
-        run: sh tools/check_scripts.sh
+        # --slow adds the Group Policy deployer's simulation (tools/test_prereq_gpo_sim.ps1, about 80 s)
+        run: sh tools/check_scripts.sh --slow
