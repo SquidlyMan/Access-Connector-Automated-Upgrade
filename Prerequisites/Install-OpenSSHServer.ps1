@@ -36,7 +36,7 @@ param(
 # were taken out; everything specific to a server is a parameter or is read from the server.
 
 $ErrorActionPreference = 'Stop'
-$script:Version   = '1.0.1'
+$script:Version   = '1.0.2'
 $script:UiWidth   = 78
 $script:Name      = 'Install-OpenSSHServer.ps1'
 $script:Started   = Get-Date
@@ -60,6 +60,7 @@ $script:Pending   = $false       # -WhatIf before OpenSSH Server is installed: l
 $script:HostKeysChanged = $false
 $script:ConfigChanged   = $false
 $script:ConfigBackup    = $null
+$script:ConfigAfterStart = $false   # no sshd_config_default: sshd_config is set right after sshd first starts
 $script:FinalConfig     = @()
 $script:ValidKeys = 0
 $script:KeyFileOk = $false
@@ -216,12 +217,12 @@ function Show-Help {
     Write-UiText 'Installs OpenSSH Server on a Windows server and makes it ready for key sign-in, the way the Access Connector tool signs in. sshd starts with Windows, your public keys are authorised for administrators, TCP 22 is limited to the networks you name, password sign-in is turned off once a valid key is in place, and the host key fingerprint is shown for you to check on your first connection.'
     Write-UiText 'Safe to run again: each step changes only what is not already right. Run it on the server, or on many servers at once from a Windows admin machine with Invoke-Command (see EXAMPLES).'
     Write-UiSection 'WHAT IT DOES, IN ORDER'
-    Write-UiItem '1.' 'Installs the OpenSSH.Server Windows capability when there is no sshd service, from Windows Update or WSUS, or from -Source. This can take several minutes, and on Windows 10 and 11 often much longer. The install adds rule OpenSSH-Server-In-TCP, which lets TCP 22 in from any address. With -AllowFrom that rule is limited to those networks at once, before sshd first starts; if it cannot be limited it is disabled until step 5, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom it stays open to any address, and the run warns.'
+    Write-UiItem '1.' 'Installs the OpenSSH.Server Windows capability when there is no sshd service, from Windows Update or WSUS, or from -Source. This can take several minutes, and on Windows 10 and 11 often much longer. The install adds rule OpenSSH-Server-In-TCP, which lets TCP 22 in from any address. With -AllowFrom that rule is limited to those networks at once, before sshd first starts; if it cannot be limited it is disabled until step 4, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom it stays open to any address, and the run warns.'
     Write-UiItem '2.' 'Checks the host keys. A key made by hand (ssh-keygen -A in an admin''s window) can carry an access entry for that admin which icacls /inheritance:r does not remove; sshd then refuses it and stops with "no hostkeys available". Such keys are reset to SYSTEM and Administrators only.'
-    Write-UiItem '3.' 'Sets the sshd service to start automatically and starts it. If it does not start and there are no host keys, they are made with ssh-keygen -A and the start is tried again.'
-    Write-UiItem '4.' 'Adds each key from -PublicKey and -PublicKeyFile that sshd does not yet read from C:\ProgramData\ssh\administrators_authorized_keys, the file OpenSSH reads for members of the local Administrators group, then limits that file to Administrators and SYSTEM: OpenSSH ignores it otherwise. A key counts as there only on a line sshd uses: not a # comment, and with nothing in front of it but options sshd accepts. A file saved as UTF-16 or with a byte-order mark, which sshd cannot read, is saved again as plain text; until it is, the keys sshd cannot read do not count.'
-    Write-UiItem '5.' 'With -AllowFrom, limits the OpenSSH-Server-In-TCP firewall rules to those networks, then reads back the rules Windows enforces. Windows lets a connection in when any enabled rule allows it, so a narrower rule added beside the original would limit nothing. A rule is limited before it is enabled: when none is enabled, OpenSSH-Server-In-TCP is enabled once it is limited, and a missing one is added already limited. Other enabled rules that let TCP 22 in from any address, whatever their name, are named. Without -AllowFrom no rule is added, enabled or changed: the run reads back which rules let TCP 22 in, and warns when none does.'
-    Write-UiItem '6.' 'In sshd_config, sets PubkeyAuthentication yes and, unless -KeepPasswordSignIn, turns password and keyboard-interactive sign-in off when that is safe (see IT DOES NOT LOCK YOU OUT). The new file is tested with sshd -t first and not used if it fails; the old one is kept as sshd_config.bak-<date>.'
+    Write-UiItem '3.' 'Adds each key from -PublicKey and -PublicKeyFile that sshd does not yet read from C:\ProgramData\ssh\administrators_authorized_keys, the file OpenSSH reads for members of the local Administrators group, then limits that file to Administrators and SYSTEM: OpenSSH ignores it otherwise. A key counts as there only on a line sshd uses: not a # comment, and with nothing in front of it but options sshd accepts. A file saved as UTF-16 or with a byte-order mark, which sshd cannot read, is saved again as plain text; until it is, the keys sshd cannot read do not count.'
+    Write-UiItem '4.' 'With -AllowFrom, limits the OpenSSH-Server-In-TCP firewall rules to those networks, then reads back the rules Windows enforces. Windows lets a connection in when any enabled rule allows it, so a narrower rule added beside the original would limit nothing. A rule is limited before it is enabled: when none is enabled, OpenSSH-Server-In-TCP is enabled once it is limited, and a missing one is added already limited. Other enabled rules that let TCP 22 in from any address, whatever their name, are named. Without -AllowFrom no rule is added, enabled or changed: the run reads back which rules let TCP 22 in, and warns when none does.'
+    Write-UiItem '5.' 'In sshd_config, sets PubkeyAuthentication yes and, unless -KeepPasswordSignIn, turns password and keyboard-interactive sign-in off when that is safe (see IT DOES NOT LOCK YOU OUT). The new file is tested with sshd -t first and not used if it fails; the old one is kept as sshd_config.bak-<date>. When there is no sshd_config yet (OpenSSH Server installed now, or installed but never started), it is first made from sshd_config_default beside sshd.exe, as sshd makes it on its first start, so that sshd never runs with password sign-in on.'
+    Write-UiItem '6.' 'Sets the sshd service to start automatically and starts it, after steps 3 to 5, so that it starts with the key file, the firewall rule and sshd_config already in place. If it does not start and there are no host keys, they are made with ssh-keygen -A and the start is tried again. If it does not start with an sshd_config changed in step 5, the previous one is put back.'
     Write-UiItem '7.' 'Applies -DefaultShell, -Banner and -LoginAlert when given.'
     Write-UiItem '8.' 'Restarts sshd when something it reads has changed, and checks that it runs. If it does not, the previous sshd_config is put back.'
     Write-UiItem '9.' 'Shows the ED25519 host key fingerprint, then a summary.'
@@ -1030,6 +1031,7 @@ function Test-SshdConfig { param([string]$Candidate)
     # sshd -t on the file in use first: when that already fails here, or sshd.exe is not found,
     # the test says nothing about the new file and is skipped (the restart check still guards it).
     if (-not $script:SshdExe) { return New-Object psobject -Property @{ State = 'skipped'; Text = 'sshd.exe was not found' } }
+    if (@(Get-HostKeyFiles).Count -eq 0) { return New-Object psobject -Property @{ State = 'skipped'; Text = 'there are no host keys yet, which sshd -t needs; sshd makes them on its first start' } }
     $base = Invoke-Native $script:SshdExe @('-t')
     if ($base.ExitCode -ne 0) { return New-Object psobject -Property @{ State = 'skipped'; Text = ('sshd -t fails on the file in use as well: ' + (Join-Output $base.Output)) } }
     $r = Invoke-Native $script:SshdExe @('-t', '-f', $Candidate)
@@ -1093,6 +1095,7 @@ function Install-SshServer {
     catch {
         $hint = ' With WSUS, the policy "Specify settings for optional component installation and component repair" must let Features on Demand come from Windows Update; otherwise give -Source.'
         if ($Source) { $hint = ' Check that -Source holds the Features on Demand for this exact Windows build.' }
+        elseif ($_.Exception.Message -match '0x80072f8f') { $hint = ' 0x80072F8F: no trusted secure connection to Windows Update. Check that this server resolves internet names (its DNS servers, or the forwarders of a domain controller) and that Windows Update itself works here; otherwise give -Source.' }
         Stop-Run ('Installing OpenSSH Server failed: ' + $_.Exception.Message + $hint) 'install' }
     if ($res -and $res.RestartNeeded) { Add-Warning 'Windows reports that a restart is needed to finish the OpenSSH Server install.' }
     $script:Svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
@@ -1103,9 +1106,9 @@ function Install-SshServer {
     Say 'OpenSSH Server installed.' 'OK'
     Limit-InstallRule }
 function Limit-InstallRule {
-    # The install adds rule OpenSSH-Server-In-TCP, enabled, TCP 22 from any address, and sshd first
-    # starts with the Windows default sshd_config, where password sign-in is on until the
-    # sshd_config step. With -AllowFrom, each enabled OpenSSH-Server-In-TCP rule is limited now,
+    # The install adds rule OpenSSH-Server-In-TCP, enabled, TCP 22 from any address. sshd is
+    # started only after the firewall and sshd_config steps (since 1.0.2), but a rule is still
+    # limited here, at once. With -AllowFrom, each enabled OpenSSH-Server-In-TCP rule is limited now,
     # before sshd first starts, so TCP 22 is not open to every address in between. A rule that
     # cannot be limited is disabled until the firewall step (which limits a rule before it
     # enables it); one that can be neither limited nor disabled stops the run before sshd starts.
@@ -1113,7 +1116,7 @@ function Limit-InstallRule {
     $rules = @(Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP*' -ErrorAction SilentlyContinue | Where-Object { "$($_.Enabled)" -eq 'True' })
     $want = @(@($script:Specs) | ForEach-Object { $_.Text })
     if (-not $want.Count) {
-        if ($rules.Count) { Add-Warning ('No -AllowFrom: rule ' + ((@($rules) | ForEach-Object { $_.Name }) -join ', ') + ', which the install added, lets TCP 22 in from any address, and stays so. Until the sshd_config step turns it off, password sign-in is on as well. Give -AllowFrom to limit TCP 22 before sshd first starts.') }
+        if ($rules.Count) { Add-Warning ('No -AllowFrom: rule ' + ((@($rules) | ForEach-Object { $_.Name }) -join ', ') + ', which the install added, lets TCP 22 in from any address, and stays so. Give -AllowFrom to limit TCP 22 before sshd first starts.') }
         return }
     $wantKey = Get-AddressKey $want
     $wantText = $want -join ', '
@@ -1185,8 +1188,8 @@ function Start-SshService {
     if (-not (Confirm-Change 'sshd' 'Start the service')) { $script:R.Service = 'would be started, ' + $mode; return }
     $hadKeys = @(Get-HostKeyFiles).Count
     if (Start-SshdOnce) {
-        # a fresh start has read the host keys as they are now: no restart is needed for them
-        Say 'sshd started.' 'OK'; $script:R.Service = 'running, ' + $mode; $script:HostKeysChanged = $false
+        # a fresh start has read the host keys and sshd_config as they are now: no restart is needed for them
+        Say 'sshd started.' 'OK'; $script:R.Service = 'running, ' + $mode; $script:HostKeysChanged = $false; $script:ConfigChanged = $false
         if ($hadKeys -eq 0) { Repair-HostKeyAccess -Quiet; Say ('sshd made its host keys: ' + $script:R.HostKeys + '.') 'OK' }
         return }
     Show-SshdEvents
@@ -1196,9 +1199,20 @@ function Start-SshService {
         if ($r.ExitCode -ne 0) { Say ('ssh-keygen -A: ' + (Join-Output $r.Output)) 'WARN' }
         # keys made in an admin's session carry an entry for that admin: put them right first
         Repair-HostKeyAccess
-        if (Start-SshdOnce) { Say 'sshd started.' 'OK'; $script:R.Service = 'running, ' + $mode; $script:HostKeysChanged = $false; return }
+        if (Start-SshdOnce) { Say 'sshd started.' 'OK'; $script:R.Service = 'running, ' + $mode; $script:HostKeysChanged = $false; $script:ConfigChanged = $false; return }
         Show-SshdEvents
     }
+    if ($script:ConfigChanged -and $script:ConfigBackup) {
+        # as at the restart: the sshd_config the sshd_config step wrote is put back as it was
+        Copy-Item -LiteralPath $script:ConfigBackup -Destination $script:ConfigFile -Force -Confirm:$false
+        $script:ConfigChanged = $false
+        $script:FinalConfig = @(Split-Lines (Read-TextFile $script:ConfigFile).Text)
+        $script:R.PasswordSignIn = (Get-PasswordState $script:FinalConfig) + ' (the previous sshd_config was put back)'
+        if (Start-SshdOnce) {
+            $script:R.Service = 'running, ' + $mode; $script:HostKeysChanged = $false
+            Add-Problem ('sshd did not start with the new sshd_config, so the previous one (' + (Split-Path -Leaf $script:ConfigBackup) + ') was put back and sshd runs with it.') 'service'
+            return }
+        Show-SshdEvents }
     Stop-Run 'sshd does not start. The OpenSSH/Operational event log (Applications and Services Logs > OpenSSH > Operational) says why; the latest entries are shown above.' 'service' }
 function Add-AdminKeys {
     Write-Step 'Authorised keys'
@@ -1390,9 +1404,28 @@ function Update-SshdConfig {
         if ($Banner) { $set += ('Banner ' + ($script:BannerFile -replace '\\', '/')); $script:R.Banner = 'would be set' } else { $script:R.Banner = 'not set' }
         $list = $set[0]
         if ($set.Count -gt 1) { $list = ($set[0..($set.Count - 2)] -join ', ') + ' and ' + $set[$set.Count - 1] }
-        Say ('Would set ' + $list + ' in the sshd_config that sshd makes on its first start.'); return }
-    if (-not (Test-Path -LiteralPath $script:ConfigFile)) { Add-Problem ('sshd_config was not found in ' + $script:SshDir + '. sshd makes it on its first start.') 'config'; return }
-    $rt = Read-TextFile $script:ConfigFile
+        Say ('Would make sshd_config from sshd_config_default before sshd first starts, and set ' + $list + ' in it.'); return }
+    if (-not (Test-Path -LiteralPath $script:ConfigFile)) {
+        # sshd makes sshd_config from sshd_config_default on its first start, with password
+        # sign-in on. The script makes it the same way first, so sshd starts with it as set below.
+        $default = Find-OpenSshTool 'sshd_config_default'
+        if (-not $default) {
+            if (-not $script:ConfigAfterStart -and (Get-Service -Name sshd).Status -ne 'Running') {
+                $script:ConfigAfterStart = $true
+                Say ('There is no sshd_config yet, and no sshd_config_default beside sshd.exe to make it from. sshd makes sshd_config on its first start, with password sign-in on until this step runs again, right after that start.') 'WARN'
+                return }
+            $script:ConfigAfterStart = $false
+            Add-Problem ('sshd_config was not found in ' + $script:SshDir + ', and there is no sshd_config_default beside sshd.exe to make it from.') 'config'; return }
+        $script:ConfigAfterStart = $false
+        if (Confirm-Change $script:ConfigFile 'Make it from sshd_config_default, before sshd first starts') {
+            Initialize-SshFolder
+            Copy-Item -LiteralPath $default -Destination $script:ConfigFile -Force -Confirm:$false
+            Say ('Made sshd_config from ' + $default + ', as sshd does on its first start, so that sshd starts with the settings below.') 'OK'
+            $rt = Read-TextFile $script:ConfigFile }
+        else {
+            Say ('There is no sshd_config yet; it would be made from ' + $default + ' before sshd first starts.')
+            $rt = Read-TextFile $default } }
+    else { $script:ConfigAfterStart = $false; $rt = Read-TextFile $script:ConfigFile }
     $nl = "`n"; if ($rt.Text.Contains("`r`n")) { $nl = "`r`n" }
     $orig = @(Split-Lines $rt.Text)
     $names = @('PubkeyAuthentication')
@@ -1436,13 +1469,16 @@ function Update-SshdConfig {
         if ($test.State -eq 'failed') {
             Add-Problem ('The new sshd_config fails sshd -t, so it was not used and the file was not changed: ' + $test.Text) 'config' }
         else {
-            if ($test.State -eq 'skipped') { Say ('sshd -t could not test the new file (' + $test.Text + '). The restart check below still guards it.') 'WARN' }
-            $bak = $script:ConfigFile + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
-            Copy-Item -LiteralPath $script:ConfigFile -Destination $bak -Force -Confirm:$false
+            if ($test.State -eq 'skipped') { Say ('sshd -t could not test the new file (' + $test.Text + '). The check that sshd starts with it still guards it.') 'WARN' }
+            $bak = $null
+            if (Test-Path -LiteralPath $script:ConfigFile) {
+                $bak = $script:ConfigFile + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+                Copy-Item -LiteralPath $script:ConfigFile -Destination $bak -Force -Confirm:$false }
+            else { Initialize-SshFolder }
             Write-TextLines $script:ConfigFile $new $nl
             $script:ConfigBackup = $bak; $script:ConfigChanged = $true; $script:FinalConfig = $new
             foreach ($c in $changes) { Say ('Set ' + $c + '.') 'OK' }
-            Say ('The previous file is kept as ' + (Split-Path -Leaf $bak) + '.') } }
+            if ($bak) { Say ('The previous file is kept as ' + (Split-Path -Leaf $bak) + '.') } } }
     $judge = $script:FinalConfig
     if ($script:IsWhatIf) { $judge = $new }
     $state = Get-PasswordState $judge
@@ -1728,12 +1764,15 @@ if ($script:Shell -eq 'PowerShell7' -and -not (Test-Path -LiteralPath $script:Pw
 # ---- the work, in order
 $stage = 'install'
 try {
+    # sshd is started only once its key file, firewall rule and sshd_config are in place (#8)
     Install-SshServer
     $stage = 'hostkeys'; Test-HostKeys
-    $stage = 'service';  Start-SshService
     $stage = 'keys';     Add-AdminKeys
     $stage = 'firewall'; Set-SshFirewallScope
     $stage = 'config';   Update-SshdConfig
+    $stage = 'service';  Start-SshService
+    # no sshd_config_default to make sshd_config from: sshd made it at its start, now set it
+    if ($script:ConfigAfterStart) { $stage = 'config'; Update-SshdConfig }
     $stage = 'shell';    Set-SshDefaultShell
     $stage = 'alert';    Register-LoginAlert
     $stage = 'restart';  Restart-SshServer

@@ -378,16 +378,91 @@ Check 'already installed: install step leaves the firewall to its own step' ($gl
 $script:SshdExe = 'C:\Windows\System32\OpenSSH\sshd.exe'
 Set-Item -Path function:Find-OpenSshTool -Value $savedFind; Set-Item -Path function:Stop-Run -Value $savedStop
 Remove-Item function:Get-Service, function:Add-WindowsCapability
-# the order of the steps in the main block: install (which limits the rule), then sshd is started
+# the order of the steps in the main block (1.0.2): install (which limits the rule), keys,
+# firewall and sshd_config, and only then is sshd started
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
 $mainAt = $text.IndexOf('# ====================================================================== main')
 $calls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object { $_.Extent.StartOffset -gt $mainAt })
 function First-Call { param([string]$Name) $c = @($calls | Where-Object { $_.GetCommandName() -eq $Name } | Sort-Object { $_.Extent.StartOffset }); if ($c.Count) { return $c[0].Extent.StartOffset }; return -1 }
 $iInst = First-Call 'Install-SshServer'; $iStart = First-Call 'Start-SshService'; $iFw = First-Call 'Set-SshFirewallScope'
-Check 'main: install step before sshd is started, firewall step after it' ($iInst -gt 0 -and $iStart -gt $iInst -and $iFw -gt $iStart) "install=$iInst start=$iStart firewall=$iFw"
+$iKeys = First-Call 'Add-AdminKeys'; $iCfg = First-Call 'Update-SshdConfig'
+Check 'main: install, keys, firewall and sshd_config steps all before sshd is started' ($iInst -gt 0 -and $iKeys -gt $iInst -and $iFw -gt $iKeys -and $iCfg -gt $iFw -and $iStart -gt $iCfg) "install=$iInst keys=$iKeys firewall=$iFw config=$iCfg start=$iStart"
+$cfgCalls = @($calls | Where-Object { $_.GetCommandName() -eq 'Update-SshdConfig' } | Sort-Object { $_.Extent.StartOffset })
+$after = @($cfgCalls | Where-Object { $_.Extent.StartOffset -gt $iStart })
+Check 'main: sshd_config step again after the start only when there was nothing to make it from' ($cfgCalls.Count -eq 2 -and $after.Count -eq 1 -and $after[0].Parent.Parent.Parent.Extent.Text -match 'ConfigAfterStart') (($cfgCalls | ForEach-Object { $_.Extent.StartLineNumber }) -join ',')
 $fnInstall = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Install-SshServer' }, $true))[0]
 $inner = @($fnInstall.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() })
 Check 'Install-SshServer calls Limit-InstallRule and never starts sshd' (($inner -contains 'Limit-InstallRule') -and -not ($inner -contains 'Start-Service') -and -not ($inner -contains 'Start-SshdOnce')) ($inner -join ',')
+
+# ---- #8 (1.0.2): installed but never started. sshd_config is made from sshd_config_default
+# and set before sshd first starts, so sshd never runs with password sign-in on
+$defaultCfg = Join-Path $work 'sshd_config_default'
+[System.IO.File]::WriteAllText($defaultCfg, "#PasswordAuthentication yes`r`nSubsystem sftp sftp-server.exe`r`nMatch Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n")
+$savedFind = ${function:Find-OpenSshTool}
+$global:DefaultThere = $true
+function Find-OpenSshTool { param($Exe) if ($Exe -eq 'sshd_config_default') { if ($global:DefaultThere) { return $defaultCfg }; return $null }; return ('C:\Windows\System32\OpenSSH\' + $Exe) }
+$global:SvcStatus = 'Stopped'
+function Get-Service { param($Name, $ErrorAction) [pscustomobject]@{ Name = 'sshd'; Status = $global:SvcStatus } }
+function Run-Seed { param([switch]$WhatIf)
+    Reset-Run; $script:ConfigChanged = $false; $script:ConfigBackup = $null; $script:ConfigAfterStart = $false
+    Get-ChildItem -LiteralPath $work -Filter 'sshd_config*' | Where-Object { $_.Name -ne 'sshd_config_default' } | Remove-Item -Force
+    $script:ValidKeys = 1; $script:KeyFileOk = $true; $script:KeysUnreadable = ''; $script:IsWhatIf = [bool]$WhatIf
+    return ((Update-SshdConfig 6>&1 | Out-String) -replace '\s+', ' ') }
+$out = Run-Seed
+$cfg = @(Get-Content $script:ConfigFile -ErrorAction SilentlyContinue)
+Check 'never started: sshd_config made from sshd_config_default, password off before the start' ($cfg -contains 'PasswordAuthentication no' -and $cfg -contains 'ChallengeResponseAuthentication no' -and $out -match 'Made sshd_config from' -and $script:ConfigChanged -and $script:R.PasswordSignIn -eq 'off (key sign-in only)' -and $script:Problems.Count -eq 0) ($out + ' | ' + $script:R.PasswordSignIn + ' | ' + ($script:Problems -join '|'))
+Check 'never started: the Windows default kept as the backup' ($script:ConfigBackup -and ((Get-Content $script:ConfigBackup) -contains '#PasswordAuthentication yes')) "$($script:ConfigBackup)"
+$out = Run-Seed -WhatIf
+Check 'never started, -WhatIf: nothing written, says it would be made from the default' (-not (Test-Path -LiteralPath $script:ConfigFile) -and $out -match 'it would be made from' -and $script:R.PasswordSignIn -eq 'would be off (key sign-in only)') ($out + ' | ' + $script:R.PasswordSignIn)
+$global:DefaultThere = $false
+$out = Run-Seed
+Check 'no sshd_config_default, sshd stopped: config step left for after the start, warned' ($script:ConfigAfterStart -and $script:Problems.Count -eq 0 -and $out -match 'no sshd_config_default beside sshd.exe') $out
+[System.IO.File]::WriteAllText($script:ConfigFile, [System.IO.File]::ReadAllText($defaultCfg))
+$null = Update-SshdConfig 6>&1
+Check 'no sshd_config_default: after the start, sshd_config set (password off)' (-not $script:ConfigAfterStart -and $script:ConfigChanged -and ((Get-Content $script:ConfigFile) -contains 'PasswordAuthentication no')) $script:R.PasswordSignIn
+$global:SvcStatus = 'Running'
+$out = Run-Seed
+Check 'no sshd_config and no default, sshd running: a problem, nothing written' ($script:Problems.Count -eq 1 -and -not $script:ConfigAfterStart -and -not (Test-Path -LiteralPath $script:ConfigFile)) ($script:Problems -join '|')
+$global:DefaultThere = $true; $global:SvcStatus = 'Stopped'
+# Start-SshService after a changed sshd_config: a first start reads it, no restart needed
+$savedStart = ${function:Start-SshdOnce}; $savedHk = ${function:Get-HostKeyFiles}; $savedEv = ${function:Show-SshdEvents}
+function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) [pscustomobject]@{ StartMode = 'Auto'; PathName = 'C:\Windows\System32\OpenSSH\sshd.exe' } }
+function Get-HostKeyFiles { @([pscustomobject]@{ Name = 'ssh_host_ed25519_key'; FullName = 'x' }) }
+function Show-SshdEvents { }
+$global:Starts = New-Object System.Collections.Generic.List[string]
+function Start-SshdOnce { $global:Starts.Add((@(Get-Content $script:ConfigFile) -contains 'PasswordAuthentication no').ToString()); $r = $global:StartResults[0]; $global:StartResults = @($global:StartResults | Select-Object -Skip 1); return $r }
+$null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($true)
+Start-SshService *> $null
+Check 'first start: sshd starts with password sign-in already off, no restart needed' (($global:Starts -join ',') -eq 'True' -and -not $script:ConfigChanged -and $script:R.Service -eq 'running, automatic') (($global:Starts -join ',') + ' changed=' + $script:ConfigChanged)
+$null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($false, $true)
+$savedStopRun = ${function:Stop-Run}
+function Stop-Run { param($Message, $Stage) Add-Problem $Message $Stage; throw 'STOPPED' }
+try { Start-SshService *> $null } catch { }
+Check 'start fails with the new sshd_config: the previous one put back, started, a problem' (($global:Starts -join ',') -eq 'True,False' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'did not start with the new sshd_config' -and $script:R.PasswordSignIn -match 'put back' -and -not $script:ConfigChanged) (($global:Starts -join ',') + ' | ' + ($script:Problems -join '|') + ' | ' + $script:R.PasswordSignIn)
+$null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($false, $false)
+$stopped = $false; try { Start-SshService *> $null } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } }
+Check 'start fails with either sshd_config: the run stops' ($stopped -and ($global:Starts.Count -eq 2)) ($script:Problems -join '|')
+# the install's hint for 0x80072F8F (no trusted connection to Windows Update), seen on a real server
+$script:Cap = [pscustomobject]@{ Name = 'OpenSSH.Server~~~~0.0.1.0' }; $Source = $null; $LimitAccess = $false
+function Add-WindowsCapability { param([switch]$Online, $Name, $Source, [switch]$LimitAccess) throw 'Add-WindowsCapability failed. Error code = 0x80072f8f' }
+Reset-Run; $script:Svc = $null
+try { Install-SshServer *> $null } catch { }
+Check 'install fails with 0x80072f8f: hint names DNS and Windows Update, not the WSUS policy' ($script:Problems.Count -eq 1 -and $script:Problems[0] -match 'resolves internet names' -and $script:Problems[0] -notmatch 'Specify settings for optional component') ($script:Problems -join '|')
+function Add-WindowsCapability { param([switch]$Online, $Name, $Source, [switch]$LimitAccess) throw 'Add-WindowsCapability failed. Error code = 0x800f0954' }
+Reset-Run; $script:Svc = $null
+try { Install-SshServer *> $null } catch { }
+Check 'install fails with another code: the WSUS policy hint as before' ($script:Problems.Count -eq 1 -and $script:Problems[0] -match 'Specify settings for optional component') ($script:Problems -join '|')
+Remove-Item function:Add-WindowsCapability
+# sshd -t needs host keys: with none yet, the test is skipped and says why
+$fnTest = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-SshdConfig' }, $true))[0]
+. ([scriptblock]::Create(($fnTest.Extent.Text -replace '^function Test-SshdConfig', 'function Test-SshdConfigReal')))
+function Get-HostKeyFiles { @() }
+$t = Test-SshdConfigReal 'x'
+Check 'sshd -t with no host keys yet: skipped, says why' ($t.State -eq 'skipped' -and $t.Text -match 'no host keys yet') $t.Text
+Set-Item -Path function:Find-OpenSshTool -Value $savedFind; Set-Item -Path function:Start-SshdOnce -Value $savedStart; Set-Item -Path function:Get-HostKeyFiles -Value $savedHk
+Set-Item -Path function:Show-SshdEvents -Value $savedEv; Set-Item -Path function:Stop-Run -Value $savedStopRun
+Remove-Item function:Get-Service, function:Get-CimInstance
+Remove-Item -LiteralPath $script:ConfigFile -Force -ErrorAction SilentlyContinue
 
 # ---- #7 -WhatIf: loading a module prints no "Set Alias" lines; real changes still honour -WhatIf
 $modDir = Join-Path $work 'AliasMod'; $null = [System.IO.Directory]::CreateDirectory($modDir)   # New-Item is a stand-in above
