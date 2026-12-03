@@ -58,7 +58,7 @@ winget install --id Microsoft.PowerShell --source winget
 
 On Linux, follow Microsoft's instructions for your distribution. **It worked when** `pwsh --version` shows 7 or later. The connector servers need nothing extra: they already have the Windows PowerShell 5.1 that the tool uses there. (Section 2)
 
-2. **Put the tool in a folder.** Unzip the tool's ZIP file, or clone its repository, into a folder on the admin machine or on a file share it can reach. This folder is the **staging folder**. On Windows, unblock a downloaded ZIP before you unzip it (section 6), or PowerShell refuses to run the scripts. **It worked when** the folder holds `FleetDeploy`, `Silent Install`, `Prerequisites`, `Installers`, `Configs`, `ChildCerts` and `TrustedCerts`. (Section 6)
+2. **Put the tool in a folder.** Clone its repository, https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade, or unzip the tool's ZIP file, into a folder on the admin machine or on a file share it can reach. This folder is the **staging folder**. On Windows, unblock a downloaded ZIP before you unzip it (section 6), or PowerShell refuses to run the scripts. **It worked when** the folder holds `FleetDeploy`, `Silent Install`, `Prerequisites`, `Installers`, `Configs`, `ChildCerts` and `TrustedCerts`. (Section 6)
 
 3. **Add your files to it.** The installer goes in `Installers`, each tenant's `es-config.json` in `Configs`, the Kerberos `.pfx` in `ChildCerts`, and any CA certificates the connectors must trust in `TrustedCerts`. If your connector version needs Omnissa's Java4Shell patch, unzip it into `Installers\Java4shellPatch` (section 6, step 5). **It worked when** every file is in its folder. (Section 6)
 
@@ -440,7 +440,13 @@ Kerberos Auth connectors are upgraded through a one-time scheduled task under th
 
 The staging folder holds the tool and the files it installs. It can be a local folder on the admin machine or a file share. It must be readable from the admin machine; the connectors do not need to reach it, because every file is copied to them.
 
-Unzip the tool's ZIP file, or clone its repository, and use that folder as the staging folder. It already has the layout:
+The tool is at https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade. Clone the repository, or download its ZIP file (**Code**, then **Download ZIP**) and unzip it, and use that folder as the staging folder. To clone it:
+
+```
+git clone https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade.git
+```
+
+The folder already has the layout:
 
 ```
 <staging folder>/
@@ -1898,6 +1904,7 @@ These come up when planning a roll-out. Each has a way around it.
 
 | Document | Contents |
 |---|---|
+| https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade | The repository: the latest version, and Issues for questions and problems |
 | `README.md` | Overview and quick reference |
 | `docs/Implementation-Guide.md` | Planning a roll-out, several domains or shares, scheduling, operations |
 | `docs/Command-Reference.md` | Every mode and parameter |

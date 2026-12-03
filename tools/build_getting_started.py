@@ -7,7 +7,8 @@ Then:   soffice --headless --convert-to pdf --outdir docs docs/Getting-Started.d
 
 The Markdown file is the source. It may use: # ## ### headings, paragraphs,
 - bullets, 1. numbered steps, ``` code blocks, | tables |, > call-outs, and
-`code` / **bold** inside text. Nothing else is understood.
+`code` / **bold** inside text, and bare https:// addresses, which become
+links. Nothing else is understood.
 """
 import os
 import re
@@ -15,6 +16,7 @@ import sys
 
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
@@ -137,7 +139,21 @@ def set_font(run, name, size=None, bold=None, color=None, italic=None):
 
 
 # --------------------------------------------------------------- inline text
-INLINE = re.compile(r'(\*\*.+?\*\*|`[^`]+`)')
+INLINE = re.compile(r'(\*\*.+?\*\*|`[^`]+`|https://[^\s)]*[^\s).,;:])')
+LINK_BLUE = RGBColor(0x05, 0x63, 0xC1)
+
+
+def add_link(paragraph, url, size=11):
+    # A real hyperlink: a w:hyperlink element pointing at an external relationship, holding one
+    # run in the link colour, underlined.
+    rid = paragraph.part.relate_to(url, RT.HYPERLINK, is_external=True)
+    link = OxmlElement('w:hyperlink')
+    link.set(qn('r:id'), rid)
+    run = paragraph.add_run(url)
+    set_font(run, BODY_FONT, size, None, LINK_BLUE)
+    run.font.underline = True
+    link.append(run._r)
+    paragraph._p.append(link)
 
 
 def add_inline(paragraph, text, size=11, color=None, bold=False):
@@ -148,6 +164,8 @@ def add_inline(paragraph, text, size=11, color=None, bold=False):
             set_font(paragraph.add_run(part[2:-2]), BODY_FONT, size, True, color)
         elif part.startswith('`') and part.endswith('`'):
             set_font(paragraph.add_run(part[1:-1]), CODE_FONT, size - 1, bold, color or RGBColor(0x1F, 0x2D, 0x3D))
+        elif part.startswith('https://'):
+            add_link(paragraph, part, size)
         else:
             set_font(paragraph.add_run(part), BODY_FONT, size, bold, color)
 
