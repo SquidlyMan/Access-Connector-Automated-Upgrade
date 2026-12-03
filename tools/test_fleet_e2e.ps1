@@ -1045,14 +1045,16 @@ Invoke-TestCase 'a connector listed twice among the selected fleet entries (any 
         $r = Invoke-Tool (@('-Fleet', 'twice') + $a) -NoInput
         $what = $a -join ' '
         Assert-True ($r.Code -eq 1) "${what}: exit $($r.Code): $($r.Text)"
-        Assert-True ($r.Text -match 'A connector is listed more than once in the fleet entries this run selects\. It would be done once for each listing, and with -Parallel or -ParallelTenants by two runs at the same moment\. List each connector once, in one entry only, or select one entry with -Tenant\. Nothing was contacted:') "${what}: no refusal: $($r.Text)"
+        Assert-True ($r.Text -match 'A connector is listed more than once in the fleet entries this run selects\. It would be done once for each listing, and two of those runs can be at the same moment: with -Parallel, or with -ParallelTenants when the listings hold the same place in two entries\. List each connector once, in one entry only \(when it is in two entries, -Tenant can select one of them\)\. Nothing was contacted:') "${what}: no refusal: $($r.Text)"
         Assert-True ($r.Text -match 'connector1\.example\.local: TENANT1, TENANT1-KERB') "${what}: connector1 and its two entries not named: $($r.Text)"
         Assert-True ($r.Text -notmatch 'connector2\.example\.local: ' -and $r.Text -notmatch 'connector3\.example\.local: ') "${what}: a connector listed once is named"
         Assert-True ($r.Text -notmatch 'PLAN - mode' -and $r.Text -notmatch 'SSH sign-in checked') "${what}: it went on to the plan or the sign-in check"
         Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) "${what}: ssh or scp was called"
         if ($a -notcontains 'RepairKeytab' -and $a -notcontains 'RepairCertificate') {
-            # the repair modes leave out TENANT2, which has no Kerberos Auth
             Assert-True ($r.Text -match 'connector4\.example\.local: TENANT2, TENANT2') "${what}: connector4, twice in one entry, not named: $($r.Text)"
+        } else {
+            # the repair modes leave out TENANT2, which has no Kerberos Auth, before the check
+            Assert-True ($r.Text -notmatch 'connector4\.example\.local: ') "${what}: connector4, in an entry the mode leaves out, is named: $($r.Text)"
         }
     }
     $el = Get-Content -Raw -LiteralPath $err
@@ -1064,6 +1066,11 @@ Invoke-TestCase 'a connector listed twice among the selected fleet entries (any 
     $r = Invoke-Tool @('-Fleet', 'twice', '-Mode', 'Stage', '-Connector', 'connector1.example.local')
     Assert-True ($r.Code -eq 1 -and $r.Text -match 'connector1\.example\.local: TENANT1, TENANT1-KERB' -and $r.Text -notmatch 'connector4\.example\.local: ') "-Connector: $($r.Text)"
     Assert-True (@(Get-Calls $sshLog).Count -eq 0) '-Connector: ssh was called'
+    # -Tenant naming the entry that lists connector4 twice is refused too
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Fleet', 'twice', '-Mode', 'Stage', '-Tenant', 'TENANT2')
+    Assert-True ($r.Code -eq 1 -and $r.Text -match 'connector4\.example\.local: TENANT2, TENANT2' -and $r.Text -notmatch 'connector1\.example\.local: ') "-Tenant TENANT2: $($r.Text)"
+    Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) '-Tenant TENANT2: ssh or scp was called'
 }
 Invoke-TestCase 'a connector listed twice: -Tenant selecting one of its entries runs, with that entry''s job' {
     Set-FakeSsh @{}; Clear-Calls
