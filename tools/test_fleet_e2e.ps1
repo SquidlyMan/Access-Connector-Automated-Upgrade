@@ -24,8 +24,8 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 # ================================================================ unit cases (any platform)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Test-SshSignInCheckNeeded','Start-ConnectorRun')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem')   # from the helper (pwsh parses it)
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun')
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText')   # from the helper (pwsh parses it)
 $tk = $null; $pe = $null; $he = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
 $hast = [System.Management.Automation.Language.Parser]::ParseFile($helper, [ref]$tk, [ref]$he)
@@ -415,6 +415,115 @@ Invoke-TestCase 'Verify verdict: red items named, yellow and green as the line i
     $v = Get-VerifyVerdict (& $st (& $svc $four 'UserAuthService') 6 $self) $true; Assert-True (@($v.Red).Count -eq 3) "three red items: $($v.Red -join ';')"
     $v = Get-VerifyVerdict (& $st @() -1 $null 0 0) $false; Assert-True ($v.Level -eq 'WARN' -and @($v.Red).Count -eq 0) "nothing installed: $($v.Level)"
     $v = Get-VerifyVerdict (& $st (& $svc $three) 412 $null 2 1) $false; Assert-True ($v.Level -eq 'WARN' -and @($v.Red).Count -eq 0) "java flag 1/2: $($v.Level)"
+}
+Invoke-TestCase 'masking: every password registered whatever its length, longest first; output masks 4 characters or more, and a password containing another whole' {
+    try {
+        foreach ($v in 'Passw0rd', 'Passw0rd!x', 'abc', 'abcd', 'Passw0rd', '', '   ') { Register-Secret $v }
+        Assert-Equal ($script:SecretValues -join '|') 'Passw0rd!x|Passw0rd|abcd|abc|   ' 'the list: longest first, once each, the empty one left out, one of only white space kept for the installer logs'
+        Assert-Equal (Protect-Text 'pfx=Passw0rd!x cfg=Passw0rd') 'pfx=******** cfg=********' 'the longer of two nested passwords, registered second'
+        Assert-Equal (Protect-Text 'svc=abcd') 'svc=********' 'four characters'
+        # under 4 characters: kept for the installer logs, but not masked in free text, where it
+        # would hide ordinary text such as the helper's result line
+        Assert-Equal (Protect-Text 'proxy=abc') 'proxy=abc' 'three characters in free text'
+        $script:SecretValues.Clear()
+        Register-Secret '    '
+        Assert-Equal (Protect-Text 'a    b') 'a    b' 'four spaces in free text'
+        $script:SecretValues.Clear()
+        Register-Secret '1'
+        Assert-Equal (Protect-Text '{"ExitCode":1,"Status":"Succeeded"}') '{"ExitCode":1,"Status":"Succeeded"}' 'a one-character password does not break the result line'
+        Register-Secret 'Abcdefgh1234!X'; Register-Secret 'Abcdefgh1234!Xzz'; Register-Secret 'abcde'
+        Assert-Equal (Protect-Text 'pfx=Abcdefgh1234!Xzz x abcde y') 'pfx=******** x ******** y' 'nested, registered shorter first; five characters'
+    } finally { $script:SecretValues.Clear() }
+}
+Invoke-TestCase 'installer log: every password given is replaced whatever its length (1 to 3 characters too): base64 of UTF-8 and UTF-16, and as typed, in an ANSI and a Unicode log; date kept' {
+    $d = Join-Path ([IO.Path]::GetTempPath()) ('acu-test-mask-' + $PID)
+    $null = New-Item -ItemType Directory -Path $d -Force
+    try {
+        foreach ($k in 'a', 'ab', 'abc', 'abcd', 'abcde', 'Abcdef12') {
+            $u8 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($k))
+            $u16 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($k))
+            $text = "MSI (s) (A0:B4) [10:00:00:000]: Adding AWTESTPROP property. Its value is '$u8'.`r`n" +
+                "MSI (s) (A0:B4) [10:00:00:000]: Adding AWOTHERPROP property. Its value is 'C:\Program Files\x;$u16'.`r`n" +
+                "CustomActionData: WS1_PROXY_PASSWORD=$k;NEXT=1`r`nProperty(S): INSTALLLEVEL = 1`r`n"
+            foreach ($enc in [Text.Encoding]::GetEncoding(28591), [Text.Encoding]::Unicode) {
+                $f = Join-Path $d 'AccessConnector_MSI_test.log'
+                $bom = if ($enc.CodePage -eq 1200) { [byte[]](0xFF, 0xFE) } else { [byte[]]@() }
+                [IO.File]::WriteAllBytes($f, [byte[]]($bom + $enc.GetBytes($text)))
+                $when = (Get-Date).Date.AddDays(-3); (Get-Item -LiteralPath $f).LastWriteTime = $when
+                $n = Protect-InstallerLog -Path $f -Known @($k)
+                $after = $enc.GetString([IO.File]::ReadAllBytes($f))
+                $what = "'$k' in a $($enc.WebName) log"
+                Assert-Equal $n 3 "$what, values replaced"
+                Assert-True (-not $after.Contains("'$u8'") -and -not $after.Contains(";$u16'") -and -not $after.Contains("=$k;")) "${what}: a value is still there"
+                Assert-True ($after.Contains("is '********'.") -and $after.Contains('Files\x;********') -and $after.Contains('WS1_PROXY_PASSWORD=********;NEXT=1') -and $after.Contains('INSTALLLEVEL = 1')) "${what}: not as expected: $after"
+                Assert-True ((Get-Item -LiteralPath $f).LastWriteTime -eq $when) "${what}: the date was not kept"
+            }
+        }
+        # without the password, a value of 1 to 3 characters cannot be told from other text
+        $f = Join-Path $d 'AccessConnector_MSI_test.log'
+        [IO.File]::WriteAllText($f, "Adding AWTESTPROP property. Its value is 'YWJj'.`r`n")
+        Assert-Equal (Protect-InstallerLog -Path $f -Known @()) 0 'no password given'
+        # a password of only white space: by its encoded forms, never as typed
+        $u8 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('   ')); $u16 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('   '))
+        [IO.File]::WriteAllText($f, "Adding AWTESTPROP property. Its value is '$u8'.`r`nAdding AWOTHERPROP property. Its value is '$u16'.`r`nCustomActionData: NOTE=   ;X=1`r`n")
+        Assert-Equal (Protect-InstallerLog -Path $f -Known @('   ')) 2 'only white space, values replaced'
+        $after = [IO.File]::ReadAllText($f)
+        Assert-True ($after.Contains("is '********'.") -and -not $after.Contains($u8) -and -not $after.Contains($u16) -and $after.Contains('NOTE=   ;X=1')) "only white space: not as expected: $after"
+        # any other log: a password of 1 to 3 characters is not looked for, one of 4 or more is
+        $f = Join-Path $d 'connector-upgrade-audit.log'
+        [IO.File]::WriteAllText($f, "version=1.5.3 outcome=SUCCESS durationSec=1.5 detail=MQ== x=abcd`r`n")
+        Assert-Equal (Protect-InstallerLog -Path $f -Known @('1')) 0 'one character, the audit log'
+        Assert-Equal (Protect-InstallerLog -Path $f -Known @('abcd')) 1 'four characters, the audit log'
+        Assert-Equal ([IO.File]::ReadAllText($f)) "version=1.5.3 outcome=SUCCESS durationSec=1.5 detail=MQ== x=********`r`n" 'the audit log'
+    } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'masking: the helper carries the same three functions, and both scripts clean the logs with every password registered' {
+    foreach ($n in 'Register-Secret', 'Protect-Text', 'Protect-InstallerLog') {
+        $h = $hast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
+        Assert-True ($h -and $h.Extent.Text -ceq $defs[$n]) "the helper's $n differs from the orchestrator's"
+    }
+    Assert-True ($orchText.Contains('Protect-InstallerLog -Path $lf.FullName -Known @($script:SecretValues)')) 'the orchestrator does not clean its copies with every password registered'
+    Assert-True ($helperText.Contains('$known = @($script:SecretValues)') -and $helperText.Contains('Protect-InstallerLog -Path $f.FullName -Known $known')) 'the helper does not clean its logs with every password registered'
+    Assert-True ([regex]::IsMatch($helperText, 'Register-Secret \(ConvertTo-PlainText \$s\) \} \}\r?\n(#[^\n]*\n)*Protect-LogFolder \$logDir')) 'the helper does not clean its logs again once the passwords are registered'
+    Assert-True ($helperText.Contains('$json = Protect-JsonText $json') -and $helperText.Contains("Write-Host ('RESULT_JSON:' + (Protect-JsonText `$line.Substring(12)))")) 'the helper does not mask its result line as JSON'
+}
+Invoke-TestCase 'log folder: a password of 1 to 3 characters is cleaned from the vendor installer logs only; the audit, error and wrapper logs stay as written' {
+    $d = Join-Path ([IO.Path]::GetTempPath()) ('acu-test-logdir-' + $PID)
+    $null = New-Item -ItemType Directory -Path $d -Force
+    $said = [System.Collections.Generic.List[string]]::new()
+    function Say { param([string]$Message, [string]$Level) $said.Add([string]$Message) }
+    try {
+        $kept = [ordered]@{
+            'connector-upgrade-audit.log' = "time=2026-12-01T10:00:00.0000000+00:00 user=ops host=CONNECTOR1 script=Invoke-ConnectorUpgradeLocal.ps1 version=1.5.3 outcome=SUCCESS stage=install durationSec=1.5`r`n"
+            'connector-upgrade-errors.log' = "2026-12-01 10:00:00 [precheck] Job file not found (attempt=1)`r`n"
+            'AccessConnector_Audit_20261201_100000.log' = "[10:00:00] WS1_PROXY_PASSWORD=*** port=1;`r`n" }
+        foreach ($n in $kept.Keys) { [IO.File]::WriteAllText((Join-Path $d $n), $kept[$n]) }
+        $msi = Join-Path $d 'AccessConnector_MSI_20261201_100000.log'
+        [IO.File]::WriteAllText($msi, "Adding AWTESTPROP property. Its value is 'MQ=='.`r`nAdding AWOTHERPROP property. Its value is 'MQA='.`r`nCustomActionData: WS1_PROXY_PASSWORD=1;NEXT=yes`r`n")
+        $un = Join-Path $d 'AccessConnector_Uninstall_20261201_100000.log'
+        [IO.File]::WriteAllText($un, "Adding AWTESTPROP property. Its value is 'MQ=='.`r`n")
+        Register-Secret '1'
+        Protect-LogFolder $d
+        foreach ($n in $kept.Keys) { Assert-Equal ([IO.File]::ReadAllText((Join-Path $d $n))) $kept[$n] $n }
+        $after = [IO.File]::ReadAllText($msi)
+        Assert-True (-not $after.Contains("'MQ=='") -and -not $after.Contains("'MQA='") -and $after.Contains('WS1_PROXY_PASSWORD=********;NEXT=yes')) "the MSI log was not cleaned: $after"
+        Assert-True (-not ([IO.File]::ReadAllText($un)).Contains('MQ==')) 'the uninstall log was not cleaned'
+        Assert-Equal ($said -join ' / ') 'Replaced 4 recorded password value(s) in the installer log(s) with asterisks.' 'the message'
+    } finally { $script:SecretValues.Clear(); Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'result line: passwords masked inside string values only, so keys, numbers, true and a Status stay; an escaped password or a broken escape masks the whole value' {
+    try {
+        foreach ($v in 'Stat', '1603', 'true', 'Pa&ss9', 'u0026x', 'Pass') { Register-Secret $v }
+        Assert-Equal (Protect-JsonText '{"Status":"DryRunPassed","Message":"pfx Pass","Services":[{"Key":"A","Status":"Running"}]}') '{"Status":"DryRunPassed","Message":"pfx ********","Services":[{"Key":"A","Status":"Running"}]}' 'a Status is one of the script''s own words'
+        $j = '{"Status":"Success","InstallerExit":1603,"Ok":true,"Message":"cfg Stat x","State":{"KeytabBytes":16030,"Services":[{"Key":"A","Status":"Running"}]},"Esc":"pfx Pa\u0026ss9 failed","Split":"a\u0026x b","Path":"C:\\Program Files\\x","N":null}'
+        $o = Protect-JsonText $j
+        Assert-Equal $o '{"Status":"Success","InstallerExit":1603,"Ok":true,"Message":"cfg ******** x","State":{"KeytabBytes":16030,"Services":[{"Key":"A","Status":"Running"}]},"Esc":"********","Split":"********","Path":"C:\\Program Files\\x","N":null}' 'the result line'
+        $p = $o | ConvertFrom-Json
+        Assert-True ($p.Status -eq 'Success' -and $p.InstallerExit -eq 1603 -and $p.Ok -eq $true -and $p.State.KeytabBytes -eq 16030) 'the masked line does not read back'
+        Assert-Equal (Protect-JsonText '{"Message":"abc Stat def') '{"Message":"abc ******** def' 'a line cut short is masked as text'
+        Assert-Equal (Protect-JsonText "{'Message':'Stat'}") "{'Message':'********'}" 'single quotes are masked as text'
+        Assert-Equal (Protect-JsonText '') '' 'empty'
+    } finally { $script:SecretValues.Clear() }
 }
 
 # ================================================================ the real script (not on Windows)

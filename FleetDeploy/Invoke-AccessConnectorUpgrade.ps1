@@ -337,7 +337,7 @@ function Show-Help {
     Write-UiText '-ImportFleet writes the fleet file (and keeps a replaced one as <file>.bak-<date>); exit code 0 when it was written, or with -DryRun when the spreadsheet is usable, otherwise 1. -Mode Discover writes the draft spreadsheet; exit code 1 when any host could not be read.'
     Write-UiText '-Mode Verify: exit code 1 when a connector could not be read or its line is red (a service not running, the Kerberos keytab empty or missing, or, for a group with a Pfx, a certificate that is not a proper one), with an error-log entry for each red connector naming what is red. Yellow lines (nothing installed, a Java process without the patch flag) keep exit code 0.'
     Write-UiSection 'LOGGING'
-    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome. Error log (-ErrorLog): the detail of each failure. Passwords are masked everywhere, including in the vendor installer logs copied back from each connector.'
+    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome. Error log (-ErrorLog): the detail of each failure. Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector; a password shorter than 4 characters only in those installer logs, because anywhere else it cannot be told from ordinary text.'
     Write-UiSection 'REQUIREMENTS'
     Write-UiText 'PowerShell 7 or later (pwsh) on the machine running this script; it refuses to start under Windows PowerShell 5.1. The connectors need only the Windows PowerShell 5.1 that Windows Server has. SSH, Stage, Verify and the repair modes need ssh and scp on the PATH and key sign-in to each connector; Discover needs ssh only. -ImportFleet needs neither. WinRM mode needs Windows and PowerShell remoting enabled on the connectors. The staging share must be readable from the machine running this script.'
     Write-UiSection 'ABOUT'
@@ -349,10 +349,19 @@ function Show-Help {
 
 # ------------------------------------------------------------ secrets + logs
 function Register-Secret { param([string]$Value)
-    if (-not [string]::IsNullOrWhiteSpace($Value) -and $Value.Length -ge 6 -and -not $script:SecretValues.Contains($Value)) { $script:SecretValues.Add($Value) } }
+    # Every password is kept, whatever its length, so that the installer logs are cleaned of it,
+    # one of only white space too. The list is kept longest first, so a password that contains
+    # another is masked whole.
+    if ([string]::IsNullOrEmpty($Value) -or $script:SecretValues.Contains($Value)) { return }
+    $i = 0
+    while ($i -lt $script:SecretValues.Count -and $script:SecretValues[$i].Length -ge $Value.Length) { $i++ }
+    $script:SecretValues.Insert($i, $Value) }
 function Protect-Text { param([string]$Text)
+    # Masks every password of 4 characters or more. A shorter one, or one of only white space,
+    # would hide ordinary text wherever it occurs, so it is masked only in the vendor installer's
+    # logs, where Protect-InstallerLog finds it by its encoded forms.
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
-    foreach ($sv in $script:SecretValues) { if ($sv) { $Text = $Text.Replace($sv, '********') } }
+    foreach ($sv in $script:SecretValues) { if ($sv.Length -ge 4 -and $sv.Trim()) { $Text = $Text.Replace($sv, '********') } }
     return $Text }
 function ConvertTo-PlainText { param([securestring]$S)
     if (-not $S) { return '' }
@@ -442,10 +451,18 @@ function Protect-InstallerLog { param([string]$Path, [string[]]$Known = @(), [sw
                 if ($d.Length -ge 4 -and $d -notmatch '[^\x20-\x7E]' -and $d -notmatch '^[A-Za-z]:\\' -and -not $vals.Contains($f)) { $vals.Add($f) }
             }
         }
+        # The vendor installer's own logs (AccessConnector_MSI_*, AccessConnector_Uninstall_*) are
+        # cleaned of every password given, whatever its length: one of 1 to 3 characters encodes
+        # to only 4 characters, too few for the search above to tell it from other text. Any other
+        # log, such as this tool's own audit log, only of those of 4 characters or more, as
+        # Protect-Text masks them: a shorter one would match ordinary values there (version=1.5.2).
+        $vendorLog = ([IO.Path]::GetFileName($Path) -match '^AccessConnector_(MSI|Uninstall)_')
         $plain = New-Object System.Collections.Generic.List[string]
         foreach ($k in $Known) {
-            if (-not $k -or $k.Length -lt 6) { continue }
-            if (-not $plain.Contains($k)) { $plain.Add($k) }
+            if (-not $k -or ($k.Length -lt 4 -and -not $vendorLog)) { continue }
+            # one of only white space by its encoded forms only: as typed, it would match the
+            # spaces of ordinary lines
+            if ($k.Trim() -and -not $plain.Contains($k)) { $plain.Add($k) }
             foreach ($v in [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($k)), [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($k))) { if (-not $vals.Contains($v)) { $vals.Add($v) } }
         }
         $n = 0

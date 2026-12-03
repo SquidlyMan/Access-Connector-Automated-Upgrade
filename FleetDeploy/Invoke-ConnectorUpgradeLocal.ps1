@@ -191,10 +191,19 @@ function Show-Help {
 
 # ------------------------------------------------------------ secrets + logs
 function Register-Secret { param([string]$Value)
-    if (-not [string]::IsNullOrWhiteSpace($Value) -and $Value.Length -ge 6 -and -not $script:SecretValues.Contains($Value)) { $script:SecretValues.Add($Value) } }
+    # Every password is kept, whatever its length, so that the installer logs are cleaned of it,
+    # one of only white space too. The list is kept longest first, so a password that contains
+    # another is masked whole.
+    if ([string]::IsNullOrEmpty($Value) -or $script:SecretValues.Contains($Value)) { return }
+    $i = 0
+    while ($i -lt $script:SecretValues.Count -and $script:SecretValues[$i].Length -ge $Value.Length) { $i++ }
+    $script:SecretValues.Insert($i, $Value) }
 function Protect-Text { param([string]$Text)
+    # Masks every password of 4 characters or more. A shorter one, or one of only white space,
+    # would hide ordinary text wherever it occurs, so it is masked only in the vendor installer's
+    # logs, where Protect-InstallerLog finds it by its encoded forms.
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
-    foreach ($sv in $script:SecretValues) { if ($sv) { $Text = $Text.Replace($sv, '********') } }
+    foreach ($sv in $script:SecretValues) { if ($sv.Length -ge 4 -and $sv.Trim()) { $Text = $Text.Replace($sv, '********') } }
     return $Text }
 function ConvertTo-PlainText { param([securestring]$S)
     if (-not $S) { return $null }
@@ -899,10 +908,18 @@ function Protect-InstallerLog { param([string]$Path, [string[]]$Known = @(), [sw
                 if ($d.Length -ge 4 -and $d -notmatch '[^\x20-\x7E]' -and $d -notmatch '^[A-Za-z]:\\' -and -not $vals.Contains($f)) { $vals.Add($f) }
             }
         }
+        # The vendor installer's own logs (AccessConnector_MSI_*, AccessConnector_Uninstall_*) are
+        # cleaned of every password given, whatever its length: one of 1 to 3 characters encodes
+        # to only 4 characters, too few for the search above to tell it from other text. Any other
+        # log, such as this tool's own audit log, only of those of 4 characters or more, as
+        # Protect-Text masks them: a shorter one would match ordinary values there (version=1.5.2).
+        $vendorLog = ([IO.Path]::GetFileName($Path) -match '^AccessConnector_(MSI|Uninstall)_')
         $plain = New-Object System.Collections.Generic.List[string]
         foreach ($k in $Known) {
-            if (-not $k -or $k.Length -lt 6) { continue }
-            if (-not $plain.Contains($k)) { $plain.Add($k) }
+            if (-not $k -or ($k.Length -lt 4 -and -not $vendorLog)) { continue }
+            # one of only white space by its encoded forms only: as typed, it would match the
+            # spaces of ordinary lines
+            if ($k.Trim() -and -not $plain.Contains($k)) { $plain.Add($k) }
             foreach ($v in [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($k)), [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($k))) { if (-not $vals.Contains($v)) { $vals.Add($v) } }
         }
         $n = 0
@@ -1009,9 +1026,38 @@ function Unprotect-MachineText { param([string]$Cipher)
     Add-Type -AssemblyName System.Security
     $b = [System.Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($Cipher), $null, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
     return [Text.Encoding]::UTF8.GetString($b) }
+function Protect-JsonText { param([string]$Json)
+    # Protect-Text for the result line: passwords are masked only inside string values, so one
+    # that is also part of a key, a number or a word such as true leaves the JSON whole, and not
+    # in a Status, which is always one of this script's own words (DryRunPassed). A value
+    # whose masked text would no longer be valid JSON, or that still holds a password once its
+    # escapes are read (Windows PowerShell writes & as \u0026), is replaced whole. Text with
+    # anything outside its strings but numbers, true, false, null and JSON punctuation (a line
+    # cut short) is masked as any other text.
+    if ([string]::IsNullOrEmpty($Json)) { return $Json }
+    $sb = New-Object System.Text.StringBuilder
+    $gaps = New-Object System.Text.StringBuilder
+    $at = 0; $key = ''
+    foreach ($m in [regex]::Matches($Json, '"((?:[^"\\]|\\.)*)"(\s*:)?')) {
+        $gap = $Json.Substring($at, $m.Index - $at)
+        $null = $sb.Append($gap); $null = $gaps.Append($gap + ' ')
+        $at = $m.Index + $m.Length
+        if ($m.Groups[2].Success) { $null = $sb.Append($m.Value); $key = $m.Groups[1].Value; continue }
+        if ($key -ceq 'Status') { $null = $sb.Append($m.Value); $key = ''; continue }
+        $key = ''
+        $v = Protect-Text $m.Groups[1].Value
+        $ok = ($v -cmatch '^(?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4}))*\z')
+        if ($ok) { try { $d = [regex]::Unescape($v); $ok = ((Protect-Text $d) -ceq $d) } catch { $ok = $false } }
+        if (-not $ok) { $v = '********' }
+        $null = $sb.Append('"' + $v + '"')
+    }
+    $null = $sb.Append($Json.Substring($at)); $null = $gaps.Append($Json.Substring($at))
+    if (($gaps.ToString() -creplace '\b(true|false|null)\b', '') -cnotmatch '^[\s{}\[\]:,0-9.eE+-]*\z') { return (Protect-Text $Json) }
+    return $sb.ToString()
+}
 function Write-Result { param($Result, [string]$LogDir)
     $json = $Result | ConvertTo-Json -Depth 6 -Compress
-    $json = Protect-Text $json
+    $json = Protect-JsonText $json
     if ($LogDir) { try { Set-Content -LiteralPath (Join-Path $LogDir 'result.json') -Value $json -Encoding utf8 } catch { } }
     Write-Host ('RESULT_JSON:' + $json)
 }
@@ -1195,6 +1241,10 @@ try {
     }
 } catch { Write-ErrorEntry ("Could not read the secrets: " + $_.Exception.Message) 'secrets'; Write-AuditEntry 'FAILED' 'secrets'; exit 1 }
 foreach ($s in @($ConfigFilePassword, $SslCertPassword, $ServiceAccountPassword, $ProxyPassword)) { if ($s) { Register-Secret (ConvertTo-PlainText $s) } }
+# Clean again now that the passwords are known: an installer log left by a run that was cut short
+# may hold one of 1 to 3 characters, which only its value finds, and a repair ends before the
+# cleaning after the install.
+Protect-LogFolder $logDir
 if ($RepairCertificate) {
     if (-not $SslCertPassword -or $SslCertPassword.Length -eq 0) { Write-ErrorEntry 'Empty PFX password. Nothing was changed.' 'secrets'; Write-AuditEntry 'FAILED' 'secrets'; exit 1 }
 } elseif (-not $RepairKeytab) {
@@ -1293,8 +1343,8 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         if ($line.StartsWith('RESULT_JSON:')) {
             $script:RunAsSawResult = $true
             try { $script:RunAsStatus = [string]($line.Substring(12) | ConvertFrom-Json).Status } catch { }
-        }
-        Write-Host (Protect-Text $line) }
+            Write-Host ('RESULT_JSON:' + (Protect-JsonText $line.Substring(12)))
+        } else { Write-Host (Protect-Text $line) } }
     $enc = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
     $offset = [long]0; $carry = ''; $seenRunning = $false; $timedOut = $false; $idleSamples = 0
     $started = Get-Date; $deadline = $started.AddMinutes(120)
