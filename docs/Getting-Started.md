@@ -49,7 +49,7 @@ Prerequisites\Install-PowerShell7.cmd
 bash Prerequisites/install-powershell7-macos.sh
 ```
 
-Each one installs Microsoft's own package after checking it against the SHA-256 published with the release (on Windows, when that list cannot be read, against the digest GitHub records for the file) and checking that Microsoft signed it, and changes nothing when PowerShell 7 is already current. Run the Windows one at the console or by Remote Desktop: it refuses to run over SSH (section 13). Neither script has yet installed PowerShell 7 anywhere: the Mac one has run with `--dry-run`, and the Windows one, version 1.0.0, ran once with `-CheckOnly` and stopped at a fault that 1.0.1 fixes (1.0.1 is tested offline only). Instead of them you can use Homebrew on a Mac (the first command) or winget on Windows (the second):
+Each one installs Microsoft's own package after checking it against the SHA-256 published with the release (on Windows, when that list cannot be read, against the digest GitHub records for the file) and checking that Microsoft signed it, and changes nothing when PowerShell 7 is already current. Run the Windows one at the console or by Remote Desktop: it refuses to run over SSH (section 13). Neither script has yet installed PowerShell 7 anywhere: the Mac one has run with `--dry-run`, and the Windows one with `-CheckOnly` (version 1.0.0 stopped at a fault that 1.0.1 fixes; 1.0.1, started through `Install-PowerShell7.cmd` under Windows PowerShell 5.1, got past it and found the release). Instead of them you can use Homebrew on a Mac (the first command) or winget on Windows (the second):
 
 ```
 brew install --cask powershell
@@ -925,7 +925,7 @@ Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
 - A connector server can be the admin machine once PowerShell 7 is installed on it. Install or update it there at the console or by Remote Desktop: `Install-PowerShell7.ps1` refuses to run over SSH (section 13). If that server is also in the fleet file, the tool reaches it through its own SSH server, like any other connector. That has not been tried: do that connector last, on its own with `-Connector`, or from another machine.
 - On Linux, the message that names another copy of the staging folder finds only copies listed as full paths under `StagingFolders` in the fleet file. On macOS it also looks under `/Volumes`, and on Windows on every drive.
 
-**Tested:** every SSH mode, from a Mac. WinRM upgrades, from a Windows machine. Not yet proven: the SSH modes from a Windows or Linux admin machine, and a connector server running the tool against itself. Of the PowerShell 7 scripts in `Prerequisites`, the Mac one has run with `--dry-run` only, and the Windows one, version 1.0.0, ran once with `-CheckOnly` and stopped at the release lookup that 1.0.1 fixes; neither has installed PowerShell 7 yet (Validation Record).
+**Tested:** every SSH mode, from a Mac. WinRM upgrades, from a Windows machine. Not yet proven: the SSH modes from a Windows or Linux admin machine, and a connector server running the tool against itself. Of the PowerShell 7 scripts in `Prerequisites`, the Mac one has run with `--dry-run` only, and the Windows one with `-CheckOnly` only: version 1.0.0 stopped at the release lookup that 1.0.1 fixes, and 1.0.1, through `Install-PowerShell7.cmd` under Windows PowerShell 5.1, found the release and ended with exit code 0; neither has installed PowerShell 7 yet (Validation Record).
 
 ### 14.2 SSH is not allowed on the connector servers
 
