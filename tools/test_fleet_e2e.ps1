@@ -1234,9 +1234,35 @@ Invoke-TestCase '-Connector: a host not in the fleet file, or in a group -Tenant
     Assert-True ($r.Text -match 'Unknown connector\(s\): connector3\.example\.local \(in TENANT2, which -Tenant leaves out\); nosuch\.example\.invalid \(not in the fleet file in use\)\.') "other group: message: $($r.Text)"
     Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) 'other group: a connector was contacted'
     # the fleet file's spelling is matched without regard to case, as before; a host of a group named with -Tenant passes
+    New-VerifyResult 'connector4.example.local' $three
     $r = Invoke-Tool @('-Mode', 'Verify', '-Tenant', 'TENANT2', '-Connector', 'CONNECTOR4.Example.Local')
     Assert-True ($r.Code -eq 0) "case: exit $($r.Code): $($r.Text)"
     Assert-True ($r.Text -notmatch 'Unknown connector' -and $r.Text -match '\[OK +\] TENANT2 +connector4\.example\.local') "case: $($r.Text)"
+    # a hand-written fleet file may list a host in two groups: both are named; a host named twice, in any case, is named once
+    $two = Join-Path $base 'fleet-two-groups.psd1'
+    Set-Content -LiteralPath $two -Value "@{ Tenants = @(`n  @{ Name = 'GROUPA'; Connectors = @( @{ Host = 'h1.example.invalid' } ) }`n  @{ Name = 'GROUPB'; Connectors = @( @{ Host = 'h2.example.invalid' } ) }`n  @{ Name = 'GROUPC'; Connectors = @( @{ Host = 'h2.example.invalid' } ) }`n) }"
+    Clear-Calls
+    try { $r = Invoke-Tool @('-Mode', 'Verify', '-FleetConfig', $two, '-Tenant', 'GROUPA', '-Connector', 'h1.example.invalid,h2.example.invalid,H2.EXAMPLE.INVALID,nope.example.invalid,NOPE.example.invalid') }
+    finally { Remove-Item -LiteralPath $two -Force }
+    Assert-True ($r.Code -eq 1) "two groups: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match 'Unknown connector\(s\): h2\.example\.invalid \(in GROUPB and GROUPC, which -Tenant leaves out\); nope\.example\.invalid \(not in the fleet file in use\)\. Name each') "two groups: message: $($r.Text)"
+    Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) 'two groups: a connector was contacted'
+}
+Invoke-TestCase '-Connector in the repair modes: a host of a group the mode leaves out is named in the note; without -Connector the note names groups only' {
+    if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
+    $null = New-Item -ItemType File -Force -Path (Join-Path $base 'ChildCerts/connector.example.local.pfx')   # an empty placeholder
+    # the sign-in check fails on the host the mode keeps, so each run stops there, before YES and any password
+    Set-FakeSsh @{ FAKE_SSH_FAIL_HOST = 'connector1.example.local'; FAKE_SSH_FAIL_TEXT = 'Host key verification failed.' }; Clear-Calls
+    try {
+        $rk = Invoke-Tool @('-Mode', 'RepairKeytab', '-Connector', 'connector1.example.local,connector3.example.local') -NoInput
+        $rc = Invoke-Tool @('-Mode', 'RepairCertificate', '-Connector', 'connector1.example.local,connector3.example.local,connector4.example.local') -NoInput
+        $rn = Invoke-Tool @('-Mode', 'RepairKeytab') -NoInput
+    } finally { Set-FakeSsh @{} }
+    Assert-True ($rk.Text -match '\[note\] No Kerberos service, left out: TENANT2 \(connector3\.example\.local\)') "RepairKeytab: $($rk.Text)"
+    Assert-True ($rk.Text -match 'cannot reach connector1\.example\.local over SSH' -and $rk.Text -notmatch 'Unknown connector') "RepairKeytab did not go on with connector1: $($rk.Text)"
+    Assert-True ($rc.Text -match '\[note\] No Kerberos service or no Pfx in the fleet file, left out: TENANT2 \(connector3\.example\.local, connector4\.example\.local\)') "RepairCertificate: $($rc.Text)"
+    Assert-True ($rn.Text -match '\[note\] No Kerberos service, left out: TENANT2(?! \()') "no -Connector: $($rn.Text)"
+    Assert-True (@(Get-Calls $sshLog | Where-Object { $_ -match 'connector[34]\.example\.local' }).Count -eq 0) 'a connector the mode leaves out was contacted'
 }
 
 # ---------------------------------------------------------------- -Mode Discover
