@@ -43,7 +43,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.5.2'
+$script:Version  = '1.5.3'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -51,6 +51,10 @@ $script:AuditPath = $null
 $script:ErrorPath = $null
 $script:AuditWritten = $false
 $script:SecretValues = [System.Collections.Generic.List[string]]::new()
+# What to do when the staging folder cannot be locked to Administrators and SYSTEM.
+$script:StageLockAdvice = 'An owner or an entry you did not expect means another account may have changed the files there: move the folder aside or delete it, then stage again.'
+# The helper's Protect-StageFolder as sent to the connector (Get-StageFolderScript reads it once).
+$script:StageLockText = $null
 $script:Supplied = [System.Collections.Generic.HashSet[string]]::new([string[]]$PSBoundParameters.Keys)
 # Screen spacing: what the last relayed line was, so blank lines go in once and only where wanted.
 $script:Rm = @{ Prev = ''; Blank = $false; InBlock = $false; AtGap = $false }
@@ -278,7 +282,7 @@ function Show-Help {
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when the sign-in used on the connector cannot query Active Directory. The upgrade then leaves an empty keytab, and Kerberos sign-in stays broken until setupKerberos.ps1 is run there by a domain admin.'
     Write-UiParam '-SshUser <name>' 'SSH account. Default: per connector in the fleet file, else administrator.'
     Write-UiParam '-SshKey <path>' 'SSH private key file. Default: your ssh configuration or agent.'
-    Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate.'
+    Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate. A folder of that name is locked to Administrators and SYSTEM (owner, every item in it) before anything is copied into it; a folder of another name is not.'
     Write-UiParam '-Credential <cred>' 'WinRM only: one credential for every tenant. Default: asked per tenant.'
     Write-UiParam '-RunAsCredential <c>' 'Kerberos connectors: the domain admin account the upgrade runs under on each connector, as a one-time scheduled task, so the Kerberos keytab can be rebuilt. Default: asked per tenant in SSH mode; WinRM mode reuses its sign-in.'
     Write-UiParam '-Authentication <a>' 'WinRM only: Negotiate (default), Kerberos, CredSSP or Default.'
@@ -749,12 +753,45 @@ function New-JobJson { param($T)
     $f = Join-Path ([IO.Path]::GetTempPath()) ("acjob_" + [guid]::NewGuid().ToString('N') + '.json')
     Set-Content -LiteralPath $f -Value ($job | ConvertTo-Json) -Encoding utf8
     return $f }
+function Get-StageFolderScript { param([string]$Dir)
+    # The script, run on the connector under Windows PowerShell 5.1 (over SSH and over WinRM
+    # alike), that makes the staging folder $Dir and its three subfolders and, for a folder named
+    # AccessConnectorUpdate, locks it to Administrators and SYSTEM before anything is copied into
+    # it. The folder holds scripts that run with high privilege, and any user may make a folder in
+    # C:\ProgramData before the tool first runs there. The lock is the helper's own
+    # Protect-StageFolder, read from the helper next to this script, so that the two cannot
+    # differ; its comment lines and indentation are left out, because over SSH the script goes on
+    # the command line, which cmd.exe limits to 8191 characters. The script answers 'ok' only
+    # when the folders are there and, where it applies, locked; otherwise 'not made: <folders>'
+    # (New-Item failing, access denied say, does not stop it) or 'not locked: <why>'.
+    if (-not $script:StageLockText) {
+        $hp = Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1'
+        $tk = $null; $pe = $null; $fd = @()
+        if (Test-Path -LiteralPath $hp) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($hp, [ref]$tk, [ref]$pe)
+            $fd = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Protect-StageFolder' }, $true))
+        }
+        if (@($pe).Count -or $fd.Count -ne 1) { throw "Protect-StageFolder was not found in $hp; use the two FleetDeploy scripts of one release together" }
+        $script:StageLockText = (@($fd[0].Extent.Text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') }) -join "`n")
+    }
+    $q = $Dir.Replace("'", "''")
+    return ($script:StageLockText + "`n" +
+        "`$b = '$q'`n" +
+        "`$dirs = `$b, `"`$b\Logs`", `"`$b\TrustedCerts`", `"`$b\Java4shellPatch`"`n" +
+        "foreach (`$d in `$dirs) { if (-not (Test-Path -LiteralPath `$d)) { `$null = New-Item -ItemType Directory -Path `$d -Force } }`n" +
+        "`$miss = @(`$dirs | Where-Object { -not (Test-Path -LiteralPath `$_ -PathType Container) })`n" +
+        "if (`$miss.Count) { 'not made: ' + (`$miss -join ', ') }`n" +
+        "elseif ((Split-Path -Leaf `$b) -ne 'AccessConnectorUpdate') { 'ok' }`n" +
+        "else { `$why = Protect-StageFolder `$b; if (`$why) { 'not locked: ' + `$why } else { 'ok' } }") }
 function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also = @())
-    # The folder holds scripts that run with high privilege, so only Administrators and SYSTEM may use it.
-    # 'ok' only when the folders are there: New-Item failing (access denied, say) does not stop the script.
-    $mk = "`$dirs='$RemoteStageDir','$RemoteStageDir\Logs','$RemoteStageDir\TrustedCerts','$RemoteStageDir\Java4shellPatch'; foreach(`$d in `$dirs){if(-not(Test-Path `$d)){`$null=New-Item -ItemType Directory -Path `$d -Force}}; if((Split-Path -Leaf '$RemoteStageDir') -eq 'AccessConnectorUpdate'){`$null = & icacls.exe '$RemoteStageDir' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q 2>&1}; `$miss=@(`$dirs | Where-Object { -not (Test-Path -LiteralPath `$_ -PathType Container) }); if(`$miss.Count){'not made: ' + (`$miss -join ', ')}else{'ok'}"
-    $r = Invoke-SshPs $Conn $mk
-    if ($r.ExitCode -ne 0 -or ($r.Lines -notcontains 'ok')) { throw (Get-SshStepError -Conn $Conn -Result $r -What "create $RemoteStageDir" -KeyFile $SshKey) }
+    # First the staging folder, made and locked (Get-StageFolderScript); nothing is copied unless it answers 'ok'.
+    $r = Invoke-SshPs $Conn (Get-StageFolderScript $RemoteStageDir)
+    if ($r.ExitCode -ne 0 -or ($r.Lines -notcontains 'ok')) {
+        if (@($r.Lines | Where-Object { ([string]$_).StartsWith('not locked: ') }).Count) {
+            throw ((Get-SshStepError -Conn $Conn -Result $r -What "lock $RemoteStageDir to Administrators and SYSTEM" -KeyFile $SshKey) + '. Nothing was copied. ' + $script:StageLockAdvice)
+        }
+        throw (Get-SshStepError -Conn $Conn -Result $r -What "create $RemoteStageDir" -KeyFile $SshKey)
+    }
     if ($RunnerOnly) { Copy-ScpTo $Conn (@((Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1')) + @($Also)) $RemoteStageDir; return }
     $payload = Get-Payload $T
     foreach ($sub in $payload.Keys) {
@@ -2840,8 +2877,14 @@ $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $haltedTenants = @{}; $haltAll = $false
 
 function Send-PayloadWinRM { param($Session, $T, $X)
-    Invoke-Command -Session $Session -ArgumentList $RemoteStageDir -ScriptBlock { param($d)
-        foreach ($p in $d, "$d\Logs", "$d\TrustedCerts", "$d\Java4shellPatch") { if (-not (Test-Path $p)) { $null = New-Item -ItemType Directory -Path $p -Force } } }
+    # First the staging folder, made and locked as over SSH (Get-StageFolderScript); nothing is copied unless it answers 'ok'.
+    $ans = @(Invoke-Command -Session $Session -ScriptBlock ([scriptblock]::Create((Get-StageFolderScript $RemoteStageDir))) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    if ($ans -notcontains 'ok') {
+        $why = $ans -join ' / '
+        if (-not $why) { $why = 'no answer' }
+        if (@($ans | Where-Object { $_.StartsWith('not locked: ') }).Count) { throw (Protect-Text ("could not lock $RemoteStageDir on $($X.Host) to Administrators and SYSTEM: $why. Nothing was copied. " + $script:StageLockAdvice)) }
+        throw (Protect-Text "could not create $RemoteStageDir on $($X.Host): $why")
+    }
     $payload = Get-Payload $T
     foreach ($sub in $payload.Keys) { foreach ($f in $payload[$sub]) {
         $d = if ($sub) { Join-Path $RemoteStageDir $sub } else { $RemoteStageDir }

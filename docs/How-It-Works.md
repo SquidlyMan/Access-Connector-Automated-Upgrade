@@ -39,7 +39,7 @@ Copied to `C:\ProgramData\AccessConnectorUpdate` on the connector (changeable wi
 | `job.json` | What to install: file names, services, service account name, syslog, install folder, FIPS mode, ports, proxy host, port, user and direct hosts, flags. No passwords. |
 | `Run-Upgrade.cmd` | Lets you run the same job by hand on the connector |
 
-When the folder is created it is locked so that only Administrators and SYSTEM can read or change it, because the scripts in it run with high privilege.
+Before anything is copied into it, the folder is locked so that only Administrators and SYSTEM can read or change it, because the scripts in it run with high privilege. Since 1.5.3 (unreleased; built, not yet run on a connector) the lock holds for a folder that already existed too, over SSH and over WinRM (1.5.2 did not lock it over WinRM at all). Any user may make a folder in `C:\ProgramData`, so the folder may have been made, and filled, by another account before the tool first ran there. The lock (`Protect-StageFolder` in the helper, which the main script sends to the connector) makes Administrators the owner of the folder, removes every inherited entry and every entry given to an account by name, and leaves full control for Administrators and SYSTEM only. Then it checks each item in the folder, one level at a time. An item that only Administrators or SYSTEM own and have entries on is left alone: the private `KeytabBackup` and `CertBackup` folders keep their own entries. Any other item gets owner Administrators and takes the folder's entries. It reads every item back and stops the step, with nothing copied, when one is still open to another account or a link (junction or symbolic link) is found in the folder: `could not lock <folder> to Administrators and SYSTEM: ...`. A link is never followed. A folder with any other name is made but not locked, as before.
 
 ### On the connector
 
@@ -84,7 +84,7 @@ The vendor's Kerberos set-up script (`setupKerberos.ps1`) creates or resets an A
 
 A scheduled task with a stored password is a full sign-in. So for Kerberos Auth tenants the helper:
 
-1. writes the passwords for the task into a file protected with Windows machine-scope data protection, readable by Administrators and SYSTEM only;
+1. locks the staging folder again, as the main script does when it stages, and writes the passwords for the task into a file protected with Windows machine-scope data protection, readable by Administrators and SYSTEM only;
 2. registers a one-time task named `AccessConnectorUpgrade-RunAs` under the domain admin account;
 3. starts it and relays its console output as it is written;
 4. the task deletes the secrets file as soon as it has read it, and deletes itself (and with it the stored account password) when the work ends, even if your connection drops.
@@ -98,8 +98,9 @@ After `-Mode Stage`, the helper's `-Prompt -Schedule "<time>"` registers a one-t
 1. after the passwords for the job are typed, it checks the time (not passed on the server's clock) and that no task of that name is running, before it asks for the account and before anything is written;
 2. it asks for the account the job runs as (or takes `-RunAsUser`) and refuses one the job cannot use: a built-in service account always, and for a job with Kerberos Auth any local account, since the keytab step needs a domain admin. The signed-in account is offered at Enter only when it would pass;
 3. it asks that account's Windows password (unless `-RunAsPassword` is given), then checks the time and the running task again;
-4. it encrypts the passwords for the job with machine-scope data protection, as the run-as task does, moves aside a `secrets.dat` left by an earlier `-Schedule` (whose task may still be pending), creates `secrets.dat` empty, limits it to Administrators and SYSTEM, and only then writes it;
-5. it registers the task under that account with highest privileges, replacing an earlier `AccessConnectorUpgrade` task that has not run yet, with a trigger that expires 12 hours after the start time and is then deleted by Task Scheduler. Only then is the earlier `secrets.dat` deleted.
+4. it locks the staging folder as the main script does when it stages (since 1.5.3: owner, inherited entries and entries by name; a folder with another name is left as it is, with a warning), because the task runs the scripts in it hours later under that account with highest privileges;
+5. it encrypts the passwords for the job with machine-scope data protection, as the run-as task does, moves aside a `secrets.dat` left by an earlier `-Schedule` (whose task may still be pending), creates `secrets.dat` empty, limits it to Administrators and SYSTEM, and only then writes it;
+6. it registers the task under that account with highest privileges, replacing an earlier `AccessConnectorUpgrade` task that has not run yet, with a trigger that expires 12 hours after the start time and is then deleted by Task Scheduler. Only then is the earlier `secrets.dat` deleted.
 
 At the set time the job reads `secrets.dat`, deletes it, then decrypts the passwords, runs the upgrade with no standard input, and deletes the task (and with it the stored Windows password) when the run ends. A step that fails removes the `secrets.dat` it wrote, puts back the earlier one it moved aside (so an earlier task still pending runs as booked), and names the step. In 1.5.1 the task always ran as the signed-in account and the passwords were encrypted for that user, which a session signed in by key cannot do; a `secrets.dat` in that form is still read.
 
@@ -162,7 +163,7 @@ A connector that cannot be reached is listed on screen and still gets a row, wit
 | `...\KeytabBackup\` | Copies of keytabs taken before an install or repair |
 | `...\CertBackup\change_<stamp>\` | Copy of the Kerberos Auth configuration taken before each certificate change |
 
-The folder is readable by Administrators and SYSTEM only. Nothing in it is removed automatically.
+The folder is readable by Administrators and SYSTEM only, and owned by Administrators (since 1.5.3). Nothing in it is removed automatically.
 
 `-Mode Discover` writes nothing on a connector. (Windows still records the SSH sign-in, as it does any other.)
 

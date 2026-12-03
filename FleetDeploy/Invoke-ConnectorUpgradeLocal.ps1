@@ -34,7 +34,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.5.2'
+$script:Version  = '1.5.3'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -42,6 +42,8 @@ $script:AuditPath = $null
 $script:ErrorPath = $null
 $script:AuditWritten = $false
 $script:SecretValues = New-Object System.Collections.Generic.List[string]
+# What to do when the staging folder cannot be locked to Administrators and SYSTEM.
+$script:StageLockAdvice = 'An owner or an entry you did not expect means another account may have changed the files there: move the folder aside or delete it, then stage again.'
 
 # ---------------------------------------------------------------- UI helpers
 function Initialize-UiStyle {
@@ -1065,6 +1067,70 @@ function Get-ScheduleAccountProblem { param([string]$Account, [bool]$NeedsDomain
     }
     return ''
 }
+function Protect-StageFolder { param([string]$Path)
+    # Locks the staging folder to Administrators and SYSTEM, whoever made it and whatever was put
+    # in it first (any user may make a folder in C:\ProgramData). icacls /inheritance:r /grant:r
+    # alone leaves two things that let another account change the scripts a privileged run starts
+    # from here: the owner, who may always change the permissions, and an entry given to an
+    # account by name. So the folder gets owner Administrators, nothing inherited and no entry for
+    # any other account. Then each item in it, one level at a time once the level above is
+    # locked (nobody else can then add, remove or rename items there): an item that only
+    # Administrators or SYSTEM own and only they have entries on is left as it is (the private
+    # folders keep their own entries); any other gets owner Administrators and its own entries
+    # replaced by the folder's. A link (junction or symbolic link) is refused, never followed: the
+    # tool makes none there. Returns '' when every item reads back locked (by SID, so in any
+    # Windows language), otherwise what is not (the first three). The orchestrator sends this
+    # function, read from this file, to the connector to lock the folder before it copies
+    # anything into it, without its comment lines and indentation: it uses no other function of
+    # this script and no here-string. Windows PowerShell 5.1.
+    $sids = 'S-1-5-32-544', 'S-1-5-18'
+    $T = [Security.Principal.SecurityIdentifier]
+    $link = ' is a link (junction or symbolic link), which the tool never makes'
+    # icacls on one item, never on what a link points to; whether it worked is read back after
+    $ic = { param($P) $null = & icacls.exe $P @args /C /L /Q 2>&1 }
+    $name = { param($S) try { $T::new($S).Translate([Security.Principal.NTAccount]).Value } catch { $S } }
+    # '' when only Administrators and SYSTEM own the item and have entries on it (the folder
+    # itself: and inherits nothing), otherwise '<item>: <what is wrong>'
+    $check = { param($I, $Top)
+        try { $a = Get-Acl -LiteralPath $I.FullName } catch { return "$($I.FullName): cannot be read" }
+        $o = ''
+        try { $o = [string]$a.GetOwner($T).Value } catch { }
+        $why = @(if ($sids -notcontains $o) { 'owned by ' + (& $name $o) })
+        foreach ($r in @($a.GetAccessRules($true, $true, $T))) { $s = [string]$r.IdentityReference.Value; if ($sids -notcontains $s) { $why += 'open to ' + (& $name $s) } }
+        if ($Top -and -not $a.AreAccessRulesProtected) { $why += 'inherits from its parent' }
+        if ($why.Count) { return "$($I.FullName): " + (($why | Select-Object -Unique) -join ', ') }
+        '' }
+    $root = Get-Item -LiteralPath $Path -Force -ErrorAction Ignore
+    if (-not $root -or -not $root.PSIsContainer) { return "$Path is not a folder" }
+    if ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $Path + $link }
+    if (& $check $root $true) {
+        & $ic $root.FullName /setowner '*S-1-5-32-544'
+        & $ic $root.FullName /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+        # the entries given to an account by name, which /grant:r leaves
+        try { foreach ($r in @((Get-Acl -LiteralPath $root.FullName).GetAccessRules($true, $false, $T))) { $s = [string]$r.IdentityReference.Value; if ($sids -notcontains $s) { & $ic $root.FullName /remove "*$s" } } } catch { }
+        $why = & $check $root $true
+        if ($why) { return $why }
+    }
+    $left = @()
+    $todo = [Collections.Queue]::new()
+    $todo.Enqueue($root)
+    while ($todo.Count) {
+        # locked by now: nobody else can add, remove or rename what is in it
+        $dir = $todo.Dequeue()
+        try { $kids = @($dir.GetFileSystemInfos()) } catch { $left += "$($dir.FullName): cannot be listed"; continue }
+        foreach ($k in $kids) { if ($k.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $k.FullName + $link } }
+        foreach ($k in $kids) {
+            if (& $check $k $false) {
+                & $ic $k.FullName /setowner '*S-1-5-32-544'
+                & $ic $k.FullName /reset
+                $why = & $check $k $false
+                if ($why) { $left += $why }
+            }
+            if ($k -is [IO.DirectoryInfo]) { $todo.Enqueue($k) }
+        }
+    }
+    if ($left.Count -gt 3) { return (($left[0..2] -join '; ') + '; and ' + ($left.Count - 3) + ' more') }
+    return ($left -join '; ') }
 
 # ====================================================================== main
 Initialize-UiStyle
@@ -1235,13 +1301,12 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         if ($old -and [string]$old.State -eq 'Running') { throw "a task named $taskName is already running on this server (an earlier run is still working); nothing was started" }
         if ($old) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop }
         # The scripts in this folder are about to run under a privileged account, so make sure
-        # only Administrators and SYSTEM can change or read anything in it.
+        # only Administrators and SYSTEM can change or read anything in it (Protect-StageFolder:
+        # owner, inherited entries and entries by name included).
         # Done only for the tool's own staging folder, never for an arbitrary folder someone copied the script to.
         if ((Split-Path -Leaf $here) -eq 'AccessConnectorUpdate') {
-            $null = & icacls.exe $here /setowner '*S-1-5-32-544' /T /C /Q 2>&1
-            $ownExit = $LASTEXITCODE
-            $null = & icacls.exe $here /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q 2>&1
-            if ($LASTEXITCODE -ne 0 -or $ownExit -ne 0) { throw "could not restrict access to $here (icacls exit $ownExit / $LASTEXITCODE)" }
+            $lockWhy = Protect-StageFolder $here
+            if ($lockWhy) { throw "could not lock $here to Administrators and SYSTEM: $lockWhy. $script:StageLockAdvice" }
         } else { Say "This folder is not named AccessConnectorUpdate, so its permissions are left as they are. Make sure only administrators can write to $here." 'WARN' }
         # -NonInteractive and an empty standard input: anything that tries to ask a question fails
         # at once instead of waiting where nobody can answer.
@@ -1370,7 +1435,7 @@ if ($Schedule) {
     # once the new task has replaced the earlier one.
     $bakPath = $sfPath + '.previous'
     $madeSecrets = $false; $movedOld = $false; $plain = $null; $acct = ''
-    # what is being done, for the error message: check, protect, write, register
+    # what is being done, for the error message: check, lock, protect, write, register
     $step = 'check'
     try {
         $when = [datetime]::ParseExact($Schedule, 'yyyy-MM-dd HH:mm', $null)
@@ -1405,6 +1470,15 @@ if ($Schedule) {
         Register-Secret $plain
         $why = Get-ScheduleProblem -When $when -Text $Schedule -TaskName $taskName
         if ($why) { throw $why }
+        # The task runs the scripts in this folder hours from now, as $acct with highest
+        # privileges, and secrets.dat waits here until then: lock the folder now, as the run-as
+        # task does (Protect-StageFolder: owner, inherited entries and entries by name included).
+        # Done only for the tool's own staging folder, never for an arbitrary folder someone copied the script to.
+        $step = 'lock'
+        if ((Split-Path -Leaf $here) -eq 'AccessConnectorUpdate') {
+            $lockWhy = Protect-StageFolder $here
+            if ($lockWhy) { throw "$lockWhy. $script:StageLockAdvice" }
+        } else { Say "This folder is not named AccessConnectorUpdate, so its permissions are left as they are. Make sure only administrators can write to $here." 'WARN' }
         # The passwords for the job, with machine-scope protection (as the run-as task does): the
         # job's account can read them back, and it works in an SSH session signed in by key, where
         # user-scope protection (ConvertFrom-SecureString) is refused with 'Access is denied'.
@@ -1462,10 +1536,12 @@ if ($Schedule) {
             else { $back = " The secrets.dat of an earlier -Schedule was put back, so a task $taskName registered before this run still runs as booked." }
         }
         $what = 'Not scheduled'
-        if ($step -eq 'protect') { $what = 'Could not protect the passwords for the scheduled task (machine-scope data protection)' }
+        if ($step -eq 'lock') { $what = "Could not lock the staging folder $here to Administrators and SYSTEM" }
+        elseif ($step -eq 'protect') { $what = 'Could not protect the passwords for the scheduled task (machine-scope data protection)' }
         elseif ($step -eq 'write') { $what = "Could not write the secrets file $sfPath" }
         elseif ($step -eq 'register') { $what = 'Could not register the scheduled task' + $(if ($acct) { " as $acct" } else { '' }) }
         $done = ' Nothing was written.'
+        if ($step -eq 'lock') { $done = ' No task was registered.' }
         if ($madeSecrets) { $done = ' secrets.dat was removed and no task was registered.' }
         if ($left) { $done = ' No task was registered.' + $left }
         if ($movedOld -and -not $madeSecrets) { $done = ' No task was registered.' }

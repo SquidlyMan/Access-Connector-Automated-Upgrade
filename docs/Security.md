@@ -67,8 +67,9 @@ These scripts are built and tested offline. They have run in the lab in part: `I
 
 ## The staging folder on each connector
 
-- `C:\ProgramData\AccessConnectorUpdate` is locked to Administrators and SYSTEM when it is created, and again before a scheduled task is started from it.
-- The lock is applied only to a folder with that name, never to an arbitrary folder someone copied the scripts into.
+- `C:\ProgramData\AccessConnectorUpdate` is locked to Administrators and SYSTEM each time the tool stages into it, before anything is copied (over SSH, and since 1.5.3 over WinRM), and again before a task is started or registered from it: the run-as task, and since 1.5.3 `-Schedule`.
+- Any user may make a folder in `C:\ProgramData`, so the folder may have been made, and filled, by another account before the tool first ran there. `icacls /inheritance:r /grant:r` alone leaves that account's ownership (an owner may always change the permissions) and an entry given to it by name, which is all 1.5.2 did when staging over SSH. Since 1.5.3 the lock makes Administrators the owner, removes every inherited entry and every entry by name, gives every item in the folder that is open to anyone else owner Administrators and the folder's entries, and reads each item back by SID. A link (junction or symbolic link) in the folder is refused, never followed. When any item stays open to another account, nothing is copied, no task is started or registered, and the message names the items: move the folder aside or delete it, and find out who made it. (Built and tested offline; not yet run on a connector.)
+- The lock is applied only to a folder with that name, never to an arbitrary folder someone copied the scripts into. The run-as task and `-Schedule` warn when the folder has another name.
 - The staged files remain after the run: the installer, the tenant configuration file, and the PFX for Kerberos Auth connectors. The PFX is protected by its own password and by the folder's permissions. Remove the files afterwards if your policy requires it.
 - Keytab copies and configuration copies taken before changes are kept in `KeytabBackup` and `CertBackup` under the same folder.
 
