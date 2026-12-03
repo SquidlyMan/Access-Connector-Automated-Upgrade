@@ -26,7 +26,7 @@ $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
 $unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote')   # from the helper (pwsh parses it)
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
@@ -1074,6 +1074,31 @@ Invoke-TestCase 'helper, -Schedule: a time that has passed, and a task of that n
     Assert-Equal (Get-ScheduleProblem -When $later -Text 'x' -TaskName 'AccessConnectorUpgrade') '' 'later, a task waiting'
     $state = 'Running'
     Assert-Equal (Get-ScheduleProblem -When $later -Text 'x' -TaskName 'AccessConnectorUpgrade') 'a task named AccessConnectorUpgrade is running on this server now (an earlier scheduled run is still working); schedule again when it has ended' 'later, a task running'
+}
+Invoke-TestCase 'helper: the policy that puts command lines in process creation events (4688) is read from HKLM; 1 is on, anything else or unreadable is off' {
+    $script:auditRead = @(); $script:auditValue = $null
+    function Get-ItemProperty { [CmdletBinding()] param([string]$LiteralPath)
+        $script:auditRead += $LiteralPath
+        if ($script:auditValue -eq 'no key') { throw "Cannot find path '$LiteralPath' because it does not exist." }
+        if ($script:auditValue -eq 'no value') { return [pscustomobject]@{ PSPath = $LiteralPath } }
+        [pscustomobject]@{ ProcessCreationIncludeCmdLine_Enabled = $script:auditValue } }
+    $cases = @(@('no key', $false), @('no value', $false), @(0, $false), @(1, $true), @('1', $true), @(2, $false), @('not a number', $false))
+    foreach ($c in $cases) { $script:auditValue = $c[0]; Assert-Equal (Test-CommandLineAuditing) $c[1] "value '$($c[0])'" }
+    Assert-Equal ((@($script:auditRead) | Select-Object -Unique) -join ' | ') 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' 'the key read'
+}
+Invoke-TestCase 'helper (by the syntax tree): an install is refused where process command lines are recorded, before any password is read; the repairs are not' {
+    $ifs = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match 'Test-CommandLineAuditing' }, $true))
+    Assert-True ($ifs.Count -eq 1) "conditions that call Test-CommandLineAuditing: $($ifs.Count)"
+    Assert-Equal $ifs[0].Clauses[0].Item1.Extent.Text '-not ($RepairKeytab -or $RepairCertificate) -and (Test-CommandLineAuditing)' 'the condition'
+    Assert-True ($ifs[0].Clauses[0].Item2.Extent.Text -match '^\{ \$recorded \+= ''this server writes the command line of every new process to its Security event log \(the policy "Include command line in process creation events"\), and the vendor installer is given the passwords on its command line, so they would be recorded there'' \}$') "the reason: $($ifs[0].Clauses[0].Item2.Extent.Text)"
+    $stop = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$recorded.Count' }, $true))
+    Assert-True ($stop.Count -eq 1) "blocks if (`$recorded.Count): $($stop.Count)"
+    $body = $stop[0].Clauses[0].Item2.Extent.Text
+    Assert-True ($body.Contains('if ($SecretsFile) { Remove-Item -LiteralPath $SecretsFile -Force') -and $body.Contains("Status=`$(if (`$job.DryRun) { 'DryRunFailed' } else { 'Blocked' })") -and $body.Contains("Write-AuditEntry 'FAILED' 'precheck' `$msg") -and $body -match 'exit 1\s*\}$') "the refusal does not remove the secrets file, write the result and stop: $body"
+    Assert-True ($body.Contains("'those policies' } else { 'that policy' }")) 'two policies are not named as two'
+    $mod = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$takesSecrets -and (Test-ParameterLogging)' }, $true))
+    $collect = $hast.Extent.Text.IndexOf('# ---- collect secrets')
+    Assert-True ($mod.Count -eq 1 -and $mod[0].Extent.EndOffset -lt $stop[0].Extent.StartOffset -and $ifs[0].Extent.EndOffset -lt $stop[0].Extent.StartOffset -and $collect -gt $stop[0].Extent.EndOffset) 'both checks are not made before the refusal, or the refusal not before the secrets are collected'
 }
 Invoke-TestCase 'Verify verdict: red items named, yellow and green as the line is coloured' {
     $svc = { param([string[]]$Keys, [string]$Stopped = '') @(foreach ($k in $Keys) { [pscustomobject]@{ Key = $k; Name = "Access$k"; Status = $(if ($k -eq $Stopped) { 'Stopped' } else { 'Running' }) } }) }

@@ -43,7 +43,7 @@ Before anything is copied, the folder is made and locked so that only Administra
 
 ### On the connector
 
-1. **Refuse if unsafe.** If the server's PowerShell module-logging policy would write command parameters (and so the passwords) to the event log, nothing is started.
+1. **Refuse if unsafe.** If the server's PowerShell module-logging policy would write command parameters (and so the passwords) to the event log, nothing is started. For an install or upgrade the same holds when the policy *Include command line in process creation events* is on (1.5.3), because the vendor installer is given the passwords on its command line, which Windows would then keep in the Security event log.
 2. **State before.** Installed version, each connector service and its state, the Java processes, keytab size, free disk space, pending reboot.
 3. **Kerberos sign-in check.** For a tenant with Kerberos Auth, the helper tests whether the sign-in it is running under can query Active Directory. If it cannot, it refuses (`Blocked`) rather than leave the connector with an empty keytab. This is why the main script starts the helper as a scheduled task under a domain admin account for these connectors.
 4. **Settings that cannot change.** On an installed connector, a job asking for a different FIPS mode than the one installed is refused, because FIPS mode cannot be changed after install. A different install folder only gives a warning.

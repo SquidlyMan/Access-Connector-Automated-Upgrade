@@ -1150,6 +1150,13 @@ function Test-ParameterLogging {
         } catch { }
     }
     return $false }
+function Test-CommandLineAuditing {
+    # True when Windows is set by policy to write the command line of every new process into the
+    # Security event log (event 4688, "Include command line in process creation events"). The
+    # vendor installer is given the passwords on its command line, so they would be recorded
+    # there, and that log is kept and often forwarded. Only a machine policy sets this.
+    $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'
+    try { return ([int](Get-ItemProperty -LiteralPath $k -ErrorAction Stop).ProcessCreationIncludeCmdLine_Enabled -eq 1) } catch { return $false } }
 function Restore-AfterFailedInstall { param($Before, [string]$KeytabCopy, [datetime]$Since)
     # Install-AccessConnector.ps1 stops the connector services before the installer runs and
     # starts them again only after a successful install. After a failed one, put back what was
@@ -1359,12 +1366,17 @@ $needSvc = [bool](@($job.Services) | Where-Object { $_ -in 'KerberosAuthService'
 $needProxy = [bool]($job.ProxyHost -and $job.ProxyUser)
 if ($job.InstallDir) { $script:JobInstallDir = [string]$job.InstallDir }
 
-# ---- a server that records command parameters would record the passwords
+# ---- a server that records command parameters, or the command lines of new processes, would
+# record the passwords. Only an install gives them to the vendor installer on its command line
+# (a certificate repair types the PFX password to a command prompt; a keytab repair takes none).
 $takesSecrets = (-not $RepairKeytab) -or $RunAsTask -or $RunAsUser
-if ($takesSecrets -and (Test-ParameterLogging)) {
-    $msg = 'this server writes PowerShell command parameters to its event log (the module logging policy), so the passwords given to this script would be recorded there'
+$recorded = @()
+if ($takesSecrets -and (Test-ParameterLogging)) { $recorded += 'this server writes PowerShell command parameters to its event log (the module logging policy), so the passwords given to this script would be recorded there' }
+if (-not ($RepairKeytab -or $RepairCertificate) -and (Test-CommandLineAuditing)) { $recorded += 'this server writes the command line of every new process to its Security event log (the policy "Include command line in process creation events"), and the vendor installer is given the passwords on its command line, so they would be recorded there' }
+if ($recorded.Count) {
+    $msg = $recorded -join '; and '
     if ($SecretsFile) { Remove-Item -LiteralPath $SecretsFile -Force -ErrorAction SilentlyContinue }
-    Write-ErrorEntry ("Not started: $msg. Nothing was changed. Turn that policy off for this server while the upgrade runs.") 'precheck'
+    Write-ErrorEntry ("Not started: $msg. Nothing was changed. Turn $(if ($recorded.Count -gt 1) { 'those policies' } else { 'that policy' }) off for this server while the upgrade runs.") 'precheck'
     Write-Result -Result ([pscustomobject]@{ Status=$(if ($job.DryRun) { 'DryRunFailed' } else { 'Blocked' }); Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$msg }) -LogDir $null
     Write-AuditEntry 'FAILED' 'precheck' $msg
     exit 1

@@ -89,7 +89,12 @@
 
     Note on the installer: passwords land on the process argument list at run
     time (a documented installer limitation - all silent passwords go on the
-    command line). Run on a trusted host.
+    command line). Anything that records process command lines keeps them
+    after the run: the Security event log when the policy "Include command
+    line in process creation events" is on (event 4688), Sysmon, or endpoint
+    security software. Run on a trusted host where nothing records them. The
+    fleet helper refuses to start an install where that policy is on; this
+    script on its own does not check.
 
     Run with -Help for a per-item usage summary.
 
@@ -411,6 +416,9 @@ PRE-FLIGHT (runs in -DryRun and real installs)
 NOTES
   * Version selection = point -InstallerPath at a different exe.
   * -ServiceAccount and -SslCertPath apply only when Kerberos Auth or Virtual App is selected.
+  * The installer gets the passwords on its command line. Anything that records process
+      command lines (event 4688 with command lines, Sysmon, endpoint security software)
+      keeps them after the run. Run where nothing records them.
   * More detail:  Get-Help .\Install-AccessConnector.ps1 -Detailed
 
 "@ | Write-Host

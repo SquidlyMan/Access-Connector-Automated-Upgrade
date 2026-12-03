@@ -161,6 +161,7 @@ Messages in `code` are quoted as the tool prints them, with `<...>` standing for
 | `this sign-in (...) cannot query Active Directory` | A Kerberos Auth connector was run without the scheduled-task route | Give a domain admin account when asked. With `-Mode Stage`, run `Run-Upgrade.cmd` signed in as a domain admin. |
 | `a built-in service account cannot rebuild the Kerberos keytab` | The helper was started as SYSTEM for a Kerberos Auth connector | Use a domain admin account |
 | `this server writes PowerShell command parameters to its event log` | Module logging policy is on | Exempt the server for the run |
+| `this server writes the command line of every new process to its Security event log` | The policy *Include command line in process creation events* is on; the vendor installer gets the passwords on its command line | Turn the policy off for that server for the run (1.5.3) |
 | `this connector is installed in FIPS mode; set EnableFips = $true` | The fleet entry does not ask for FIPS mode, but the connector has it | Add `EnableFips = $true` to the entry |
 | `the fleet entry asks for FIPS mode, but this connector is installed without it` | FIPS mode cannot be changed after install | Remove `EnableFips`, or reinstall in FIPS mode as the message says |
 | `a task named AccessConnectorUpgrade-RunAs is already running` | An earlier run is still working on that connector | Wait for it. Check `task-console_*.log` on the connector. |
