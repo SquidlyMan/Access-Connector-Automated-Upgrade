@@ -36,7 +36,7 @@ param(
 # were taken out; everything specific to a server is a parameter or is read from the server.
 
 $ErrorActionPreference = 'Stop'
-$script:Version   = '1.0.2'
+$script:Version   = '1.0.3'
 $script:UiWidth   = 78
 $script:Name      = 'Install-OpenSSHServer.ps1'
 $script:Started   = Get-Date
@@ -1389,6 +1389,17 @@ function Set-SshFirewallScope {
             if ($script:Problems.Count -eq $p0 -and -not $declined) { Add-Problem ('No OpenSSH-Server-In-TCP rule is in force, so the limit to ' + $wantText + ' is not applied.') 'firewall' } }
         elseif ($null -ne $others -and $others.Count -eq 0) {
             Add-Warning 'No enabled inbound firewall rule lets TCP 22 in, so SSH connections are most likely blocked. Give -AllowFrom with the networks that may connect, or enable rule OpenSSH-Server-In-TCP.' } } }
+function Get-PlannedSshdSettings { param($Gate)
+    # The settings the sshd_config step would set in a file that is not there to read yet
+    # (-WhatIf before the install, or before sshd has made it), as a list for a message. Sets
+    # the summary's password sign-in and banner lines to match.
+    $set = @('PubkeyAuthentication yes')
+    if ($Gate.Count -eq 0) { $set += @('PasswordAuthentication no', 'ChallengeResponseAuthentication no'); $script:R.PasswordSignIn = 'would be off' }
+    else { $script:R.PasswordSignIn = 'on (' + ($Gate -join '; ') + ')' }
+    if ($Banner) { $set += ('Banner ' + ($script:BannerFile -replace '\\', '/')); $script:R.Banner = 'would be set' } else { $script:R.Banner = 'not set' }
+    $list = $set[0]
+    if ($set.Count -gt 1) { $list = ($set[0..($set.Count - 2)] -join ', ') + ' and ' + $set[$set.Count - 1] }
+    return $list }
 function Update-SshdConfig {
     Write-Step 'sshd_config'
     $gate = New-Object System.Collections.Generic.List[string]
@@ -1398,21 +1409,28 @@ function Update-SshdConfig {
         else { $gate.Add('administrators_authorized_keys holds no valid key') } }
     elseif (-not $script:KeyFileOk) { $gate.Add('administrators_authorized_keys is not limited to Administrators and SYSTEM, so sshd ignores it') }
     if ($script:Pending) {
-        $set = @('PubkeyAuthentication yes')
-        if ($gate.Count -eq 0) { $set += @('PasswordAuthentication no', 'ChallengeResponseAuthentication no'); $script:R.PasswordSignIn = 'would be off' }
-        else { $script:R.PasswordSignIn = 'on (' + ($gate -join '; ') + ')' }
-        if ($Banner) { $set += ('Banner ' + ($script:BannerFile -replace '\\', '/')); $script:R.Banner = 'would be set' } else { $script:R.Banner = 'not set' }
-        $list = $set[0]
-        if ($set.Count -gt 1) { $list = ($set[0..($set.Count - 2)] -join ', ') + ' and ' + $set[$set.Count - 1] }
+        $list = Get-PlannedSshdSettings $gate
         Say ('Would make sshd_config from sshd_config_default before sshd first starts, and set ' + $list + ' in it.'); return }
     if (-not (Test-Path -LiteralPath $script:ConfigFile)) {
         # sshd makes sshd_config from sshd_config_default on its first start, with password
         # sign-in on. The script makes it the same way first, so sshd starts with it as set below.
         $default = Find-OpenSshTool 'sshd_config_default'
         if (-not $default) {
-            if (-not $script:ConfigAfterStart -and (Get-Service -Name sshd).Status -ne 'Running') {
+            $running = ((Get-Service -Name sshd).Status -eq 'Running')
+            if (-not $script:ConfigAfterStart -and -not $running) {
                 $script:ConfigAfterStart = $true
                 Say ('There is no sshd_config yet, and no sshd_config_default beside sshd.exe to make it from. sshd makes sshd_config on its first start, with password sign-in on until this step runs again, right after that start.') 'WARN'
+                return }
+            if ($script:ConfigAfterStart -and -not $running) {
+                # the step again after a start that was not made (-WhatIf, or declined at
+                # -Confirm): sshd has not made sshd_config, so there is nothing to set yet
+                $script:ConfigAfterStart = $false
+                if ($script:IsWhatIf) {
+                    $list = Get-PlannedSshdSettings $gate
+                    Say ('Would set ' + $list + ' in sshd_config right after sshd makes it on its first start.'); return }
+                $script:R.PasswordSignIn = 'not set: there is no sshd_config yet (sshd makes it on its first start, with password sign-in on)'
+                $script:R.Banner = 'not set'
+                Add-Warning 'sshd was not started, so it has not made sshd_config yet and nothing was set in it. sshd makes it on its first start, with password sign-in on: run this script again right after that start.'
                 return }
             $script:ConfigAfterStart = $false
             Add-Problem ('sshd_config was not found in ' + $script:SshDir + ', and there is no sshd_config_default beside sshd.exe to make it from.') 'config'; return }
