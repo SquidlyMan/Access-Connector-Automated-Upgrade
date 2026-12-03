@@ -764,7 +764,7 @@ The same thing with one connector in the group:
 }
 ```
 
-List each connector in one group only. A run that selects two groups listing the same connector stops before it contacts anything (since 1.5.3).
+List each connector in one group only. A run that selects two groups listing the same connector stops before it contacts anything (since 1.5.3; `-Mode Verify` only notes it).
 
 `-Connector` is different: it limits a run to the servers you name, but each server still gets the services of the group it is listed in.
 
@@ -1612,7 +1612,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 - Always name the connector with `-Connector`: `-ForceReinstall` acts on every selected connector that is already on the version.
 - The plan and the `YES` warning do not say that `-ForceReinstall` is on. Check the command before you type `YES`.
-- A connector left in its old group as well is refused by a run that selects both groups, before anything is contacted (since 1.5.3; 1.5.2 did it twice, once with each group's services, and with `-Parallel` or `-ParallelTenants` both at the same moment). A run with `-Tenant` naming only the new group still does it, with that group's services. The spreadsheet import refuses a connector in two rows.
+- A connector left in its old group as well is refused by a run that selects both groups, before anything is contacted (since 1.5.3; 1.5.2 did it twice, once with each group's services, and could do both at the same moment: with `-Parallel`, or with `-ParallelTenants` when it held the same place in both groups). A run with `-Tenant` naming only the new group still does it, with that group's services. The spreadsheet import refuses a connector in two rows.
 - Without `-ForceReinstall`, a connector already on the version is skipped: a service you removed from `Services` stays installed, and the run still ends `Success`.
 - Never remove one service with `msiexec ... REMOVE=...`: it fails and blanks saved settings (Engineering Notes).
 - If the fresh install fails after the uninstall, the server has no connector left. Fix the cause and run the same command again: it is then a clean install.
