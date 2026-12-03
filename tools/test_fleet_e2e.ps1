@@ -703,6 +703,64 @@ Invoke-TestCase 'Stage: the folder script answers ok only when the folders are t
         Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'it went on to copy files'
     } finally { Remove-Item -LiteralPath $pd -Force -ErrorAction SilentlyContinue }
 }
+Invoke-TestCase '-RemoteStageDir (1.5.3): a space, a quote, no drive or a dot folder stops before any connector is contacted, in every mode that uses it' {
+    if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
+    $err = Join-Path $base 'stagedir-errors.log'; $audit = Join-Path $base 'stagedir-audit.log'
+    $cases = @(
+        @{ Mode = 'Stage'; Dir = 'D:\Access Connector Update' }, @{ Mode = 'Verify'; Dir = 'D:\Access Connector Update' },
+        @{ Mode = 'SSH'; Dir = 'D:\Access Connector Update' }, @{ Mode = 'RepairKeytab'; Dir = 'D:\Access Connector Update' },
+        @{ Mode = 'WinRM'; Dir = 'D:\Access Connector Update' },
+        @{ Mode = 'Stage'; Dir = "C:\Connector's stage" }, @{ Mode = 'Stage'; Dir = 'AccessConnectorUpdate' },
+        @{ Mode = 'Stage'; Dir = 'C:\' }, @{ Mode = 'Stage'; Dir = '\\server\share\stage' },
+        @{ Mode = 'Stage'; Dir = 'C:/ProgramData/stage' }, @{ Mode = 'Stage'; Dir = 'C:\..\stage' }, @{ Mode = 'Stage'; Dir = 'C:\stage&calc' })
+    foreach ($c in $cases) {
+        Set-FakeSsh @{}; Clear-Calls
+        $r = Invoke-Tool @('-Mode', $c.Mode, '-Tenant', 'TENANT2', '-RemoteStageDir', $c.Dir, '-ErrorLog', $err, '-AuditLog', $audit) -NoInput
+        $what = "-Mode $($c.Mode) -RemoteStageDir '$($c.Dir)'"
+        Assert-True ($r.Code -eq 1) "${what}: exit $($r.Code): $($r.Text)"
+        Assert-True ($r.Text.Contains("-RemoteStageDir must be a full path on the connector's own drive, such as C:\ProgramData\AccessConnectorUpdate, with folder names of letters, digits, dot, dash and underscore only (no spaces or quotes). Given: $($c.Dir)")) "${what}: no message: $($r.Text)"
+        Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) "${what}: a connector was contacted"
+        Assert-True ($r.Text -notmatch 'SSH sign-in check' -and $r.Text -notmatch 'Type YES' -and $r.Text -notmatch 'Passwords? for tenant' -and $r.Text -notmatch 'no terminal to type it in') "${what}: it went on: $($r.Text)"
+        $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
+        Assert-True ($line -match ' outcome=FAILED ' -and $line -match ' stage=precheck ') "${what}: audit line: $line"
+    }
+    Assert-True (@(Get-Content -LiteralPath $err | Where-Object { $_ -match '\[precheck\] -RemoteStageDir must be a full path' }).Count -eq $cases.Count) 'not one error-log entry per run'
+}
+Invoke-TestCase '-RemoteStageDir (1.5.3): a plain folder of another name is used, trailing backslash dropped, with a note that it is not locked; the default name gets no note' {
+    if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
+    foreach ($f in 'Installers/Access-Connector-Installer.exe','Configs/tenant2-es-config.json','TrustedCerts/ca.pem') { if (-not (Test-Path -LiteralPath (Join-Path $base $f))) { $null = New-Item -ItemType File -Force -Path (Join-Path $base $f) } }
+    $note = '[note] -RemoteStageDir: only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, so C:\Stage-2.x_test keeps the permissions it inherits. Make sure only administrators can read or change it.'
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local', '-RemoteStageDir', 'C:\Stage-2.x_test\')
+    Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text.Contains($note)) "no note: $($r.Text)"
+    Assert-True ($r.Text.Contains('connector4.example.local: staged in C:\Stage-2.x_test ') -and $r.Text.Contains('C:\Stage-2.x_test\Run-Upgrade.cmd') -and $r.Text.Contains('-File C:\Stage-2.x_test\Invoke-ConnectorUpgradeLocal.ps1 -Prompt')) "folder not named as given: $($r.Text)"
+    Assert-True (-not $r.Text.Contains('Stage-2.x_test\\')) 'the trailing backslash was kept'
+    $mk = Get-SentScript @(Get-Calls $sshLog)[0]
+    Assert-True ($mk.Contains("`$dirs='C:\Stage-2.x_test','C:\Stage-2.x_test\Logs',") -and $mk.Contains("if((Split-Path -Leaf 'C:\Stage-2.x_test') -eq 'AccessConnectorUpdate')")) "folder script: $mk"
+    $stage = Join-Path $remote 'connector4.example.local/Stage-2.x_test'
+    foreach ($f in 'Invoke-ConnectorUpgradeLocal.ps1','job.json','Run-Upgrade.cmd','Logs') { Assert-True (Test-Path -LiteralPath (Join-Path $stage $f)) "not staged: $f" }
+    # Verify starts the helper from the same folder
+    New-VerifyResult 'connector4.example.local' $three
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Mode', 'Verify', '-Connector', 'connector4.example.local', '-RemoteStageDir', 'C:\Stage-2.x_test')
+    Assert-True ($r.Code -eq 0) "Verify: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text.Contains($note)) 'Verify: no note'
+    Assert-True (@(Get-Calls $sshLog | Where-Object { $_.EndsWith('powershell -NoProfile -ExecutionPolicy Bypass -File C:\Stage-2.x_test\Invoke-ConnectorUpgradeLocal.ps1 -VerifyOnly 2>&1') }).Count -eq 1) "Verify: the helper was not started from the folder: $(@(Get-Calls $sshLog) -join ' | ')"
+    # the default name, written with a trailing backslash: no note
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local', '-RemoteStageDir', 'C:\ProgramData\AccessConnectorUpdate\')
+    Assert-True ($r.Code -eq 0) "default: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -notmatch '\[note\] -RemoteStageDir') "default: a note: $($r.Text)"
+    Assert-True ($r.Text.Contains('connector4.example.local: staged in C:\ProgramData\AccessConnectorUpdate ')) "default: $($r.Text)"
+    # WinRM mode does not lock the folder when it makes it, so no note there (here it then stops: WinRM needs Windows)
+    $r = Invoke-Tool @('-Mode', 'WinRM', '-Tenant', 'TENANT2', '-RemoteStageDir', 'C:\Stage-2.x_test') -NoInput
+    Assert-True ($r.Code -eq 1 -and $r.Text -match '-Mode WinRM needs Windows' -and $r.Text -notmatch '\[note\] -RemoteStageDir') "WinRM: exit $($r.Code): $($r.Text)"
+    # Discover ignores the switch and does not check it
+    $r = Invoke-Tool @('-Mode', 'Discover', '-Connector', 'connector1.example.local', '-RemoteStageDir', 'D:\Access Connector Update', '-ExportCsv', (Join-Path $base 'sheets/stagedir-discover.csv'))
+    Assert-True ($r.Code -eq 0) "Discover: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match '\[ignored\] -RemoteStageDir has no effect with -Mode Discover\.' -and $r.Text -notmatch 'must be a full path') "Discover: $($r.Text)"
+}
 Invoke-TestCase 'helper: -Schedule with -RunAsTask is refused before anything is asked or written' {
     $hp = Join-Path $fd 'Invoke-ConnectorUpgradeLocal.ps1'
     $err = Join-Path $base 'helper-errors.log'; $audit = Join-Path $base 'helper-audit.log'

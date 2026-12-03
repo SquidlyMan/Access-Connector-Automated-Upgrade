@@ -71,7 +71,7 @@ A missing fleet file is allowed only with `-Connector` and neither `-Fleet` nor 
 |---|---|
 | `-SshUser <name>` | SSH account for every connector in this run. Default: `SshUser` per connector in the fleet file, else `administrator`. With `-Mode Discover` it is also written to the `SshUser` column. |
 | `-SshKey <path>` | SSH private key file. Default: your SSH configuration or agent. |
-| `-RemoteStageDir <path>` | Folder used on each connector. Default `C:\ProgramData\AccessConnectorUpdate`. |
+| `-RemoteStageDir <path>` | Folder used on each connector. Default `C:\ProgramData\AccessConnectorUpdate`. A full path on the connector's own drive whose folder names hold only letters, digits, dot, dash and underscore (no spaces); anything else stops the run before a connector is contacted. Only a folder named `AccessConnectorUpdate` is locked to Administrators and SYSTEM; for any other name the run says so in a `[note]` before it starts. |
 | `-Credential <cred>` | WinRM only: one credential for every tenant. Default: asked per tenant. |
 | `-RunAsCredential <cred>` | Kerberos Auth connectors: the domain admin account the install runs under. Default: asked per tenant in SSH mode; WinRM mode reuses its sign-in. |
 | `-Authentication <type>` | WinRM only: `Negotiate` (default), `Kerberos`, `CredSSP` or `Default`. |
