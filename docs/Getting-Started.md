@@ -958,7 +958,7 @@ Test-WSMan connector1.example.local
 - To type the sign-in once for every tenant instead of once per tenant, add `-Credential (Get-Credential)`.
 - A sign-in that a connector refuses ("Could not sign in to <host> over WinRM as ...") stops the run at that connector, in a dry run too, so a wrong password is not tried on every connector (section 13).
 
-**Tested:** WinRM upgrades of three connectors without Kerberos Auth, one at a time, and a WinRM dry run of three connectors without Kerberos Auth with version 1.5.1 (`DryRunPassed`, the operator's report). Not yet proven: Kerberos Auth connectors over WinRM (section 5.2), a real WinRM upgrade with version 1.4.0 of the tool or later, and the stop at the first connector for an account that does not exist (`0x8009030e`): 1.5.1 did not stop there, and 1.5.2's fix is tested offline only.
+**Tested:** WinRM upgrades of three connectors without Kerberos Auth, one at a time, and a WinRM dry run of three connectors without Kerberos Auth with version 1.5.1 (`DryRunPassed`, the operator's report). With version 1.5.2, a WinRM dry run with an account that does not exist stopped at the first connector (`0x8009030e`) and did not try the other two; 1.5.1 had tried every connector. Not yet proven: Kerberos Auth connectors over WinRM (section 5.2), and a real WinRM upgrade with version 1.4.0 of the tool or later.
 
 ### 14.3 Some connectors allow SSH, others only WinRM
 
@@ -1199,7 +1199,7 @@ Unregister-ScheduledTask -TaskName AccessConnectorUpgrade -Confirm:$false
 - Stage needs SSH. With WinRM only, have someone start the WinRM run at the start of the window.
 - Until the job has run, Task Scheduler holds the Windows password of the account it runs as, for Kerberos Auth a domain admin's. Schedule close to the window, and cancel (step 5) a job you no longer need.
 
-**Tested:** Stage, then `Run-Upgrade.cmd` run by hand as a domain admin, on one connector with all four services and a usable keytab afterwards. With version 1.5.1, on one connector without Kerberos Auth: Stage with `-DryRun`, then `-Prompt -Schedule` by Remote Desktop as a domain admin; the job ran as that account at the set time, ended `DryRunPassed`, and deleted itself, and `secrets.dat` was gone. Over SSH, 1.5.1 stopped with `Access is denied`. Not yet run: 1.5.2's `-Schedule` (over `ssh -t`, the account prompt, `-RunAsUser`), a job with Kerberos Auth, and a job that never ran (the expiry).
+**Tested:** Stage, then `Run-Upgrade.cmd` run by hand as a domain admin, on one connector with all four services and a usable keytab afterwards. With version 1.5.1, on one connector without Kerberos Auth: Stage with `-DryRun`, then `-Prompt -Schedule` by Remote Desktop as a domain admin; the job ran as that account at the set time, ended `DryRunPassed`, and deleted itself, and `secrets.dat` was gone. Over SSH, 1.5.1 stopped with `Access is denied`. With version 1.5.2, over `ssh -t` signed in by key: on one connector without Kerberos Auth, after Stage with `-DryRun`, a domain account was typed at the account prompt, the job ran as that account at the set time, ended `DryRunPassed`, and deleted itself, and `secrets.dat` was gone; on a connector with Kerberos Auth, a local account typed at the prompt was refused and nothing was written. Not yet run: `-RunAsUser` with `-Schedule`, a job with Kerberos Auth, and a job that never ran (the expiry).
 
 ### 14.9 Two forests with no trust, one admin machine
 
@@ -1366,7 +1366,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 - To rebuild an empty keytab the same way, run the helper on the connector with `-RepairKeytab`, signed in there as a domain admin (section 5.1). Not tested by hand.
 - To run it at a set time instead, the domain admin schedules it on the server as in 14.8, step 3, and gives their own account at the prompt for the account the job runs as (Enter offers it when they are signed in with it). The job runs under that account, and deletes itself, with the account's password that Task Scheduler keeps, when its run ends. The password is typed only on the server, also over `ssh -t`.
 
-**Tested:** Stage, then `Run-Upgrade.cmd` signed in as a domain admin, on one connector with four services and a usable keytab afterwards. A scheduled job (`-Schedule`) ran under a domain admin with 1.5.1, on a connector without Kerberos Auth, as a dry run (14.8). Not yet run: a scheduled job on a connector with Kerberos Auth, and 1.5.2's account prompt.
+**Tested:** Stage, then `Run-Upgrade.cmd` signed in as a domain admin, on one connector with four services and a usable keytab afterwards. A scheduled job (`-Schedule`) ran under a domain admin with 1.5.1, and with 1.5.2 over `ssh -t` under a domain account typed at its account prompt, each on a connector without Kerberos Auth, as a dry run (14.8). On a connector with Kerberos Auth, 1.5.2 refused a local account at that prompt. Not yet run: a scheduled job on a connector with Kerberos Auth.
 
 ### 14.15 A connector server that is not in the domain
 
