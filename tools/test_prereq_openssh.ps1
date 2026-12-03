@@ -521,6 +521,86 @@ $wi = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.V
 $outside = @($wi | Where-Object { $_.Extent.StartOffset -lt $fnImport[0].Extent.StartOffset -or $_.Extent.EndOffset -gt $fnImport[0].Extent.EndOffset })
 Check '-WhatIf and -Confirm preferences are set nowhere but in Import-UsedModules' ($wi.Count -gt 0 -and $outside.Count -eq 0) (($outside | ForEach-Object { $_.Extent.Text + '@' + $_.Extent.StartLineNumber }) -join ', ')
 
+# ---- 1.0.3 the login-alert task ($script:AlertCode): every sign-in after the record kept in the
+# registry is reported once, however many other sshd events follow it and however long ago it
+# was logged. The task's code runs against stand-ins for the event log (newest first unless
+# -Oldest, as Get-WinEvent returns them), the registry and Write-EventLog, in a scope of its own.
+$alertBad = New-Object System.Collections.Generic.List[string]   # shared by every case below
+function New-AlertSim { param($Bookmark)
+    $s = @{ Log = New-Object System.Collections.Generic.List[object]; Reg = $null; Alerts = New-Object System.Collections.Generic.List[string]; Bad = $alertBad; Saves = 0; Reads = 0 }
+    if ($null -ne $Bookmark) { $s.Reg = @{ LastRecordId = [long]$Bookmark } }
+    return $s }
+function Add-SimEvent { param($Sim, [long]$Id, [string]$Text, [int]$MinutesAgo = 1, [int]$EventId = 4, [switch]$InProperties)
+    $msg = $Text; $props = @()
+    if ($InProperties) { $msg = ''; $props = @([pscustomobject]@{ Value = 'sshd' }, [pscustomobject]@{ Value = $Text }) }
+    $Sim.Log.Add([pscustomobject]@{ RecordId = $Id; Id = $EventId; TimeCreated = (Get-Date).AddMinutes(-$MinutesAgo); Message = $msg; Properties = $props }) }
+function Invoke-AlertSim { param($Sim)
+    $AlertSim = $Sim
+    function Test-Path { param($Path) if ($Path -ne 'HKLM:\SOFTWARE\SSHLoginAlert') { $AlertSim.Bad.Add("Test-Path $Path") }; return ($null -ne $AlertSim.Reg) }
+    function New-Item { param($Path, [switch]$Force) if ($null -eq $AlertSim.Reg) { $AlertSim.Reg = @{} } }
+    function Get-ItemProperty { param($Path, $Name) if ($AlertSim.Reg -and $AlertSim.Reg.ContainsKey($Name)) { [pscustomobject]@{ $Name = $AlertSim.Reg[$Name] } } }
+    function New-ItemProperty { param($Path, $Name, $Value, $PropertyType, [switch]$Force) if ($Name -ne 'LastRecordId' -or $PropertyType -ne 'QWord') { $AlertSim.Bad.Add("New-ItemProperty $Name $PropertyType") }; $AlertSim.Reg[$Name] = [long]$Value; $AlertSim.Saves++ }
+    function Write-EventLog { param($LogName, $Source, $EventId, $EntryType, $Message) if ($LogName -ne 'Application' -or $Source -ne 'SSHLoginAlert' -or $EventId -ne 1000 -or $EntryType -ne 'Warning') { $AlertSim.Bad.Add("Write-EventLog $LogName $Source $EventId $EntryType") }; $AlertSim.Alerts.Add($Message) }
+    function Get-WinEvent { param([string]$LogName, [hashtable]$FilterHashtable, [string]$FilterXPath, [long]$MaxEvents = 0, [switch]$Oldest)
+        $wantId = $null; $after = $null; $since = $null
+        if ($FilterHashtable) { $LogName = $FilterHashtable['LogName']; $wantId = $FilterHashtable['Id']; $since = $FilterHashtable['StartTime'] }
+        if ($FilterXPath) {
+            if ($FilterXPath -notmatch '^\*\[System\[\(EventID=(\d+)\) and \(EventRecordID>(\d+)\)\]\]$') { $AlertSim.Bad.Add("XPath $FilterXPath"); return }
+            $wantId = [int]$Matches[1]; $after = [long]$Matches[2]; $AlertSim.Reads++ }
+        if ($LogName -ne 'OpenSSH/Operational') { $AlertSim.Bad.Add("log $LogName"); return }
+        $out = @($AlertSim.Log | Where-Object { ($null -eq $wantId -or $_.Id -eq $wantId) -and ($null -eq $after -or $_.RecordId -gt $after) -and ($null -eq $since -or $_.TimeCreated -ge $since) } | Sort-Object RecordId)
+        if (-not $Oldest) { [array]::Reverse($out) }
+        if ($MaxEvents -gt 0) { $out = @($out | Select-Object -First $MaxEvents) }
+        $out }
+    & ([scriptblock]::Create($script:AlertCode)) }
+function Get-SimLast { param($Sim) if ($Sim.Reg -and $Sim.Reg.ContainsKey('LastRecordId')) { return [long]$Sim.Reg['LastRecordId'] }; return $null }
+$signIn = 'Accepted publickey for admin from 192.0.2.10 port 50000 ssh2: ED25519 SHA256:example'
+$noise = 'Connection closed by 192.0.2.20 port 50001 [preauth]'
+# the case the review found: a sign-in, then 699 other sshd events before the task reads the log
+$sim = New-AlertSim 1000
+Add-SimEvent $sim 1001 $signIn
+for ($i = 1002; $i -le 1700; $i++) { Add-SimEvent $sim $i $noise }
+Invoke-AlertSim $sim *> $null
+Check 'login alert: a sign-in followed by 699 other sshd events is reported' ($sim.Alerts.Count -eq 1 -and $sim.Alerts[0] -match '^SSH sign-in on .* UTC: Accepted publickey for admin from 192\.0\.2\.10 ' -and (Get-SimLast $sim) -eq 1700) ("alerts=$($sim.Alerts.Count) last=$(Get-SimLast $sim) " + ($sim.Alerts -join '|'))
+Check 'login alert: the log read oldest first, 500 at a time, the record saved after each batch' ($sim.Reads -eq 2 -and $sim.Saves -ge 2) "reads=$($sim.Reads) saves=$($sim.Saves)"
+$sim.Alerts.Clear(); Invoke-AlertSim $sim *> $null
+Check 'login alert: the next run with nothing new reports nothing and keeps the record' ($sim.Alerts.Count -eq 0 -and (Get-SimLast $sim) -eq 1700) "alerts=$($sim.Alerts.Count) last=$(Get-SimLast $sim)"
+Add-SimEvent $sim 1701 $noise; Add-SimEvent $sim 1702 ($signIn -replace 'admin', 'second')
+Invoke-AlertSim $sim *> $null
+Check 'login alert: a later sign-in is reported once, the earlier one not again' ($sim.Alerts.Count -eq 1 -and $sim.Alerts[0] -match 'for second from' -and (Get-SimLast $sim) -eq 1702) ("last=$(Get-SimLast $sim) " + ($sim.Alerts -join '|'))
+# sign-ins spread over three batches, each reported once and in order
+$sim = New-AlertSim 10
+for ($i = 11; $i -le 1260; $i++) { $t = $noise; if ($i -eq 11) { $t = $signIn -replace 'admin', 'one' } elseif ($i -eq 600) { $t = $signIn -replace 'admin', 'two' } elseif ($i -eq 1260) { $t = $signIn -replace 'admin', 'three' }; Add-SimEvent $sim $i $t }
+Invoke-AlertSim $sim *> $null
+Check 'login alert: sign-ins in three batches of events each reported once, in order' ($sim.Alerts.Count -eq 3 -and $sim.Alerts[0] -match 'for one ' -and $sim.Alerts[1] -match 'for two ' -and $sim.Alerts[2] -match 'for three ' -and $sim.Reads -eq 3 -and (Get-SimLast $sim) -eq 1260) ("reads=$($sim.Reads) last=$(Get-SimLast $sim) " + ($sim.Alerts -join '|'))
+# a sign-in logged more than an hour before the task reads the log (no event since to start it)
+$sim = New-AlertSim 50
+Add-SimEvent $sim 51 $signIn 180; Add-SimEvent $sim 52 $noise 120
+Invoke-AlertSim $sim *> $null
+Check 'login alert: a sign-in logged three hours before the run is still reported' ($sim.Alerts.Count -eq 1 -and (Get-SimLast $sim) -eq 52) ("alerts=$($sim.Alerts.Count) last=$(Get-SimLast $sim)")
+# no record kept: only the last hour, as before
+$sim = New-AlertSim $null
+Add-SimEvent $sim 1 ($signIn -replace 'admin', 'old') 180; Add-SimEvent $sim 2 $noise 170; Add-SimEvent $sim 3 ($signIn -replace 'admin', 'new') 10; Add-SimEvent $sim 4 $noise 5
+Invoke-AlertSim $sim *> $null
+Check 'login alert: no record kept: the sign-ins of the last hour only' ($sim.Alerts.Count -eq 1 -and $sim.Alerts[0] -match 'for new ' -and (Get-SimLast $sim) -eq 4) ("last=$(Get-SimLast $sim) " + ($sim.Alerts -join '|'))
+$sim = New-AlertSim 0
+Add-SimEvent $sim 7 $signIn 180
+Invoke-AlertSim $sim *> $null
+Check 'login alert: no record and nothing in the last hour: nothing reported, nothing read' ($sim.Alerts.Count -eq 0 -and $sim.Reads -eq 0 -and (Get-SimLast $sim) -eq 0) ("reads=$($sim.Reads) last=$(Get-SimLast $sim)")
+# the log cleared: its numbers start again below the record kept
+$sim = New-AlertSim 9000
+Add-SimEvent $sim 1 $noise 3; Add-SimEvent $sim 2 $signIn 2; Add-SimEvent $sim 3 $noise 1
+Invoke-AlertSim $sim *> $null
+Check 'login alert: log cleared (numbers below the record): its sign-ins reported' ($sim.Alerts.Count -eq 1 -and (Get-SimLast $sim) -eq 3) ("alerts=$($sim.Alerts.Count) last=$(Get-SimLast $sim)")
+# what is and is not a sign-in
+$sim = New-AlertSim 100
+Add-SimEvent $sim 101 'Failed password for admin from 192.0.2.30 port 50002 ssh2'
+Add-SimEvent $sim 102 $signIn -EventId 2
+Add-SimEvent $sim 103 'Accepted password for admin from 192.0.2.40 port 50003 ssh2' -InProperties
+Invoke-AlertSim $sim *> $null
+Check 'login alert: failed sign-ins and other event IDs raise nothing; text read from the properties' ($sim.Alerts.Count -eq 1 -and $sim.Alerts[0] -match 'UTC: sshd Accepted password for admin from 192\.0\.2\.40 ' -and (Get-SimLast $sim) -eq 103) ("last=$(Get-SimLast $sim) " + ($sim.Alerts -join '|'))
+Check 'login alert: every query, registry write and event the task made in these runs is one the stand-ins know' ($alertBad.Count -eq 0) ($alertBad -join '|')
+
 try { Remove-Item -LiteralPath $work -Recurse -Force } catch { "note: could not remove $work" }
 if ($global:Fail) { 'TESTS FAILED'; exit 1 }
 'ALL TESTS PASSED'

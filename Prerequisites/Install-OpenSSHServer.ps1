@@ -89,26 +89,45 @@ $script:R = [ordered]@{
 # The scheduled task -LoginAlert registers runs this as SYSTEM (Windows PowerShell 5.1) each time
 # sshd writes an event. sshd logs every informational message under event ID 4, so only lines
 # saying "Accepted <method> for" (a sign-in) raise an alert, and each event is reported once: the
-# last record seen is kept in the registry. Event text is only ever written to another event,
-# never run, so a name chosen by whoever connects cannot become a command.
+# last record seen is kept in the registry. Each run reads every event 4 after that record, oldest
+# first, 500 at a time, saving the record after each batch, so a burst of other sshd events (a few
+# hundred short connections, say) cannot push a sign-in out of reach, and a sign-in is reported
+# however long ago it was logged. Up to 200 batches a run; the rest waits for the next run. With
+# no record kept (or the log cleared, so its numbers start again), it starts at the first event of
+# the last hour. Event text is only ever written to another event, never run, so a name chosen by
+# whoever connects cannot become a command.
 $script:AlertCode = @'
 $ErrorActionPreference = 'SilentlyContinue'
 $k = 'HKLM:\SOFTWARE\SSHLoginAlert'
+$log = 'OpenSSH/Operational'
 if (-not (Test-Path -Path $k)) { $null = New-Item -Path $k -Force }
 $last = [long]0
 $v = Get-ItemProperty -Path $k -Name LastRecordId
 if ($v) { $last = [long]$v.LastRecordId }
-$ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'OpenSSH/Operational'; Id = 4; StartTime = (Get-Date).AddHours(-1) } -MaxEvents 500 | Sort-Object RecordId)
-if ($ev.Count -gt 0 -and [long]$ev[$ev.Count - 1].RecordId -lt $last) { $last = [long]0 }
-foreach ($e in $ev) {
-    if ([long]$e.RecordId -le $last) { continue }
-    $text = [string]$e.Message
-    if (-not $text) { $text = (@($e.Properties | ForEach-Object { [string]$_.Value }) -join ' ') }
-    if ($text -match 'Accepted \S+ for ') {
-        $msg = 'SSH sign-in on ' + $env:COMPUTERNAME + ' at ' + $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC: ' + ($text -replace '\s+', ' ').Trim()
-        Write-EventLog -LogName Application -Source 'SSHLoginAlert' -EventId 1000 -EntryType Warning -Message $msg
+$top = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 4 } -MaxEvents 1)
+if ($top.Count -gt 0 -and [long]$top[0].RecordId -lt $last) { $last = [long]0 }
+$from = $last
+if ($last -eq 0) {
+    $from = [long]-1
+    $first = @(Get-WinEvent -FilterHashtable @{ LogName = $log; Id = 4; StartTime = (Get-Date).AddHours(-1) } -Oldest -MaxEvents 1)
+    if ($first.Count -gt 0) { $from = [long]$first[0].RecordId - 1 }
+}
+for ($n = 0; $from -ge 0 -and $n -lt 200; $n++) {
+    $before = $from
+    $ev = @(Get-WinEvent -LogName $log -FilterXPath ('*[System[(EventID=4) and (EventRecordID>' + $from + ')]]') -Oldest -MaxEvents 500 | Sort-Object RecordId)
+    foreach ($e in $ev) {
+        if ([long]$e.RecordId -le $from) { continue }
+        $text = [string]$e.Message
+        if (-not $text) { $text = (@($e.Properties | ForEach-Object { [string]$_.Value }) -join ' ') }
+        if ($text -match 'Accepted \S+ for ') {
+            $msg = 'SSH sign-in on ' + $env:COMPUTERNAME + ' at ' + $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss') + ' UTC: ' + ($text -replace '\s+', ' ').Trim()
+            Write-EventLog -LogName Application -Source 'SSHLoginAlert' -EventId 1000 -EntryType Warning -Message $msg
+        }
+        $from = [long]$e.RecordId
+        $last = $from
     }
-    $last = [long]$e.RecordId
+    $null = New-ItemProperty -Path $k -Name LastRecordId -Value $last -PropertyType QWord -Force
+    if ($ev.Count -lt 500 -or $from -eq $before) { break }
 }
 $null = New-ItemProperty -Path $k -Name LastRecordId -Value $last -PropertyType QWord -Force
 '@
@@ -287,7 +306,7 @@ function Show-Help {
     Write-UiText ('Default shell. ' + $script:Pwsh7Note)
     Write-UiText 'Accounts. administrators_authorized_keys serves every member of the local Administrators group, which is what the Access Connector tool signs in with. For other accounts OpenSSH reads .ssh\authorized_keys in that user''s profile; this script does not write that file.'
     Write-UiText 'Group Policy. When Group Policy manages a firewall profile and ignores local rules, the rule changed here has no effect on that profile; set the limit in that policy. The script says so when it sees this. With -AllowFrom the run then fails, because the limit is not in force; without it, that is a warning.'
-    Write-UiText 'Login alert. It needs sshd to log to the event log, which is the default (not SyslogFacility LOCAL0). The first run of the task starts after the newest event, so earlier sign-ins are not reported.'
+    Write-UiText 'Login alert. It needs sshd to log to the event log, which is the default (not SyslogFacility LOCAL0). The first run of the task starts after the newest event, so earlier sign-ins are not reported. Each run reads every sshd event after the last one it saw, oldest first, so other sshd events logged after a sign-in, however many, cannot hide it.'
     Write-UiText 'Undo. Password sign-in back on: set PasswordAuthentication yes in C:\ProgramData\ssh\sshd_config, then Restart-Service sshd. Banner off: Banner none, then restart sshd. Default shell back to cmd.exe: Remove-ItemProperty HKLM:\SOFTWARE\OpenSSH -Name DefaultShell. Login alert off: Unregister-ScheduledTask -TaskName SSH-Login-Alert. OpenSSH Server off altogether: Stop-Service sshd, then Remove-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; C:\ProgramData\ssh stays, with the keys and settings, until you delete it.'
     Write-UiSection 'REQUIREMENTS'
     Write-UiText 'Windows Server 2019 or later, or Windows 10 1809 or later, and an elevated 64-bit Windows PowerShell 5.1 (or an administrator account over Invoke-Command). The install needs Windows Update, a WSUS whose policy allows Features on Demand ("Specify settings for optional component installation and component repair"), or -Source. On older Windows install Win32-OpenSSH first; this script then configures it.'
