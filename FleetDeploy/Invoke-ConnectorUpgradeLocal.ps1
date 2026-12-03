@@ -34,7 +34,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.5.2'
+$script:Version  = '1.5.3'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -298,6 +298,59 @@ function Test-DomainReach {
         $script:DomainReachDetail = 'the directory search returned nothing'
         return $false
     } catch { $script:DomainReachDetail = ([string]$_.Exception.Message -replace '\s+', ' ').Trim(); return $false }
+}
+# Locks the tool's staging folder to Administrators and SYSTEM, then reads the result back.
+# Returns '' when the folder is locked, otherwise why not. The orchestrator takes this function's
+# text from this file and runs it on the connector over SSH and WinRM before it copies anything
+# there, so it uses nothing else from this script, and its body holds no comment (over SSH it
+# travels on the command line).
+# - The folder: owner Administrators, inheritance removed, full control for Administrators and
+#   SYSTEM, and every other entry removed. Whoever made the folder first owns it until then, and
+#   could open it again; an entry someone added stays unless it is removed.
+# - Everything in it, one folder at a time from the top, each folder only once it is locked, so
+#   nothing new can appear in it meanwhile: owner Administrators, and the access list reset to
+#   what it inherits from the folder (files a non-administrator owned, or opened to others with
+#   entries of their own, are locked too). A junction or symbolic link is refused, never
+#   followed: the tool makes none, and icacls would change what it points to. (/L all the same.)
+# - The check: the folder inherits nothing, and nobody but Administrators and SYSTEM owns the
+#   folder or anything in it, or is named in an entry of any of them.
+function Lock-StageFolder { param([string]$Path)
+    $ok = 'S-1-5-32-544', 'S-1-5-18'
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    $ln = [IO.FileAttributes]::ReparsePoint
+    $ic = { $null = & icacls.exe @args 2>&1; if ($LASTEXITCODE -ne 0) { throw ('icacls ' + ($args -join ' ') + " ended with exit code $LASTEXITCODE") } }
+    $all = New-Object System.Collections.ArrayList
+    $todo = New-Object System.Collections.Queue
+    try {
+        if ((Get-Item -LiteralPath $Path -Force -ErrorAction Stop).Attributes -band $ln) { throw "$Path is a junction or symbolic link, which the tool never makes: remove it" }
+        & $ic $Path /setowner '*S-1-5-32-544' /L /Q
+        & $ic $Path /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /L /Q
+        foreach ($r in @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $false, $sid))) {
+            $s = [string]$r.IdentityReference.Value
+            if ($ok -notcontains $s) { & $ic $Path /remove "*$s" /L /Q }
+        }
+        [void]$all.Add($Path); $todo.Enqueue($Path)
+        while ($todo.Count) {
+            $d = [string]$todo.Dequeue()
+            $kids = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop)
+            if (-not $kids.Count) { continue }
+            foreach ($k in $kids) { if ($k.Attributes -band $ln) { throw "$($k.FullName) is a junction or symbolic link, which the tool never makes: remove it" } }
+            & $ic "$d\*" /setowner '*S-1-5-32-544' /L /C /Q
+            & $ic "$d\*" /reset /L /C /Q
+            foreach ($k in $kids) { [void]$all.Add($k.FullName); if ($k.PSIsContainer) { $todo.Enqueue($k.FullName) } }
+        }
+        foreach ($p in $all) {
+            $a = Get-Acl -LiteralPath $p
+            $o = [string]$a.GetOwner($sid).Value
+            if ($ok -notcontains $o) { throw "$p is owned by $o" }
+            if (($p -eq $Path) -and -not $a.AreAccessRulesProtected) { throw "$p still inherits from its parent folder" }
+            foreach ($r in @($a.GetAccessRules($true, $true, $sid))) {
+                $s = [string]$r.IdentityReference.Value
+                if ($ok -notcontains $s) { throw "$p still gives access to $s" }
+            }
+        }
+    } catch { return [string]$_.Exception.Message }
+    return ''
 }
 function Get-PrivateFolder { param([string]$Here, [string]$Name = 'KeytabBackup', [switch]$Strict)
     # A folder beside this script that only Administrators and SYSTEM can read. With -Strict it
@@ -1235,13 +1288,13 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         if ($old -and [string]$old.State -eq 'Running') { throw "a task named $taskName is already running on this server (an earlier run is still working); nothing was started" }
         if ($old) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop }
         # The scripts in this folder are about to run under a privileged account, so make sure
-        # only Administrators and SYSTEM can change or read anything in it.
+        # only Administrators and SYSTEM can change or read anything in it: the folder and
+        # everything in it (Lock-StageFolder, the same lock the orchestrator applies when it
+        # stages the folder).
         # Done only for the tool's own staging folder, never for an arbitrary folder someone copied the script to.
         if ((Split-Path -Leaf $here) -eq 'AccessConnectorUpdate') {
-            $null = & icacls.exe $here /setowner '*S-1-5-32-544' /T /C /Q 2>&1
-            $ownExit = $LASTEXITCODE
-            $null = & icacls.exe $here /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q 2>&1
-            if ($LASTEXITCODE -ne 0 -or $ownExit -ne 0) { throw "could not restrict access to $here (icacls exit $ownExit / $LASTEXITCODE)" }
+            $lockWhy = Lock-StageFolder $here
+            if ($lockWhy) { throw "could not restrict access to ${here}: $lockWhy" }
         } else { Say "This folder is not named AccessConnectorUpdate, so its permissions are left as they are. Make sure only administrators can write to $here." 'WARN' }
         # -NonInteractive and an empty standard input: anything that tries to ask a question fails
         # at once instead of waiting where nobody can answer.

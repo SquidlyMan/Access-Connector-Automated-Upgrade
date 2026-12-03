@@ -39,7 +39,7 @@ Copied to `C:\ProgramData\AccessConnectorUpdate` on the connector (changeable wi
 | `job.json` | What to install: file names, services, service account name, syslog, install folder, FIPS mode, ports, proxy host, port, user and direct hosts, flags. No passwords. |
 | `Run-Upgrade.cmd` | Lets you run the same job by hand on the connector |
 
-When the folder is created it is locked so that only Administrators and SYSTEM can read or change it, because the scripts in it run with high privilege.
+Before anything is copied, the folder is locked so that only Administrators and SYSTEM can read or change it or anything in it, because the scripts in it run with high privilege. This happens at every run, over SSH and WinRM alike, and again before the run-as task starts, not only when the folder is first made: Administrators become the owner of the folder and of everything in it, the folder keeps only the entries for Administrators and SYSTEM, everything in it is reset to what it inherits from the folder, and the result is read back. A junction or symbolic link in the folder, or a lock that does not hold, stops that connector with nothing copied (Security). Since 1.5.3; before, only the folder's own list was set, and not over WinRM.
 
 ### On the connector
 
@@ -162,7 +162,7 @@ A connector that cannot be reached is listed on screen and still gets a row, wit
 | `...\KeytabBackup\` | Copies of keytabs taken before an install or repair |
 | `...\CertBackup\change_<stamp>\` | Copy of the Kerberos Auth configuration taken before each certificate change |
 
-The folder is readable by Administrators and SYSTEM only. Nothing in it is removed automatically.
+The folder and everything in it are readable by Administrators and SYSTEM only; the lock is applied and checked at each run. Nothing in it is removed automatically.
 
 `-Mode Discover` writes nothing on a connector. (Windows still records the SSH sign-in, as it does any other.)
 

@@ -24,8 +24,8 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 # ================================================================ unit cases (any platform)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Test-SshSignInCheckNeeded','Start-ConnectorRun')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem')   # from the helper (pwsh parses it)
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Test-SshSignInCheckNeeded','Start-ConnectorRun','Get-StageLockCode','Send-PayloadWinRM')
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Lock-StageFolder')   # from the helper (pwsh parses it)
 $tk = $null; $pe = $null; $he = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
 $hast = [System.Management.Automation.Language.Parser]::ParseFile($helper, [ref]$tk, [ref]$he)
@@ -417,6 +417,191 @@ Invoke-TestCase 'Verify verdict: red items named, yellow and green as the line i
     $v = Get-VerifyVerdict (& $st (& $svc $three) 412 $null 2 1) $false; Assert-True ($v.Level -eq 'WARN' -and @($v.Red).Count -eq 0) "java flag 1/2: $($v.Level)"
 }
 
+# ---------------------------------------------------------------- the staging folder lock
+# Lock-StageFolder (the helper's), with stand-ins for icacls.exe and Get-Acl over a model of each
+# item's owner and access entries, keyed by path, on real folders and files in a temporary folder.
+# The icacls stand-in changes the model as Windows does: /setowner the owner; /inheritance:r
+# /grant:r drops what is inherited and adds the two grants; /remove drops one account's entries;
+# /reset leaves only what the item inherits from its folder as it is at that moment. An item the
+# model has not seen yet is one a non-administrator made under C:\ProgramData: owned by that user
+# and inheriting Users. $script:LockBreak names an icacls step that has no effect, as when it
+# did not work on a server; $script:IcaclsExit makes every icacls call fail.
+$script:Here = Join-Path $repo 'FleetDeploy'
+$sidAdm = 'S-1-5-32-544'; $sidSys = 'S-1-5-18'; $sidUsers = 'S-1-5-32-545'; $sidUser = 'S-1-5-21-1-2-3-1001'; $sidEveryone = 'S-1-1-0'
+$lockBase = Join-Path ([IO.Path]::GetTempPath()) ('acu-test-lock-' + $PID)
+function Reset-LockModel {
+    $script:Acl = @{}; $script:LockEvents = [System.Collections.Generic.List[string]]::new(); $script:IcaclsExit = 0; $script:LockBreak = '' }
+function Get-AclEntry { param([string]$P)
+    $k = $P.TrimEnd('/', '\')
+    if (-not $script:Acl.ContainsKey($k)) { $script:Acl[$k] = @{ Owner = $sidUser; Explicit = [System.Collections.Generic.List[string]]::new(); Inherited = @($sidUsers); Protected = $false } }
+    $script:Acl[$k] }
+function icacls.exe {
+    $script:LockEvents.Add('icacls ' + ($args -join ' '))
+    $global:LASTEXITCODE = $script:IcaclsExit
+    if ($script:IcaclsExit) { return }
+    $target = [string]$args[0]
+    $items = if ($target.EndsWith('\*')) { @(Get-ChildItem -LiteralPath $target.Substring(0, $target.Length - 2) -Force | ForEach-Object { $_.FullName }) } else { @($target) }
+    foreach ($i in $items) {
+        $e = Get-AclEntry $i
+        if ($args -contains '/setowner' -and $script:LockBreak -ne 'setowner') { $e.Owner = $sidAdm }
+        if ($args -contains '/inheritance:r') { $e.Protected = $true; $e.Inherited = @(); foreach ($s in $sidAdm, $sidSys) { if (-not $e.Explicit.Contains($s)) { $e.Explicit.Add($s) } } }
+        if ($args -contains '/remove' -and $script:LockBreak -ne 'remove') { $null = $e.Explicit.Remove(([string]$args[2]).TrimStart('*')) }
+        if ($args -contains '/reset' -and $script:LockBreak -ne 'reset') {
+            $pe = Get-AclEntry (Split-Path -Parent $i)
+            $e.Explicit.Clear(); $e.Protected = $false
+            $e.Inherited = @(@($pe.Explicit) + $(if ($pe.Protected) { @() } else { @($pe.Inherited) }) | Select-Object -Unique)
+        }
+    } }
+function Get-Acl { param([string]$LiteralPath)
+    $script:LockEvents.Add("Get-Acl $LiteralPath")
+    $e = Get-AclEntry $LiteralPath
+    $o = [pscustomobject]@{ AreAccessRulesProtected = $e.Protected; E = $e }
+    $o | Add-Member -MemberType ScriptMethod -Name GetOwner -Value { param($t) [pscustomobject]@{ Value = $this.E.Owner } }
+    $o | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value { param($explicit, $inherited, $t)
+        $l = @(); if ($explicit) { $l += @($this.E.Explicit) }; if ($inherited) { $l += @($this.E.Inherited) }
+        foreach ($s in $l) { [pscustomobject]@{ IdentityReference = [pscustomobject]@{ Value = $s } } } }
+    $o }
+function New-LockTree {
+    # a staging folder that a non-administrator made first: owner that user, an explicit entry for
+    # Everyone on the folder, and a helper script given Everyone with inheritance turned off
+    if (Test-Path -LiteralPath $lockBase) { Remove-Item -LiteralPath $lockBase -Recurse -Force }
+    $top = Join-Path $lockBase 'AccessConnectorUpdate'
+    foreach ($d in 'Logs/old', 'TrustedCerts', 'KeytabBackup') { $null = New-Item -ItemType Directory -Force -Path (Join-Path $top $d) }
+    foreach ($f in 'Invoke-ConnectorUpgradeLocal.ps1', 'job.json', 'Logs/audit.log', 'Logs/old/msi.log', 'TrustedCerts/ca.pem') { Set-Content -LiteralPath (Join-Path $top $f) -Value 'x' }
+    Reset-LockModel
+    (Get-AclEntry $top).Explicit.Add($sidEveryone)
+    $h = Get-AclEntry (Join-Path $top 'Invoke-ConnectorUpgradeLocal.ps1'); $h.Explicit.Add($sidEveryone); $h.Protected = $true; $h.Inherited = @()
+    return $top }
+function Get-LockModelProblems { param([string]$Top)
+    # what is still open in the model: an owner, or an entry, for anyone but Administrators and SYSTEM
+    @(foreach ($p in @($Top) + @(Get-ChildItem -LiteralPath $Top -Recurse -Force | ForEach-Object { $_.FullName })) {
+        $e = Get-AclEntry $p
+        if ($e.Owner -notin $sidAdm, $sidSys) { "$p owner $($e.Owner)" }
+        foreach ($s in @($e.Explicit) + @($e.Inherited)) { if ($s -notin $sidAdm, $sidSys) { "$p entry $s" } }
+        if ($p -eq $Top -and -not $e.Protected) { "$p inherits" } }) }
+
+Invoke-TestCase 'Lock-StageFolder: a folder a non-administrator made first is locked: owner, its own list, other entries removed, then each folder''s contents once that folder is locked; /L, never /T; the result read back' {
+    $top = New-LockTree
+    $before = @(Get-LockModelProblems $top)
+    Assert-True ($before.Count -ge 5) "the made-up tree is not open to begin with: $($before -join '; ')"
+    $why = Lock-StageFolder $top
+    Assert-Equal $why '' 'Lock-StageFolder'
+    $left = @(Get-LockModelProblems $top)
+    Assert-True ($left.Count -eq 0) "still open: $($left -join '; ')"
+    $ev = @($script:LockEvents)
+    Assert-Equal $ev[0] "icacls $top /setowner *S-1-5-32-544 /L /Q" 'first step'
+    Assert-Equal $ev[1] "icacls $top /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F /L /Q" 'second step'
+    Assert-Equal $ev[2] "Get-Acl $top" 'the folder''s own entries read'
+    Assert-Equal $ev[3] "icacls $top /remove *S-1-1-0 /L /Q" 'the other entry on the folder removed'
+    Assert-Equal $ev[4] "icacls $top\* /setowner *S-1-5-32-544 /L /C /Q" 'its contents: owner'
+    Assert-Equal $ev[5] "icacls $top\* /reset /L /C /Q" 'its contents: reset'
+    $ic = @($ev | Where-Object { $_ -like 'icacls *' })
+    Assert-True (@($ic | Where-Object { $_ -notmatch ' /L( |$)' }).Count -eq 0) "an icacls call without /L: $($ic -join ' | ')"
+    Assert-True (@($ic | Where-Object { $_ -match ' /T( |$)' }).Count -eq 0) "an icacls call with /T, which follows junctions: $($ic -join ' | ')"
+    # every folder's contents are changed only after that folder itself was reset by its parent's step
+    foreach ($d in @(Get-ChildItem -LiteralPath $top -Recurse -Directory -Force | Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -Force).Count })) {
+        $own = [array]::IndexOf($ev, "icacls $($d.FullName)\* /setowner *S-1-5-32-544 /L /C /Q")
+        $parentReset = [array]::IndexOf($ev, "icacls $(Split-Path -Parent $d.FullName)\* /reset /L /C /Q")
+        Assert-True ($own -gt $parentReset -and $parentReset -ge 0) "$($d.Name): its contents before it was locked ($own, $parentReset)"
+    }
+    # the check: every item read back, after the last icacls call
+    $lastIc = [array]::LastIndexOf($ev, $ic[-1])
+    $reads = @($ev[($lastIc + 1)..($ev.Count - 1)] | Where-Object { $_ -like 'Get-Acl *' })
+    Assert-True ($reads.Count -eq (@(Get-ChildItem -LiteralPath $top -Recurse -Force).Count + 1)) "items read back: $($reads.Count)"
+    Assert-True ((Lock-StageFolder $top) -eq '') 'a second lock of a locked folder failed'
+}
+Invoke-TestCase 'Lock-StageFolder: a lock that did not hold is reported, not answered as locked' {
+    foreach ($c in @(@('setowner', 'AccessConnectorUpdate is owned by S-1-5-21-1-2-3-1001$'), @('remove', 'AccessConnectorUpdate still gives access to S-1-1-0$'), @('reset', ' still gives access to S-1-(1-0|5-32-545)$'))) {
+        $top = New-LockTree
+        $script:LockBreak = $c[0]
+        $why = Lock-StageFolder $top
+        Assert-True ($why -match $c[1]) "$($c[0]) without effect: '$why'"
+    }
+    $top = New-LockTree
+    $script:IcaclsExit = 5
+    $why = Lock-StageFolder $top
+    Assert-Equal $why "icacls $top /setowner *S-1-5-32-544 /L /Q ended with exit code 5" 'icacls failing'
+    Assert-True ($script:LockEvents.Count -eq 1) "it went on after icacls failed: $($script:LockEvents -join ' | ')"
+    Assert-True ((Lock-StageFolder (Join-Path $lockBase 'absent')) -ne '') 'a folder that is not there is answered as locked'
+}
+Invoke-TestCase 'Lock-StageFolder: a junction or symbolic link is refused, never followed, and its folder''s contents are left alone' {
+    $top = New-LockTree
+    $outside = Join-Path $lockBase 'outside'; $null = New-Item -ItemType Directory -Force -Path $outside
+    $made = $true
+    try { $null = New-Item -ItemType SymbolicLink -Path (Join-Path $top 'Logs/old/link') -Target $outside -ErrorAction Stop } catch { $made = $false }
+    if (-not $made) { return }   # no right to make a link here (Windows without the privilege)
+    $why = Lock-StageFolder $top
+    Assert-True ($why -like '*link is a junction or symbolic link, which the tool never makes: remove it') "message: '$why'"
+    Assert-True (@($script:LockEvents | Where-Object { $_ -like "*old\* *" -or $_ -like "*outside*" }).Count -eq 0) "the link's folder, or its target, was changed: $($script:LockEvents -join ' | ')"
+    Remove-Item -LiteralPath (Join-Path $top 'Logs/old/link') -Force
+    # the folder itself a link: refused before any change
+    $linkTop = Join-Path $lockBase 'link/AccessConnectorUpdate'
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $linkTop)
+    $null = New-Item -ItemType SymbolicLink -Path $linkTop -Target $outside
+    Reset-LockModel
+    $why = Lock-StageFolder $linkTop
+    Assert-True ($why -like '*is a junction or symbolic link, which the tool never makes: remove it') "folder a link: '$why'"
+    Assert-True ($script:LockEvents.Count -eq 0) "changed before the refusal: $($script:LockEvents -join ' | ')"
+}
+Invoke-TestCase 'Lock-StageFolder is the one lock: the SSH folder step and the helper''s run-as step use it, no icacls call in either script uses /T, and the SSH step fits a cmd.exe command line' {
+    $code = Get-StageLockCode
+    $tk2 = $null; $e2 = $null
+    $a2 = [System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tk2, [ref]$e2)
+    Assert-True ($e2.Count -eq 0 -and $a2.EndBlock.Statements.Count -eq 1 -and $a2.EndBlock.Statements[0].Name -eq 'Lock-StageFolder') 'Get-StageLockCode is not the helper''s Lock-StageFolder alone'
+    Assert-True (@($tk2 | Where-Object { $_.Kind -eq 'Comment' }).Count -eq 0) 'Lock-StageFolder holds a comment, which the SSH step would carry on the command line'
+    # the SSH folder step, as Send-PayloadSsh builds it for the default folder
+    $sp = @($oast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Send-PayloadSsh' }, $true))[0]
+    $asg = @($sp.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$mk' }, $true))
+    Assert-True ($asg.Count -eq 1) "assignments to `$mk: $($asg.Count)"
+    $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'
+    $mk = Invoke-Expression $asg[0].Right.Extent.Text
+    Assert-True ($mk.StartsWith($code + "`n")) 'the SSH folder step does not start with Lock-StageFolder'
+    Assert-True ($mk -match "Lock-StageFolder \`$root;" -and $mk -match "'not locked to Administrators and SYSTEM, so nothing was copied to it: '") 'the SSH folder step does not lock the folder, or does not say when it could not'
+    $ssh = 'powershell -NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference='SilentlyContinue';" + $mk))
+    Assert-True ($ssh.Length -lt 8000) "the SSH folder step's command line is $($ssh.Length) characters; cmd.exe takes 8191"
+    # the helper's run-as step: Lock-StageFolder, and no icacls of its own on the folder
+    $ra = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq "(Split-Path -Leaf `$here) -eq 'AccessConnectorUpdate'" }, $true))
+    Assert-True ($ra.Count -eq 1) "run-as lock blocks: $($ra.Count)"
+    $raCmds = @($ra[0].Clauses[0].Item2.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+    Assert-True (@($raCmds | Where-Object { $_.GetCommandName() -eq 'Lock-StageFolder' }).Count -eq 1 -and @($raCmds | Where-Object { $_.GetCommandName() -eq 'icacls.exe' }).Count -eq 0) 'the run-as step does not lock the folder with Lock-StageFolder alone'
+    foreach ($t in @($oast, $hast)) {
+        $withT = @($t.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'icacls.exe' -and $n.Extent.Text -match '\s/T(\s|$)' }, $true))
+        Assert-True ($withT.Count -eq 0) "icacls with /T (it follows junctions): $($withT.Extent.Text -join ' | ')"
+    }
+    Assert-True ($orchText -notmatch "icacls\.exe '\`$RemoteStageDir'") 'the orchestrator still runs icacls on the folder itself'
+}
+Invoke-TestCase 'WinRM staging: the folder is locked with Lock-StageFolder before anything is copied; one that cannot be locked stops the connector with nothing copied' {
+    $top = New-LockTree
+    $RemoteStageDir = $top
+    $src = Join-Path $lockBase 'src'; $null = New-Item -ItemType Directory -Force -Path $src
+    Set-Content -LiteralPath (Join-Path $src 'inst.exe') -Value 'installer'; Set-Content -LiteralPath (Join-Path $src 'es-config.json') -Value '{}'
+    $script:StagingRoot = $src; $script:HashCache = @{}
+    function Get-Payload { param($T) $p = [ordered]@{ '' = [System.Collections.Generic.List[string]]::new() }; $p[''].Add((Join-Path $src 'es-config.json')); $p }
+    function New-JobJson { param($T) $f = Join-Path $src ('job-' + [guid]::NewGuid().ToString('N') + '.json'); Set-Content -LiteralPath $f -Value '{}'; $f }
+    function Say { param([string]$Message, [string]$Level) }
+    function Invoke-Command { param($Session, [switch]$AsJob, $ArgumentList, $ScriptBlock) $al = @($ArgumentList); & $ScriptBlock @al }
+    function Copy-Item { param([switch]$Force, $ToSession, [string]$LiteralPath, [string]$Destination)
+        $script:LockEvents.Add("copy $(Split-Path -Leaf $LiteralPath)"); Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force }
+    $T = [pscustomobject]@{ Installer = 'inst.exe' }; $X = [pscustomobject]@{ Host = 'connector1.example.local' }
+    Send-PayloadWinRM -Session 'session' -T $T -X $X
+    $ev = @($script:LockEvents)
+    $firstCopy = @(for ($i = 0; $i -lt $ev.Count; $i++) { if ($ev[$i] -like 'copy *') { $i } })[0]
+    $lastLock = @(for ($i = 0; $i -lt $ev.Count; $i++) { if ($ev[$i] -like 'icacls *' -or $ev[$i] -like 'Get-Acl *') { $i } })[-1]
+    Assert-True ($ev[0] -eq "icacls $top /setowner *S-1-5-32-544 /L /Q") "the WinRM step does not start with the lock: $($ev[0])"
+    Assert-True ($null -ne $firstCopy -and $firstCopy -gt $lastLock) "copied before the lock was checked: $($ev -join ' | ')"
+    Assert-True (@(Get-LockModelProblems $top | Where-Object { $_ -notlike '*es-config.json*' -and $_ -notlike '*inst.exe*' -and $_ -notlike '*job.json*' }).Count -eq 0) 'the folder was not locked'
+    foreach ($f in 'Logs', 'TrustedCerts', 'Java4shellPatch', 'es-config.json', 'inst.exe', 'job.json') { Assert-True (Test-Path -LiteralPath (Join-Path $top $f)) "not staged: $f" }
+    # a folder that cannot be locked: the connector stops there, nothing copied
+    $top = New-LockTree
+    $script:IcaclsExit = 5
+    $msg = ''
+    try { Send-PayloadWinRM -Session 'session' -T $T -X $X } catch { $msg = $_.Exception.Message }
+    Assert-Equal $msg "could not lock $top on connector1.example.local to Administrators and SYSTEM, so nothing was copied to it: icacls $top /setowner *S-1-5-32-544 /L /Q ended with exit code 5" 'message'
+    Assert-True (@($script:LockEvents | Where-Object { $_ -like 'copy *' }).Count -eq 0) "copied anyway: $($script:LockEvents -join ' | ')"
+}
+Remove-Item -LiteralPath $lockBase -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath Function:\icacls.exe, Function:\Get-Acl -ErrorAction SilentlyContinue
+
 # ================================================================ the real script (not on Windows)
 if ($IsWindows) {
     'PASS end-to-end cases skipped on Windows (the stand-ins for ssh and scp are shell scripts)'
@@ -431,12 +616,14 @@ Copy-Item -LiteralPath (Join-Path $repo 'Silent Install/Install-AccessConnector.
 foreach ($f in 'fleet.example.csv','fleet.example.xlsx') { Copy-Item -LiteralPath (Join-Path $repo "FleetDeploy/$f") -Destination (Join-Path $base 'sheets') }
 $sshLog = Join-Path $base 'ssh-calls.log'
 $scpLog = Join-Path $base 'scp-calls.log'
+$icaclsLog = Join-Path $base 'icacls-calls.log'
 $remote = Join-Path $base 'remote'
 $results = Join-Path $base 'results'
 # The ssh stand-in. FAKE_SSH_FAIL_HOST / FAKE_SSH_FAIL_TEXT: for that host, write the text on
 # standard error and exit 255, as ssh does when it cannot connect or sign in. FAKE_SSH_PS_ERROR:
 # answer every -EncodedCommand script with that text in a Windows PowerShell 5.1 CLIXML error
-# record and exit 1, as a connector does when the script fails there.
+# record and exit 1, as a connector does when the script fails there. The scripts it runs get the
+# stand-ins for Get-Acl (pwsh has none off Windows) and icacls.exe below.
 $fakeSsh = @'
 #!/bin/sh
 echo "$*" >> '__SSHLOG__'
@@ -453,7 +640,7 @@ case "$last" in
       exit 1
     fi
     root='__REMOTE__'/"$target"; mkdir -p "$root"
-    ENC="${last#powershell -NoProfile -EncodedCommand }" FAKE_ROOT="$root" exec pwsh -NoLogo -NoProfile -NonInteractive -Command '$null = New-PSDrive -Name C -PSProvider FileSystem -Root $env:FAKE_ROOT; Set-Location C:\; Invoke-Expression ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($env:ENC)))' ;;
+    ENC="${last#powershell -NoProfile -EncodedCommand }" FAKE_ROOT="$root" FAKE_ACL='__ACLSTUB__' exec pwsh -NoLogo -NoProfile -NonInteractive -Command '$null = New-PSDrive -Name C -PSProvider FileSystem -Root $env:FAKE_ROOT; Set-Location C:\; . $env:FAKE_ACL; Invoke-Expression ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($env:ENC)))' ;;
   *"Invoke-ConnectorUpgradeLocal.ps1 -VerifyOnly"*)
     printf 'output of the helper\r\n'
     if [ -f '__RESULTS__'/"$target.json" ]; then printf 'RESULT_JSON:'; cat '__RESULTS__'/"$target.json"; printf '\r\n'; fi
@@ -478,11 +665,29 @@ case "$dest" in
 esac
 exit 0
 '@
-$sub = { param([string]$Text) $Text.Replace('__SSHLOG__', $sshLog).Replace('__SCPLOG__', $scpLog).Replace('__REMOTE__', $remote).Replace('__RESULTS__', $results).Replace("`r`n", "`n") }
+# The stand-ins for icacls.exe and Get-Acl, as PowerShell functions (pwsh off Windows would expand
+# the wildcard of 'icacls <folder>\*' before an external stand-in saw it). icacls.exe logs its
+# arguments and changes nothing; FAKE_ICACLS_EXIT is its exit code. Get-Acl: whatever it is asked
+# about is owned by Administrators, inherits nothing and gives access to Administrators and SYSTEM
+# only, as after the lock, and also to the account FAKE_ACL_OTHER names, as when the lock did not
+# hold.
+$fakeAcl = @'
+function icacls.exe {
+    Add-Content -LiteralPath '__ICACLSLOG__' -Value ($args -join ' ')
+    $global:LASTEXITCODE = [int]$(if ($env:FAKE_ICACLS_EXIT) { $env:FAKE_ICACLS_EXIT } else { 0 }) }
+function Get-Acl { param([string]$LiteralPath)
+    $o = [pscustomobject]@{ AreAccessRulesProtected = $true }
+    $o | Add-Member -MemberType ScriptMethod -Name GetOwner -Value { param($t) [pscustomobject]@{ Value = 'S-1-5-32-544' } }
+    $o | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value { param($explicit, $inherited, $t)
+        foreach ($s in @('S-1-5-32-544', 'S-1-5-18') + @(@($env:FAKE_ACL_OTHER) | Where-Object { $_ })) { [pscustomobject]@{ IdentityReference = [pscustomobject]@{ Value = $s } } } }
+    $o }
+'@
+$aclStub = Join-Path $base 'fakebin/acl-stub.ps1'
+$sub = { param([string]$Text) $Text.Replace('__SSHLOG__', $sshLog).Replace('__SCPLOG__', $scpLog).Replace('__ICACLSLOG__', $icaclsLog).Replace('__ACLSTUB__', $aclStub).Replace('__REMOTE__', $remote).Replace('__RESULTS__', $results).Replace("`r`n", "`n") }
 [IO.File]::WriteAllText((Join-Path $base 'fakebin/ssh'), (& $sub $fakeSsh))
 [IO.File]::WriteAllText((Join-Path $base 'fakebin/scp'), (& $sub $fakeScp))
-[IO.File]::WriteAllText((Join-Path $base 'fakebin/icacls.exe'), "#!/bin/sh`nexit 0`n")
-foreach ($f in 'ssh','scp','icacls.exe') { & chmod +x (Join-Path $base "fakebin/$f") }
+[IO.File]::WriteAllText($aclStub, (& $sub $fakeAcl))
+foreach ($f in 'ssh','scp') { & chmod +x (Join-Path $base "fakebin/$f") }
 $env:PATH = (Join-Path $base 'fakebin') + [IO.Path]::PathSeparator + $env:PATH
 $env:NO_COLOR = '1'
 $script = Join-Path $fd 'Invoke-AccessConnectorUpgrade.ps1'
@@ -500,14 +705,14 @@ function Invoke-Tool { param([string[]]$ToolArgs, [string]$Cwd = $fd, [switch]$N
         return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($t -replace '\s*\n\s*', ' ') }
     } finally { Pop-Location } }
 function Clear-Fleet { Get-ChildItem -LiteralPath $fd -File | Where-Object { $_.Name -like 'fleet*' } | Remove-Item -Force }
-function Clear-Calls { foreach ($f in $sshLog, $scpLog) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } } }
+function Clear-Calls { foreach ($f in $sshLog, $scpLog, $icaclsLog) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } } }
 function Get-Calls { param([string]$Log) if (Test-Path -LiteralPath $Log) { @(Get-Content -LiteralPath $Log) } else { @() } }
 function Get-SentScript { param([string]$Call)
     # the script an ssh call sent with -EncodedCommand, or $null
     if ($Call -match '-EncodedCommand (\S+)$') { return [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1])) }
     return $null }
 function Set-FakeSsh { param([hashtable]$Vars)
-    foreach ($k in 'FAKE_SSH_FAIL_HOST','FAKE_SSH_FAIL_TEXT','FAKE_SSH_PS_ERROR') { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_SSH_FAIL_HOST','FAKE_SSH_FAIL_TEXT','FAKE_SSH_PS_ERROR','FAKE_ACL_OTHER','FAKE_ICACLS_EXIT') { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $Vars.Keys) { Set-Item -LiteralPath "Env:$k" -Value $Vars[$k] } }
 function New-VerifyResult { param([string]$HostName, [string[]]$Services, [string]$Stopped = '', [int]$Keytab = 412, [switch]$SelfSigned, [int]$Java = 4, [int]$Flag = 4)
     # a canned -VerifyOnly result, shaped like the helper's, for the stand-in ssh to return
@@ -702,6 +907,45 @@ Invoke-TestCase 'Stage: the folder script answers ok only when the folders are t
         Assert-True ($r.Text -match 'signed in to connector3\.example\.local over SSH, but could not create C:\\ProgramData\\AccessConnectorUpdate: (.* / )?not made: C:\\ProgramData\\AccessConnectorUpdate, ') "message: $($r.Text)"
         Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'it went on to copy files'
     } finally { Remove-Item -LiteralPath $pd -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'Stage: the first SSH step locks the folder on the connector before anything is copied: the folder itself, then its contents, with /L' {
+    if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local')
+    Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
+    Assert-True ((Get-SentScript @(Get-Calls $sshLog)[0]) -match "Lock-StageFolder \`$root;") 'the first SSH step does not lock the folder'
+    $ic = @(Get-Calls $icaclsLog)
+    Assert-Equal $ic[0] 'C:\ProgramData\AccessConnectorUpdate /setowner *S-1-5-32-544 /L /Q' 'first icacls call'
+    Assert-Equal $ic[1] 'C:\ProgramData\AccessConnectorUpdate /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F /L /Q' 'second icacls call'
+    Assert-Equal $ic[2] 'C:\ProgramData\AccessConnectorUpdate\* /setowner *S-1-5-32-544 /L /C /Q' 'third icacls call'
+    Assert-Equal $ic[3] 'C:\ProgramData\AccessConnectorUpdate\* /reset /L /C /Q' 'fourth icacls call'
+    Assert-True (@($ic | Where-Object { $_ -match '/T( |$)' }).Count -eq 0) "icacls with /T: $($ic -join ' | ')"
+    Assert-True (@(Get-Calls $scpLog).Count -gt 0) 'nothing was copied'
+}
+Invoke-TestCase 'Stage: a junction or symbolic link in the folder stops the first SSH step, with nothing copied and the folder holding it left alone' {
+    $stage = Join-Path $remote 'connector4.example.local/ProgramData/AccessConnectorUpdate'
+    $link = Join-Path $stage 'Logs/link'
+    $null = New-Item -ItemType SymbolicLink -Path $link -Target $base
+    try {
+        Set-FakeSsh @{}; Clear-Calls
+        $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local')
+        Assert-True ($r.Code -eq 1) "exit $($r.Code): $($r.Text)"
+        Assert-True ($r.Text -match 'signed in to connector4\.example\.local over SSH, but could not create C:\\ProgramData\\AccessConnectorUpdate: not locked to Administrators and SYSTEM, so nothing was copied to it: .*link is a junction or symbolic link, which the tool never makes: remove it') "message: $($r.Text)"
+        Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'scp was called'
+        Assert-True (@(Get-Calls $icaclsLog | Where-Object { $_ -like '*Logs\* *' }).Count -eq 0) "the folder holding the link was changed: $(@(Get-Calls $icaclsLog) -join ' | ')"
+    } finally { Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'Stage: a lock that did not hold, or icacls failing, stops the first SSH step with the reason; nothing is copied' {
+    Set-FakeSsh @{ FAKE_ACL_OTHER = 'S-1-5-32-545' }; Clear-Calls
+    try { $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local') } finally { Set-FakeSsh @{} }
+    Assert-True ($r.Code -eq 1) "exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match 'could not create C:\\ProgramData\\AccessConnectorUpdate: not locked to Administrators and SYSTEM, so nothing was copied to it: C:\\ProgramData\\AccessConnectorUpdate still gives access to S-1-5-32-545') "message: $($r.Text)"
+    Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'scp was called'
+    Assert-True (@(Get-Calls $icaclsLog) -contains 'C:\ProgramData\AccessConnectorUpdate /remove *S-1-5-32-545 /L /Q') 'the other entry on the folder was not removed first'
+    Set-FakeSsh @{ FAKE_ICACLS_EXIT = '5' }; Clear-Calls
+    try { $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local') } finally { Set-FakeSsh @{} }
+    Assert-True ($r.Code -eq 1 -and $r.Text -match 'so nothing was copied to it: icacls C:\\ProgramData\\AccessConnectorUpdate /setowner \*S-1-5-32-544 /L /Q ended with exit code 5') "icacls failing: $($r.Text)"
+    Assert-True (@(Get-Calls $scpLog).Count -eq 0 -and @(Get-Calls $icaclsLog).Count -eq 1) 'it went on after icacls failed'
 }
 Invoke-TestCase 'helper: -Schedule with -RunAsTask is refused before anything is asked or written' {
     $hp = Join-Path $fd 'Invoke-ConnectorUpgradeLocal.ps1'
