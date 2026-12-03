@@ -240,10 +240,10 @@ function Show-Help {
     Write-UiItem '2.' 'Checks the host keys. A key made by hand (ssh-keygen -A in an admin''s window) can carry an access entry for that admin which icacls /inheritance:r does not remove; sshd then refuses it and stops with "no hostkeys available". Such keys are reset to SYSTEM and Administrators only.'
     Write-UiItem '3.' 'Adds each key from -PublicKey and -PublicKeyFile that sshd does not yet read from C:\ProgramData\ssh\administrators_authorized_keys, the file OpenSSH reads for members of the local Administrators group, then limits that file to Administrators and SYSTEM: OpenSSH ignores it otherwise. A key counts as there only on a line sshd uses: not a # comment, and with nothing in front of it but options sshd accepts. A file saved as UTF-16 or with a byte-order mark, which sshd cannot read, is saved again as plain text; until it is, the keys sshd cannot read do not count.'
     Write-UiItem '4.' 'With -AllowFrom, limits the OpenSSH-Server-In-TCP firewall rules to those networks, then reads back the rules Windows enforces. Windows lets a connection in when any enabled rule allows it, so a narrower rule added beside the original would limit nothing. A rule is limited before it is enabled: when none is enabled, OpenSSH-Server-In-TCP is enabled once it is limited, and a missing one is added already limited. Other enabled rules that let TCP 22 in from any address, whatever their name, are named. When sshd is not running yet (installed but never started, for example), an enabled rule that cannot be limited is disabled before step 6 starts sshd, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom no rule is added, enabled or changed: the run reads back which rules let TCP 22 in, and warns when none does.'
-    Write-UiItem '5.' 'In sshd_config, sets PubkeyAuthentication yes and, unless -KeepPasswordSignIn, turns password and keyboard-interactive sign-in off when that is safe (see IT DOES NOT LOCK YOU OUT). The new file is tested with sshd -t first and not used if it fails; the old one is kept as sshd_config.bak-<date>. When there is no sshd_config yet (OpenSSH Server installed now, or installed but never started), it is first made from sshd_config_default beside sshd.exe, as sshd makes it on its first start, so that sshd never runs with password sign-in on.'
-    Write-UiItem '6.' 'Sets the sshd service to start automatically and starts it, after steps 3 to 5, so that it starts with the key file, the firewall rule and sshd_config already in place. If it does not start and there are no host keys, they are made with ssh-keygen -A and the start is tried again. If it does not start with an sshd_config changed in step 5, the previous one is put back.'
+    Write-UiItem '5.' 'In sshd_config, sets PubkeyAuthentication yes and, unless -KeepPasswordSignIn, turns password and keyboard-interactive sign-in off when that is safe (see IT DOES NOT LOCK YOU OUT). The new file is tested with sshd -t first and not used if it fails; the old one is kept as sshd_config.bak-<date>. When there is no sshd_config yet (OpenSSH Server installed now, or installed but never started), it is first made from sshd_config_default beside sshd.exe, as sshd makes it on its first start, so that sshd first starts with the file as set here, not with the Windows default, which has password sign-in on. That copy of the default is not kept as a backup: there was no previous file.'
+    Write-UiItem '6.' 'Sets the sshd service to start automatically and starts it, after steps 3 to 5, so that it starts with the key file, the firewall rule and sshd_config already in place. If it does not start and there are no host keys, they are made with ssh-keygen -A and the start is tried again. If it does not start with an sshd_config changed in step 5, the previous one is put back and sshd is started with it. When there was no sshd_config before the run, there is nothing to put back: the file stays as step 5 set it, sshd is left stopped, and the run ends FAILED.'
     Write-UiItem '7.' 'Applies -DefaultShell, -Banner and -LoginAlert when given.'
-    Write-UiItem '8.' 'Restarts sshd when something it reads has changed, and checks that it runs. If it does not, the previous sshd_config is put back.'
+    Write-UiItem '8.' 'Restarts sshd when something it reads has changed, and checks that it runs. If it does not, the previous sshd_config, when there was one, is put back.'
     Write-UiItem '9.' 'Shows the ED25519 host key fingerprint, then a summary.'
     Write-UiSection 'IT DOES NOT LOCK YOU OUT'
     Write-UiText 'Password sign-in is turned off only when all of these hold: administrators_authorized_keys holds at least one key that sshd reads from the file as it is on disk; only Administrators and SYSTEM can reach the file; sshd_config points administrators at that file (the Match Group administrators block Windows installs does); and nothing in sshd_config that applies to administrators turns key sign-in off for them (PubkeyAuthentication no) or asks them for more than a key (AuthenticationMethods). Otherwise it stays as it is and the summary says why. This script never turns it back on.'
@@ -1232,6 +1232,13 @@ function Start-SshService {
             Add-Problem ('sshd did not start with the new sshd_config, so the previous one (' + (Split-Path -Leaf $script:ConfigBackup) + ') was put back and sshd runs with it.') 'service'
             return }
         Show-SshdEvents }
+    elseif ($script:ConfigChanged) {
+        # no backup: there was no sshd_config before this run. The file stays as the sshd_config
+        # step set it, and sshd stays stopped, as it was before the run. Neutral wording: with no
+        # valid key, or -KeepPasswordSignIn, that file still has password sign-in on.
+        Add-Warning 'There was no sshd_config before this run, so there is no previous one to put back. sshd_config stays as the sshd_config step set it, and sshd, which was not running before the run, is left stopped.' }
+    # the result object a remote caller gets says so too: Stop-Run shows no summary
+    $script:R.Service = 'not running, ' + $mode
     Stop-Run 'sshd does not start. The OpenSSH/Operational event log (Applications and Services Logs > OpenSSH > Operational) says why; the latest entries are shown above.' 'service' }
 function Add-AdminKeys {
     Write-Step 'Authorised keys'
@@ -1432,6 +1439,7 @@ function Get-PlannedSshdSettings { param($Gate)
     return $list }
 function Update-SshdConfig {
     Write-Step 'sshd_config'
+    $made = $false   # sshd_config made from sshd_config_default by this run: there was none before
     $gate = New-Object System.Collections.Generic.List[string]
     if ($KeepPasswordSignIn) { $gate.Add('kept by -KeepPasswordSignIn') }
     if ($script:ValidKeys -lt 1) {
@@ -1468,6 +1476,7 @@ function Update-SshdConfig {
         if (Confirm-Change $script:ConfigFile 'Make it from sshd_config_default, before sshd first starts') {
             Initialize-SshFolder
             Copy-Item -LiteralPath $default -Destination $script:ConfigFile -Force -Confirm:$false
+            $made = $true
             Say ('Made sshd_config from ' + $default + ', as sshd does on its first start, so that sshd starts with the settings below.') 'OK'
             $rt = Read-TextFile $script:ConfigFile }
         else {
@@ -1518,15 +1527,19 @@ function Update-SshdConfig {
             Add-Problem ('The new sshd_config fails sshd -t, so it was not used and the file was not changed: ' + $test.Text) 'config' }
         else {
             if ($test.State -eq 'skipped') { Say ('sshd -t could not test the new file (' + $test.Text + '). The check that sshd starts with it still guards it.') 'WARN' }
+            # A file this run has just made from sshd_config_default is not backed up: there was no
+            # sshd_config before, and putting that copy back after a failed start would start sshd
+            # with the Windows default, password sign-in on.
             $bak = $null
-            if (Test-Path -LiteralPath $script:ConfigFile) {
+            if (-not (Test-Path -LiteralPath $script:ConfigFile)) { Initialize-SshFolder }
+            elseif (-not $made) {
                 $bak = $script:ConfigFile + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
                 Copy-Item -LiteralPath $script:ConfigFile -Destination $bak -Force -Confirm:$false }
-            else { Initialize-SshFolder }
             Write-TextLines $script:ConfigFile $new $nl
             $script:ConfigBackup = $bak; $script:ConfigChanged = $true; $script:FinalConfig = $new
             foreach ($c in $changes) { Say ('Set ' + $c + '.') 'OK' }
-            if ($bak) { Say ('The previous file is kept as ' + (Split-Path -Leaf $bak) + '.') } } }
+            if ($bak) { Say ('The previous file is kept as ' + (Split-Path -Leaf $bak) + '.') }
+            else { Say 'There was no sshd_config before this run, so there is no previous file to keep.' } } }
     $judge = $script:FinalConfig
     if ($script:IsWhatIf) { $judge = $new }
     $state = Get-PasswordState $judge

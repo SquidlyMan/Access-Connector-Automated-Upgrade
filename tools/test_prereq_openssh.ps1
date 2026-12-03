@@ -421,7 +421,8 @@ $inner = @($fnInstall.FindAll({ param($n) $n -is [System.Management.Automation.L
 Check 'Install-SshServer calls Limit-InstallRule and never starts sshd' (($inner -contains 'Limit-InstallRule') -and -not ($inner -contains 'Start-Service') -and -not ($inner -contains 'Start-SshdOnce')) ($inner -join ',')
 
 # ---- #8 (1.0.2): installed but never started. sshd_config is made from sshd_config_default
-# and set before sshd first starts, so sshd never runs with password sign-in on
+# and set before sshd first starts, so sshd first starts with password sign-in off. Since 1.0.3
+# that copy of the default is not backed up, so a failed start never puts it back.
 $defaultCfg = Join-Path $work 'sshd_config_default'
 [System.IO.File]::WriteAllText($defaultCfg, "#PasswordAuthentication yes`r`nSubsystem sftp sftp-server.exe`r`nMatch Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n")
 $savedFind = ${function:Find-OpenSshTool}
@@ -429,15 +430,21 @@ $global:DefaultThere = $true
 function Find-OpenSshTool { param($Exe) if ($Exe -eq 'sshd_config_default') { if ($global:DefaultThere) { return $defaultCfg }; return $null }; return ('C:\Windows\System32\OpenSSH\' + $Exe) }
 $global:SvcStatus = 'Stopped'
 function Get-Service { param($Name, $ErrorAction) [pscustomobject]@{ Name = 'sshd'; Status = $global:SvcStatus } }
-function Run-Seed { param([switch]$WhatIf)
-    Reset-Run; $script:ConfigChanged = $false; $script:ConfigBackup = $null; $script:ConfigAfterStart = $false
+function Run-Seed { param([switch]$WhatIf, [switch]$Own, [switch]$NoKey)
+    Reset-Run; $script:ConfigChanged = $false; $script:ConfigBackup = $null; $script:ConfigAfterStart = $false; $script:R.Service = ''
     Get-ChildItem -LiteralPath $work -Filter 'sshd_config*' | Where-Object { $_.Name -ne 'sshd_config_default' } | Remove-Item -Force
-    $script:ValidKeys = 1; $script:KeyFileOk = $true; $script:KeysUnreadable = ''; $script:IsWhatIf = [bool]$WhatIf
+    # -Own: an sshd_config was there before the run (with sshd stopped), the server's own
+    if ($Own) { [System.IO.File]::WriteAllText($script:ConfigFile, [System.IO.File]::ReadAllText($defaultCfg)) }
+    # -NoKey: no valid key, so the gate keeps password sign-in on
+    $script:ValidKeys = 1; if ($NoKey) { $script:ValidKeys = 0 }
+    $script:KeyFileOk = $true; $script:KeysUnreadable = ''; $script:IsWhatIf = [bool]$WhatIf
     return ((Update-SshdConfig 6>&1 | Out-String) -replace '\s+', ' ') }
 $out = Run-Seed
 $cfg = @(Get-Content $script:ConfigFile -ErrorAction SilentlyContinue)
 Check 'never started: sshd_config made from sshd_config_default, password off before the start' ($cfg -contains 'PasswordAuthentication no' -and $cfg -contains 'ChallengeResponseAuthentication no' -and $out -match 'Made sshd_config from' -and $script:ConfigChanged -and $script:R.PasswordSignIn -eq 'off (key sign-in only)' -and $script:Problems.Count -eq 0) ($out + ' | ' + $script:R.PasswordSignIn + ' | ' + ($script:Problems -join '|'))
-Check 'never started: the Windows default kept as the backup' ($script:ConfigBackup -and ((Get-Content $script:ConfigBackup) -contains '#PasswordAuthentication yes')) "$($script:ConfigBackup)"
+Check 'never started (1.0.3): the copy of the Windows default not kept as a backup, there was no previous file' (-not $script:ConfigBackup -and @(Get-ChildItem -LiteralPath $work -Filter 'sshd_config.bak-*').Count -eq 0 -and $out -match 'no previous file to keep') ("$($script:ConfigBackup) | " + $out)
+$out = Run-Seed -Own
+Check 'an sshd_config there before the run, sshd stopped: kept as the backup' ($script:ConfigBackup -and ((Get-Content $script:ConfigBackup) -contains '#PasswordAuthentication yes') -and $out -match 'The previous file is kept as' -and ((Get-Content $script:ConfigFile) -contains 'PasswordAuthentication no')) ("$($script:ConfigBackup) | " + $out)
 $out = Run-Seed -WhatIf
 Check 'never started, -WhatIf: nothing written, says it would be made from the default' (-not (Test-Path -LiteralPath $script:ConfigFile) -and $out -match 'it would be made from' -and $script:R.PasswordSignIn -eq 'would be off (key sign-in only)') ($out + ' | ' + $script:R.PasswordSignIn)
 $global:DefaultThere = $false
@@ -460,14 +467,61 @@ function Start-SshdOnce { $global:Starts.Add((@(Get-Content $script:ConfigFile) 
 $null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($true)
 Start-SshService *> $null
 Check 'first start: sshd starts with password sign-in already off, no restart needed' (($global:Starts -join ',') -eq 'True' -and -not $script:ConfigChanged -and $script:R.Service -eq 'running, automatic') (($global:Starts -join ',') + ' changed=' + $script:ConfigChanged)
-$null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($false, $true)
 $savedStopRun = ${function:Stop-Run}
 function Stop-Run { param($Message, $Stage) Add-Problem $Message $Stage; throw 'STOPPED' }
+# 1.0.3: no sshd_config before the run (made from the default): a failed start puts nothing back,
+# sshd is not started with the Windows default (password sign-in on) and the run stops
+$null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($false, $true)
+$global:SvcOut = New-Object System.Collections.Generic.List[string]
+$stopped = $false; try { Start-SshService *>&1 | ForEach-Object { $global:SvcOut.Add([string]$_) } } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } }
+$o = ($global:SvcOut -join ' ') -replace '\s+', ' '
+$cfg = @(Get-Content $script:ConfigFile)
+Check 'first start fails, no sshd_config before the run (1.0.3): nothing put back, sshd not started again, the run stops' ($stopped -and ($global:Starts -join ',') -eq 'True' -and $cfg -contains 'PasswordAuthentication no' -and $cfg -notcontains '#PasswordAuthentication yes' -and @(Get-ChildItem -LiteralPath $work -Filter 'sshd_config.bak-*').Count -eq 0 -and $script:R.PasswordSignIn -eq 'off (key sign-in only)' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'sshd does not start' -and $o -match 'no previous one to put back' -and $o -match 'left stopped') (($global:Starts -join ',') + ' | ' + ($script:Problems -join '|') + ' | ' + $script:R.PasswordSignIn + ' | ' + $o)
+# the warning is in the result object too (Stop-Run shows no summary), and so is the service state
+Check 'first start fails, no sshd_config before the run: a warning in the result, the service shown not running' (@($script:Warnings | Where-Object { $_ -match 'no previous one to put back' -and $_ -match 'is left stopped' }).Count -eq 1 -and $script:R.Service -eq 'not running, automatic') (($script:Warnings -join '|') + ' | ' + $script:R.Service)
+# no valid key: the gate keeps password sign-in on, the file is still changed (PubkeyAuthentication),
+# nothing is put back, and the warning makes no claim about password sign-in
+$null = Run-Seed -NoKey; $global:Starts.Clear(); $global:StartResults = @($false, $true)
+$global:SvcOut = New-Object System.Collections.Generic.List[string]
+$stopped = $false; try { Start-SshService *>&1 | ForEach-Object { $global:SvcOut.Add([string]$_) } } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } }
+$o = ($global:SvcOut -join ' ') -replace '\s+', ' '
+Check 'first start fails, no valid key, no sshd_config before the run: nothing put back, the run stops, the warning neutral' ($stopped -and ($global:Starts -join ',') -eq 'False' -and -not $script:ConfigBackup -and @(Get-ChildItem -LiteralPath $work -Filter 'sshd_config.bak-*').Count -eq 0 -and $script:R.PasswordSignIn -like 'on (*' -and $o -match 'left stopped' -and $o -notmatch 'password' -and $script:R.Service -eq 'not running, automatic') (($global:Starts -join ',') + ' | ' + $script:R.PasswordSignIn + ' | ' + $o)
+# an sshd_config of the server's own, there before the run: put back and started, as at a restart
+$null = Run-Seed -Own; $global:Starts.Clear(); $global:StartResults = @($false, $true)
 try { Start-SshService *> $null } catch { }
 Check 'start fails with the new sshd_config: the previous one put back, started, a problem' (($global:Starts -join ',') -eq 'True,False' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'did not start with the new sshd_config' -and $script:R.PasswordSignIn -match 'put back' -and -not $script:ConfigChanged) (($global:Starts -join ',') + ' | ' + ($script:Problems -join '|') + ' | ' + $script:R.PasswordSignIn)
-$null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($false, $false)
+$null = Run-Seed -Own; $global:Starts.Clear(); $global:StartResults = @($false, $false)
 $stopped = $false; try { Start-SshService *> $null } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } }
-Check 'start fails with either sshd_config: the run stops' ($stopped -and ($global:Starts.Count -eq 2)) ($script:Problems -join '|')
+Check 'start fails with either sshd_config: the run stops' ($stopped -and ($global:Starts.Count -eq 2) -and $script:R.Service -eq 'not running, automatic') (($script:Problems -join '|') + ' | ' + $script:R.Service)
+# a first install (1.0.3): no host keys until ssh-keygen -A, which runs after the first start
+# fails; the start after it fails too. Nothing is put back and sshd is not started a third time.
+$stubHk = ${function:Get-HostKeyFiles}; $savedNative = ${function:Invoke-Native}; $savedKeygen = $script:KeygenExe
+$global:KeygenRuns = 0
+function Get-HostKeyFiles { if ($global:KeygenRuns) { @([pscustomobject]@{ Name = 'ssh_host_ed25519_key'; FullName = 'x' }) } }
+function Invoke-Native { param([string]$FilePath, [string[]]$Arguments) if ($Arguments -contains '-A') { $global:KeygenRuns++ }; [pscustomobject]@{ ExitCode = 0; Output = @() } }
+$script:KeygenExe = 'C:\Windows\System32\OpenSSH\ssh-keygen.exe'
+$null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($false, $false)
+$global:SvcOut = New-Object System.Collections.Generic.List[string]
+$stopped = $false; try { Start-SshService *>&1 | ForEach-Object { $global:SvcOut.Add([string]$_) } } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } }
+$o = ($global:SvcOut -join ' ') -replace '\s+', ' '
+$cfg = @(Get-Content $script:ConfigFile)
+Check 'first install, no host keys, both starts fail (1.0.3): ssh-keygen -A between them, nothing put back, the run stops' ($stopped -and $global:KeygenRuns -eq 1 -and ($global:Starts -join ',') -eq 'True,True' -and $cfg -contains 'PasswordAuthentication no' -and -not $script:ConfigBackup -and @(Get-ChildItem -LiteralPath $work -Filter 'sshd_config.bak-*').Count -eq 0 -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'sshd does not start' -and $o -match 'no previous one to put back' -and $script:R.Service -eq 'not running, automatic') ("keygen=$($global:KeygenRuns) starts=" + ($global:Starts -join ',') + ' | ' + ($script:Problems -join '|') + ' | ' + $script:R.Service + ' | ' + $o)
+Set-Item -Path function:Invoke-Native -Value $savedNative; $script:KeygenExe = $savedKeygen
+# a file made from the default, a first start that works and makes the host keys, one of them put
+# right after it (so sshd must restart), then a restart that fails (1.0.3): there is no previous
+# file, so nothing is put back and sshd is not started with the Windows default (1.0.2 was)
+function Get-HostKeyFiles { if ($global:Starts.Count) { @([pscustomobject]@{ Name = 'ssh_host_ed25519_key'; FullName = 'x' }) } }
+function Get-AclProblem { param($Path) return 'an access entry for an admin' }
+$null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($true, $true); $script:HostKeysChanged = $false
+Start-SshService *> $null
+$hk = $script:HostKeysChanged
+function Get-AclProblem { param($Path) return $null }
+function Restart-Service { param($Name, [switch]$Force, $Confirm) throw 'Failed to start service sshd.' }
+$o = ((Restart-SshServer *>&1 | Out-String) -replace '\s+', ' ')
+$cfg = @(Get-Content $script:ConfigFile)
+Check 'file made from the default, first start works, the restart fails (1.0.3): nothing put back, sshd not started again' ($hk -and ($global:Starts -join ',') -eq 'True' -and $cfg -contains 'PasswordAuthentication no' -and $cfg -notcontains '#PasswordAuthentication yes' -and @(Get-ChildItem -LiteralPath $work -Filter 'sshd_config.bak-*').Count -eq 0 -and $script:R.Restarted -eq 'failed' -and $script:R.PasswordSignIn -eq 'off (key sign-in only)' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'did not come back after the restart') ("hostkeys changed=$hk starts=" + ($global:Starts -join ',') + ' | ' + $script:R.Restarted + ' | ' + ($script:Problems -join '|') + ' | ' + $o)
+Remove-Item function:Restart-Service
+Set-Item -Path function:Get-HostKeyFiles -Value $stubHk; $script:HostKeysChanged = $false
 # no sshd_config_default (1.0.3): the sshd_config step, the start and the step again, as the
 # main block runs them. When there is no start (-WhatIf, or declined at -Confirm), the step
 # again says what it would set, or warns; it is no problem, so -WhatIf ends WHATIF, not FAILED.
