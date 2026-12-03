@@ -696,6 +696,80 @@ Add-SimEvent $sim 103 'Accepted password for admin from 192.0.2.40 port 50003 ss
 Invoke-AlertSim $sim *> $null
 Check 'login alert: failed sign-ins and other event IDs raise nothing; text read from the properties' ($sim.Alerts.Count -eq 1 -and $sim.Alerts[0] -match 'UTC: sshd Accepted password for admin from 192\.0\.2\.40 ' -and (Get-SimLast $sim) -eq 103) ("last=$(Get-SimLast $sim) " + ($sim.Alerts -join '|'))
 Check 'login alert: every query, registry write and event the task made in these runs is one the stand-ins know' ($alertBad.Count -eq 0) ($alertBad -join '|')
+# ---- 1.0.3: a C:\ProgramData\ssh that is already there and that others can change is not used.
+# Accounts by SID (Get-SidName shows the SID where it cannot be translated, as here). Access masks:
+# full control 0x1F01FF, read and execute 0x1200A9, the "create folders / append data" entry that
+# C:\ProgramData gives Users on subfolders 0x116, GENERIC_ALL 0x10000000, GENERIC_READ and
+# GENERIC_EXECUTE 0xA0000000, GENERIC_WRITE 0x40000000.
+$sy = 'S-1-5-18'; $ba = 'S-1-5-32-544'; $au = 'S-1-5-11'; $users = 'S-1-5-32-545'; $co = 'S-1-3-0'
+$ti = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'; $u1 = 'S-1-5-21-1000-1000-1000-1001'
+$F = 2032127; $RX = 1179817
+function Rule { param([string]$Sid, [long]$Mask, [bool]$Allow = $true) New-Object psobject -Property @{ Sid = $Sid; Allow = $Allow; Mask = $Mask } }
+$sshdOwn = @((Rule $sy $F), (Rule $ba $F), (Rule $au $RX))
+$fromProgramData = @((Rule $sy $F), (Rule $ba $F), (Rule $co 268435456), (Rule $users $RX), (Rule $users 278))
+Check 'folder ACL: as sshd makes it, nothing wrong' ($null -eq (Get-FolderAclProblem $ba $sshdOwn))
+Check 'folder ACL: owned by SYSTEM or TrustedInstaller, nothing wrong' ($null -eq (Get-FolderAclProblem $sy $sshdOwn) -and $null -eq (Get-FolderAclProblem $ti ($sshdOwn + (Rule $ti $F))))
+$why = Get-FolderAclProblem $u1 (@((Rule $u1 $F)) + $fromProgramData)
+Check 'folder ACL: made by a standard user, owner and both accounts named, CREATOR OWNER not' ($why -match "^owned by $u1" -and $why -match "open to changes by $u1" -and $why -match "open to changes by $users" -and $why -notmatch 'S-1-3-0') $why
+$why = Get-FolderAclProblem $ba $fromProgramData
+Check 'folder ACL: made by hand by an admin, inheriting from C:\ProgramData: Users named' ($why -eq "open to changes by $users") $why
+Check 'folder ACL: owned by another account, permissions as sshd makes them: named' ((Get-FolderAclProblem $u1 $sshdOwn) -eq "owned by $u1")
+Check 'folder ACL: owner unreadable: named' ((Get-FolderAclProblem '' $sshdOwn) -eq 'owned by an unknown account')
+Check 'folder ACL: GENERIC_READ and GENERIC_EXECUTE (negative Int32) for Users: nothing wrong' ($null -eq (Get-FolderAclProblem $ba ($sshdOwn + (Rule $users ([long]2684354560 - [long]4294967296)))))
+Check 'folder ACL: GENERIC_WRITE for Authenticated Users: named' ((Get-FolderAclProblem $ba ($sshdOwn + (Rule $au 1073741824))) -eq "open to changes by $au")
+Check 'folder ACL: a deny entry changes nothing' ($null -eq (Get-FolderAclProblem $ba ($sshdOwn + (Rule 'S-1-1-0' $F $false))))
+$missed = @(0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000, 0x10000000 | Where-Object { $null -eq (Get-FolderAclProblem $ba ($sshdOwn + (Rule $users ($RX + $_)))) })
+Check 'folder ACL: each right beyond read and execute named (write, append, attributes, delete child, delete, permissions, owner, all)' ($missed.Count -eq 0) ($missed -join ',')
+# Get-SshFolderProblem on a real folder, with a stand-in for Get-Acl (Windows only)
+function New-FakeAcl { param([string]$Owner, $Rules)
+    $o = [pscustomobject]@{ Owner = $Owner; Aces = @($Rules | ForEach-Object { $m = [long]$_.Mask; if ($m -gt 2147483647) { $m -= [long]4294967296 }
+        $t = 'Deny'; if ($_.Allow) { $t = 'Allow' }
+        [pscustomobject]@{ IdentityReference = [pscustomobject]@{ Value = $_.Sid }; AccessControlType = $t; FileSystemRights = [int]$m } }) }
+    $o | Add-Member -MemberType ScriptMethod -Name GetOwner -Value { param($Type) [pscustomobject]@{ Value = $this.Owner } }
+    $o | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value { param($Explicit, $Inherited, $Type) $this.Aces }
+    return $o }
+function Get-Acl { param($LiteralPath) if ($global:AclThrows) { throw 'Access is denied.' }; $global:AclRead++; return $global:FakeAcl }
+$savedSshDir = $script:SshDir
+$script:SshDir = Join-Path $work 'ProgramData-ssh'; $global:AclThrows = $false; $global:AclRead = 0
+Check 'folder not there: nothing wrong, permissions not read' ($null -eq (Get-SshFolderProblem) -and $global:AclRead -eq 0)
+$null = [System.IO.Directory]::CreateDirectory($script:SshDir)
+$global:FakeAcl = New-FakeAcl $ba $sshdOwn
+Check 'folder as sshd makes it: nothing wrong' ($null -eq (Get-SshFolderProblem) -and $global:AclRead -eq 1)
+$global:FakeAcl = New-FakeAcl $u1 (@((Rule $u1 $F)) + $fromProgramData)
+$why = Get-SshFolderProblem
+Check 'folder made by a standard user: named from its ACL, CREATOR OWNER passed over' ($why -match "^owned by $u1, open to changes by $u1, open to changes by $users$") $why
+$global:FakeAcl = New-FakeAcl $ba ($sshdOwn + (Rule $users ([long]2684354560)))
+Check 'folder with a GENERIC_READ entry read back as a negative Int32: nothing wrong' ($null -eq (Get-SshFolderProblem))
+$global:AclThrows = $true
+Check 'folder permissions unreadable: named' ((Get-SshFolderProblem) -eq 'its permissions cannot be read')
+$real = $script:SshDir; $script:SshDir = Join-Path $work 'ProgramData-ssh-link'
+$null = [System.IO.Directory]::CreateSymbolicLink($script:SshDir, $real)
+Check 'folder is a link to another one: named before its permissions are read' ((Get-SshFolderProblem) -eq 'it is a link (a junction or symbolic link) to another place')
+[System.IO.Directory]::Delete($real)
+Check 'folder is a link that points nowhere: named' ((Get-SshFolderProblem) -eq 'it is a link (a junction or symbolic link) to another place')
+[System.IO.File]::Delete($script:SshDir); $null = [System.IO.Directory]::CreateDirectory($real); $script:SshDir = $real; $global:AclThrows = $false
+# Assert-SshFolder: the run stops, and no default log is written into the folder
+$savedStopRun = ${function:Stop-Run}
+function Stop-Run { param($Message, $Stage) $global:Stop = @{ Message = $Message; Stage = $Stage }; throw 'STOPPED' }
+Reset-Run; $script:SshDirOpen = ''; $script:LogWarned = $false; $global:Stop = $null
+$global:FakeAcl = New-FakeAcl $ba $sshdOwn
+Assert-SshFolder 'precheck' 'Nothing was changed.'
+Check 'Assert-SshFolder, folder as sshd makes it: carries on' ($null -eq $global:Stop -and -not $script:SshDirOpen)
+$global:FakeAcl = New-FakeAcl $u1 (@((Rule $u1 $F)) + $fromProgramData)
+try { Assert-SshFolder 'precheck' 'Nothing was changed.' } catch { if ("$_" -ne 'STOPPED') { throw } }
+$msg = [string]$global:Stop.Message
+Check 'Assert-SshFolder, folder made by a standard user: the run stops, saying why and what to do' ($global:Stop.Stage -eq 'precheck' -and $msg.StartsWith($script:SshDir + ' is not safe to use: owned by ' + $u1) -and $msg -match 'administrators_authorized_keys' -and $msg -match 'Check every file in it' -and $msg -match '-Help \(NOTES\)' -and $msg.EndsWith('Nothing was changed.')) $msg
+$defLog = Join-Path (Join-Path $script:SshDir 'logs') 'Install-OpenSSHServer-errors.log'
+$out = (Test-LogReady $defLog $true 6>&1 | Out-String)
+Check 'no default log is written into a folder that is not safe to use, and the run says so once' ($out -match 'False' -and $out -match 'No log is written in' -and -not (Test-Path -LiteralPath (Join-Path $script:SshDir 'logs')) -and ((Test-LogReady $defLog $true 6>&1 | Out-String) -notmatch 'No log is written')) $out
+Check 'a log named on the command line is still written' ((Test-LogReady (Join-Path $work 'named-errors.log') $false) -eq $true)
+$script:SshDirOpen = ''; $script:LogWarned = $false
+Set-Item -Path function:Stop-Run -Value $savedStopRun
+Remove-Item function:Get-Acl; $script:SshDir = $savedSshDir
+# in the main block: checked before anything is changed, and again right after the install
+$asserts = @($calls | Where-Object { $_.GetCommandName() -eq 'Assert-SshFolder' } | Sort-Object { $_.Extent.StartOffset })
+$iHk = First-Call 'Test-HostKeys'
+Check 'main: the folder checked before the install, and again after it before the host keys and the key file' ($asserts.Count -eq 2 -and $asserts[0].Extent.StartOffset -lt $iInst -and $asserts[0].Extent.Text -match "'precheck'" -and $asserts[1].Extent.StartOffset -gt $iInst -and $asserts[1].Extent.StartOffset -lt $iHk -and $iHk -lt $iKeys) (($asserts | ForEach-Object { $_.Extent.StartLineNumber }) -join ',')
 
 try { Remove-Item -LiteralPath $work -Recurse -Force } catch { "note: could not remove $work" }
 if ($global:Fail) { 'TESTS FAILED'; exit 1 }
