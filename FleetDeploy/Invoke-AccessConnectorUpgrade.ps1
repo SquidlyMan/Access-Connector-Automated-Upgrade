@@ -2656,20 +2656,34 @@ foreach ($t in $tenants) {
 # run, as an unknown -Tenant does. Otherwise the others would run and exit 0, and that host would be
 # left out without a word.
 if ($Connector) {
-    $groupOf = @{}   # host -> its first fleet group; keys compare without regard to case, as -notin does
-    foreach ($ft in @($script:FleetData.Tenants)) { foreach ($fc in @($ft.Connectors)) { if ($fc.Host -and -not $groupOf.ContainsKey([string]$fc.Host)) { $groupOf[[string]$fc.Host] = [string]$ft.Name } } }
+    $groupsOf = @{}   # host -> every fleet group that lists it; keys compare without regard to case, as -notin does
+    foreach ($ft in @($script:FleetData.Tenants)) { foreach ($fc in @($ft.Connectors)) { if ($fc.Host) {
+        $k = [string]$fc.Host
+        if (-not $groupsOf.ContainsKey($k)) { $groupsOf[$k] = [System.Collections.Generic.List[string]]::new() }
+        if ($groupsOf[$k] -notcontains [string]$ft.Name) { $groupsOf[$k].Add([string]$ft.Name) } } } }
+    $seen = @{}   # a host named twice, in any upper and lower case, is reported once
     $badHosts = @(foreach ($ch in $Connector) {
-        if (-not $groupOf.ContainsKey($ch)) { "$ch (not in the fleet file in use)" }
-        elseif ($ch -notin @($plan.Host)) { "$ch (in $($groupOf[$ch]), which -Tenant leaves out)" } })
+        if ($seen.ContainsKey($ch)) { continue }
+        $seen[$ch] = $true
+        if (-not $groupsOf.ContainsKey($ch)) { "$ch (not in the fleet file in use)" }
+        elseif ($ch -notin @($plan.Host)) {
+            $g = @($groupsOf[$ch])
+            $gs = if ($g.Count -gt 1) { ($g[0..($g.Count - 2)] -join ', ') + ' and ' + $g[-1] } else { $g[0] }
+            "$ch (in $gs, which -Tenant leaves out)" } })
     if ($badHosts.Count) { Stop-Run ('Unknown connector(s): ' + ($badHosts -join '; ') + '. Name each by its Host value in the fleet file. Nothing was contacted.') 'fleet' }
 }
+# The groups a repair mode leaves out, for its note. With -Connector, each with the hosts named there that
+# go with it, so that a host named on the command line is never left out without its own name.
+$leftOutText = { param([string[]]$Names)
+    if (-not $Connector) { return ($Names -join ', ') }
+    (@(foreach ($n in $Names) { "$n (" + (@($plan | Where-Object { $_.Tenant.Name -eq $n } | ForEach-Object { $_.Host }) -join ', ') + ')' }) -join '; ') }
 # One entry per selected tenant, in fleet order. (Select-Object -Unique cannot compare hashtables.)
 $planTenants = [System.Collections.Generic.List[object]]::new()
 foreach ($x in $plan) { if ($planTenants.Name -notcontains $x.Tenant.Name) { $planTenants.Add($x.Tenant) } }
 if ($Mode -eq 'RepairKeytab') {
     # only connectors that have the Kerberos service
     $skipped = @($planTenants | Where-Object { $_.Services -notmatch 'KerberosAuthService' } | ForEach-Object { $_.Name })
-    if ($skipped.Count) { Say ("[note] No Kerberos service, left out: " + ($skipped -join ', ')) 'WARN' }
+    if ($skipped.Count) { Say ("[note] No Kerberos service, left out: " + (& $leftOutText $skipped)) 'WARN' }
     $keep = @($plan | Where-Object { $_.Tenant.Services -match 'KerberosAuthService' })
     $plan.Clear(); foreach ($x in $keep) { $plan.Add($x) }
     $keepT = @($planTenants | Where-Object { $_.Services -match 'KerberosAuthService' })
@@ -2680,7 +2694,7 @@ if ($Mode -eq 'RepairCertificate') {
     # only connectors that have the Kerberos service and a PFX to put on it
     $want = { param($t) ($t.Services -match 'KerberosAuthService') -and $t.Pfx }
     $skipped = @($planTenants | Where-Object { -not (& $want $_) } | ForEach-Object { $_.Name })
-    if ($skipped.Count) { Say ("[note] No Kerberos service or no Pfx in the fleet file, left out: " + ($skipped -join ', ')) 'WARN' }
+    if ($skipped.Count) { Say ("[note] No Kerberos service or no Pfx in the fleet file, left out: " + (& $leftOutText $skipped)) 'WARN' }
     $keep = @($plan | Where-Object { & $want $_.Tenant })
     $plan.Clear(); foreach ($x in $keep) { $plan.Add($x) }
     $keepT = @($planTenants | Where-Object { & $want $_ })
