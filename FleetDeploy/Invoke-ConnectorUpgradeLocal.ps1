@@ -136,7 +136,7 @@ function Show-Help {
     Write-UiText 'Secrets arrive on standard input (SSH mode), as SecureString parameters (WinRM mode), from hidden prompts (-Prompt) or from a secrets file for a scheduled task, encrypted for this server (machine-scope data protection), readable by Administrators and SYSTEM only and deleted when the task reads it.'
     Write-UiSection 'PARAMETERS'
     Write-UiParam '-JobFile <path>' 'Job JSON staged beside this script. Default: job.json in this script folder.'
-    Write-UiParam '-Prompt' 'Ask for the passwords at hidden prompts. Use when run by hand.'
+    Write-UiParam '-Prompt' 'Ask for the passwords at hidden prompts. Use when run by hand. An empty password, or one with a double quote (the installer''s command line cannot carry one), stops the run before anything is changed or, with -Schedule, written.'
     Write-UiParam '-SecretsFromStdin' 'Read four base64 lines (config, PFX, service account, proxy; empty where not needed) from standard input. Used by SSH mode.'
     Write-UiParam '-Schedule <when>' 'With -Prompt: register a one-time scheduled task for the given local time (yyyy-MM-dd HH:mm) instead of running now. It asks for the account the job runs as (DOMAIN\user; Enter takes the signed-in account) and its Windows password, or takes -RunAsUser (and -RunAsPassword). The task runs under that account with highest privileges, so the account must be an administrator of this server. A job with the Kerberos Auth service needs a domain admin (its keytab step queries and changes Active Directory): a local account is refused, even with -SkipDomainCheck. Task Scheduler keeps that password until the task deletes itself: when the run ends, or 12 hours after that time if it has not run by then. The passwords for the job go to secrets.dat, encrypted for this server, so -Schedule works over SSH with key sign-in as well as at the console. Output: Logs\task-console_<yyyyMMdd_HHmm>.log. Refused, with nothing written: a time that has passed, a time given while an earlier scheduled run is still running, and an account the job cannot use. Not with -RunAsTask.'
     Write-UiParam '-SecretsFile <path>' 'Secrets file written by -Schedule or -RunAsUser. Deleted when read.'
@@ -209,6 +209,11 @@ function ConvertTo-PlainText { param([securestring]$S)
     if (-not $S) { return $null }
     $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($S)
     try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) } }
+# The wrapper gives the installer its passwords inside one /v"..." argument and does not escape a
+# double quote, so one would end that argument early, after the services are stopped.
+function Test-SecretHasQuote { param([securestring]$S)
+    $p = ConvertTo-PlainText $S
+    return ([bool]$p -and $p.Contains('"')) }
 function Resolve-LogPath { param([string]$Value, [string]$DefaultName)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
     $v = $Value.Trim()
@@ -1255,6 +1260,15 @@ if ($RepairCertificate) {
     if ($needSvc -and $job.ServiceAccount -and (-not $ServiceAccountPassword -or $ServiceAccountPassword.Length -eq 0)) { $emptyOnes += 'service account' }
     if ($needProxy -and (-not $ProxyPassword -or $ProxyPassword.Length -eq 0)) { $emptyOnes += 'proxy' }
     if ($emptyOnes.Count) { Write-ErrorEntry ('Empty password: ' + ($emptyOnes -join ', ') + '. Nothing was changed.') 'secrets'; Write-AuditEntry 'FAILED' 'secrets'; exit 1 }
+    # A double quote would end the installer's /v"..." argument early, after the services are
+    # stopped. The main script refuses one when it is typed there; this catches one typed here
+    # (-Prompt, and -Prompt -Schedule before the job is booked).
+    $quotedOnes = @()
+    if (Test-SecretHasQuote $ConfigFilePassword) { $quotedOnes += 'configuration file' }
+    if ($job.Pfx -and (Test-SecretHasQuote $SslCertPassword)) { $quotedOnes += 'Kerberos PFX' }
+    if ($needSvc -and $job.ServiceAccount -and (Test-SecretHasQuote $ServiceAccountPassword)) { $quotedOnes += 'service account' }
+    if ($needProxy -and (Test-SecretHasQuote $ProxyPassword)) { $quotedOnes += 'proxy' }
+    if ($quotedOnes.Count) { Write-ErrorEntry ('Password with a double quote, which the installer''s command line cannot carry: ' + ($quotedOnes -join ', ') + '. Nothing was changed.') 'secrets'; Write-AuditEntry 'FAILED' 'secrets'; exit 1 }
 }
 
 # ---- run as a one-time scheduled task under another account

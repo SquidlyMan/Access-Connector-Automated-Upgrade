@@ -77,13 +77,14 @@ COLUMN_INFO = [
     ('ServiceAccount', 'group', 'With Kerberos Auth or Virtual App',
      'EXAMPLE\\svc-access',
      'The domain account Kerberos Auth and Virtual App run as, DOMAIN\\name. '
-     'Its password is asked at run time.'),
+     'Its password is asked at run time and must not contain a double quote.'),
     ('Pfx', 'group', 'Recommended with Kerberos Auth',
      'ChildCerts\\connector.example.local.pfx',
      'The PFX the Kerberos Auth service presents, relative to the staging '
      'folder. One file for all connectors in the group, so its certificate '
      'must name each of them. Without it the installer makes a self-signed '
-     'certificate. Leave it blank for a group without Kerberos Auth.'),
+     'certificate. Leave it blank for a group without Kerberos Auth. Its '
+     'password is asked at run time and must not contain a double quote.'),
     ('TrustStore', 'group', 'No', 'TrustedCerts',
      'Folder of CA certificates, relative to the staging folder. Only .pem, '
      '.cer and .crt files are copied.'),

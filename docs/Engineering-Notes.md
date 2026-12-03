@@ -55,6 +55,10 @@ The values were restored from a copy taken beforehand, and the connector was the
 
 **From the wrapper's design notes.** MSI custom actions run as SYSTEM from `C:\Windows\Installer`, so a relative path to the configuration file or trust store silently fails. The wrapper turns every path into an absolute one first.
 
+### A double quote cannot be passed in a property value
+
+**From the wrapper's design; not tried on a server.** The wrapper gives the installer its properties inside one `/v"..."` argument and puts a value with a space in `\"...\"`. It does not escape a double quote inside a value, so one would end that argument early, and the properties after it (the service account, `REBOOT=ReallySuppress`, the MSI log) would be lost or mangled, after the services are stopped. So the tool refuses a password with a double quote before anything is changed: the orchestrator when it is typed there, the helper when it is typed at its own prompt on the connector (also before a `-Schedule` job is booked), and the wrapper's pre-flight on the connector. Escaping it instead (`\"` for the setup program, doubled for msiexec) would need proof on a server.
+
 ### The installer may ask for a reboot
 
 The helper passes `REBOOT=ReallySuppress` so a silent install never restarts the server by itself. Exit codes 3010 and 1641 are reported as "restart required".

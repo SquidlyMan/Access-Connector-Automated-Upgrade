@@ -63,8 +63,8 @@ A worked example is in Getting Started, section 11.
 | `ExpectVersionPrefix` | No | Health check: the run is `Unhealthy` unless the installed version starts with this, for example `'26.10'`. |
 | `ConfigFile` | Yes | The tenant's `es-config.json`. |
 | `Services` | Yes | Comma-separated list of services to install: `DirectorySyncService`, `UserAuthService`, `KerberosAuthService`, `VirtualAppService`. |
-| `ServiceAccount` | With Kerberos Auth or Virtual App | The domain account those services run as, `DOMAIN\name`. Its password is asked at run time. |
-| `Pfx` | With Kerberos Auth | The PFX the Kerberos Auth service presents. One file for all connectors in the entry, so its certificate must name each of them. Without it the installer makes a self-signed certificate. |
+| `ServiceAccount` | With Kerberos Auth or Virtual App | The domain account those services run as, `DOMAIN\name`. Its password is asked at run time and must not contain a double quote. |
+| `Pfx` | With Kerberos Auth | The PFX the Kerberos Auth service presents. One file for all connectors in the entry, so its certificate must name each of them. Without it the installer makes a self-signed certificate. Its password is asked at run time and must not contain a double quote. |
 | `TrustStore` | No | Folder of CA certificates. Only `.pem`, `.cer` and `.crt` files are copied. |
 | `Syslog` | No | Syslog target as `host:port`. |
 | `ForceReinstall` | No | `$true` makes every run of this entry uninstall and reinstall a connector already on the installer's version. Usually left `$false` and given on the command line when wanted. |

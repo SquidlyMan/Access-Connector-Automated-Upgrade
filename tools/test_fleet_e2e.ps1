@@ -5,9 +5,9 @@
 # with -EncodedCommand, run here under pwsh (C: is a folder per host); the helper's -VerifyOnly
 # gets a canned result; FAKE_SSH_* variables make it fail as ssh, or as Windows PowerShell on the
 # connector, would. The scp stand-in copies into that folder. Before those, unit cases (these
-# run on any platform) for functions loaded through the syntax tree from the orchestrator and
-# the helper, and the orchestrator's own start loop and health gate, run in WinRM mode with
-# stand-ins for remoting.
+# run on any platform) for functions loaded through the syntax tree from the orchestrator, the
+# helper and the wrapper, and the orchestrator's own start loop and health gate, run in WinRM
+# mode with stand-ins for remoting.
 # No connector, domain controller or share is contacted.
 #   pwsh -NoLogo -NoProfile -File tools/test_fleet_e2e.ps1
 # Prints PASS <name> / FAIL <name>: <why> per case, then ALL TESTS PASSED or TESTS FAILED (exit 0/1).
@@ -24,20 +24,25 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 # ================================================================ unit cases (any platform)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText')   # from the helper (pwsh parses it)
-$tk = $null; $pe = $null; $he = $null
+$wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem')
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote')   # from the helper (pwsh parses it)
+$wrapperFns = @('Test-ServiceAccount')   # from the wrapper
+$tk = $null; $pe = $null; $he = $null; $we = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
 $hast = [System.Management.Automation.Language.Parser]::ParseFile($helper, [ref]$tk, [ref]$he)
+$wast = [System.Management.Automation.Language.Parser]::ParseFile($wrapper, [ref]$tk, [ref]$we)
 $defs = @{}
 foreach ($fd in $oast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $unitFns }, $true)) { if (-not $defs.ContainsKey($fd.Name)) { $defs[$fd.Name] = $fd.Extent.Text } }
 foreach ($fd in $hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $helperFns }, $true)) { if (-not $defs.ContainsKey($fd.Name)) { $defs[$fd.Name] = $fd.Extent.Text } }
-$notFound = @(@($unitFns + $helperFns) | Where-Object { -not $defs.ContainsKey($_) })
-if ($pe.Count -or $he.Count -or $notFound.Count) { "FAIL load: " + $(if ($pe.Count) { "$orch does not parse" } elseif ($he.Count) { "$helper does not parse" } else { 'not found: ' + ($notFound -join ', ') }); 'TESTS FAILED'; exit 1 }
+foreach ($fd in $wast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wrapperFns }, $true)) { if (-not $defs.ContainsKey($fd.Name)) { $defs[$fd.Name] = $fd.Extent.Text } }
+$notFound = @(@($unitFns + $helperFns + $wrapperFns) | Where-Object { -not $defs.ContainsKey($_) })
+if ($pe.Count -or $he.Count -or $we.Count -or $notFound.Count) { "FAIL load: " + $(if ($pe.Count) { "$orch does not parse" } elseif ($he.Count) { "$helper does not parse" } elseif ($we.Count) { "$wrapper does not parse" } else { 'not found: ' + ($notFound -join ', ') }); 'TESTS FAILED'; exit 1 }
 . ([scriptblock]::Create((@($defs.Values) -join "`n")))
 $script:SecretValues = [System.Collections.Generic.List[string]]::new()
 $orchText = [IO.File]::ReadAllText($orch)
 $helperText = [IO.File]::ReadAllText($helper)
+$wrapperText = [IO.File]::ReadAllText($wrapper)
 
 Invoke-TestCase 'hint: each ssh reason gets its hint, with the user and host; any other reason none' {
     $h = 'connector1.example.local'
@@ -280,6 +285,82 @@ Invoke-TestCase 'SSH sign-in check: made by an upgrade or dry run over SSH and t
     Assert-Equal (@($set | Sort-Object) -join ',') (@($want.Keys | Sort-Object) -join ',') 'the modes of -Mode'
     foreach ($m in $want.Keys) { Assert-True ((Test-SshSignInCheckNeeded $m) -eq $want[$m]) "mode ${m}: expected $($want[$m])" }
     Assert-True ($orchText.Contains('if (Test-SshSignInCheckNeeded $Mode) {')) 'the run does not decide with Test-SshSignInCheckNeeded'
+}
+Invoke-TestCase 'secrets: a double quote in any password the installer gets is refused before anything changes, with the names of those passwords' {
+    $ss = { param([string]$Text) $x = [securestring]::new(); foreach ($ch in $Text.ToCharArray()) { $x.AppendChar($ch) }; $x }
+    $s = @{ Cfg = (& $ss 'Made-up1Config!x'); Pfx = (& $ss 'made-up pfx (1)'); Svc = (& $ss 'Made-up/Svc=1'); Proxy = (& $ss 'made-up proxy') }
+    Assert-Equal (Get-QuotedSecretProblem $s 'TENANT1') '' 'no double quote'
+    Assert-Equal (Get-QuotedSecretProblem @{ Cfg = (& $ss 'x') } 'TENANT1') '' 'only the configuration file password'
+    $s.Proxy = & $ss 'made"up'
+    Assert-Equal (Get-QuotedSecretProblem $s 'TENANT1') "The proxy password for TENANT1 contains a double quote, which the installer's command line cannot carry. Nothing was changed." 'proxy (the message of 1.5.2)'
+    $s.Proxy = & $ss 'made-up proxy'; $s.Pfx = & $ss 'Ab1"x9'
+    Assert-Equal (Get-QuotedSecretProblem $s 'TENANT1') "The Kerberos PFX password for TENANT1 contains a double quote, which the installer's command line cannot carry. Nothing was changed." 'PFX'
+    $s.Svc = & $ss '"made-up"'
+    Assert-Equal (Get-QuotedSecretProblem $s 'TENANT1') "The Kerberos PFX and service account passwords for TENANT1 each contain a double quote, which the installer's command line cannot carry. Nothing was changed." 'PFX and service account'
+    $s.Cfg = & $ss 'a"b'; $s.Proxy = & $ss '"'
+    Assert-Equal (Get-QuotedSecretProblem $s 'TENANT1') "The configuration file, Kerberos PFX, service account and proxy passwords for TENANT1 each contain a double quote, which the installer's command line cannot carry. Nothing was changed." 'all four'
+    Assert-Equal (Get-QuotedSecretProblem @{ Svc = (& $ss 'a"b'); Pfx = $null } 'TENANT1') "The service account password for TENANT1 contains a double quote, which the installer's command line cannot carry. Nothing was changed." 'a PFX password not asked'
+    # the run asks it for every mode that runs the installer, before the empty-password check and before anything is copied
+    $i = $orchText.IndexOf('$quoteProblem = Get-QuotedSecretProblem $s $t.Name'); $e = $orchText.IndexOf('Stop-Run "Empty $($names[$k]) password for $($t.Name). Nothing was changed."')
+    Assert-True ($i -gt 0 -and $e -gt $i) 'the secrets block does not call Get-QuotedSecretProblem before the empty-password check'
+    Assert-True ($orchText.Contains("if (`$quoteProblem) { Stop-Run `$quoteProblem 'secrets' }")) 'the problem does not stop the run'
+    Assert-True (-not $orchText.Contains('if ($s.Proxy -and (ConvertTo-PlainText $s.Proxy) -match')) 'the proxy-only check is still there'
+}
+Invoke-TestCase 'wrapper pre-flight: a double quote in the service account or PFX password fails it, before the services are stopped' {
+    $r = Test-ServiceAccount -Account 'EXAMPLE\svc-access' -Password 'Ab1"x9'
+    Assert-True ((-not $r.Ok) -and $r.HardFail) "a double quote: Ok $($r.Ok), HardFail $($r.HardFail)"
+    Assert-True (@($r.Messages) -contains "password contains a double quote, which the installer's command line cannot carry") "message: $($r.Messages -join ' / ')"
+    Assert-True (-not (@($r.Messages) -match 'Ab1')) 'the password is in a message'
+    $r = Test-ServiceAccount -Account 'EXAMPLE\svc-access' -Password 'Made-up~1'
+    Assert-True ($r.Ok -and -not $r.HardFail) "another character outside the Kerberos set is still a warning only: Ok $($r.Ok), HardFail $($r.HardFail)"
+    Assert-True (@($r.Messages) -match 'outside the Kerberos-allowed set') "the warning: $($r.Messages -join ' / ')"
+    $r = Test-ServiceAccount -Account 'EXAMPLE\svc-access' -Password 'Made1up!'
+    Assert-True ($r.Ok -and -not $r.HardFail -and -not (@($r.Messages) -match 'double quote|outside')) "a plain password: $($r.Messages -join ' / ')"
+    # -Live (-ValidateServiceAccount): no domain sign-in once the offline checks have failed the
+    # pre-flight. Add-Type stands in, so nothing is contacted whichever way it goes.
+    function Add-Type { throw 'the live check was reached' }
+    $r = Test-ServiceAccount -Account 'EXAMPLE\svc-access' -Password 'Ab1"x9' -Live
+    Assert-True ((-not $r.Ok) -and $r.HardFail) "a double quote with -Live: Ok $($r.Ok), HardFail $($r.HardFail)"
+    Assert-True ((@($r.Messages) -match '^live AD credential check skipped: ').Count -eq 1 -and -not (@($r.Messages) -match 'was reached|could not run')) "a double quote with -Live tried the domain: $($r.Messages -join ' / ')"
+    $r = Test-ServiceAccount -Account 'EXAMPLE\svc\access' -Password 'Made1up!' -Live
+    Assert-True ($r.HardFail -and (@($r.Messages) -match '^live AD credential check skipped: ').Count -eq 1 -and -not (@($r.Messages) -match 'was reached')) "an account not in DOMAIN\user format with -Live tried the domain: $($r.Messages -join ' / ')"
+    $r = Test-ServiceAccount -Account 'EXAMPLE\svc-access' -Password 'Made1up!' -Live
+    Assert-True ($r.Ok -and (@($r.Messages) -match 'the live check was reached').Count -eq 1 -and -not (@($r.Messages) -match 'skipped')) "a plain password with -Live did not reach the live check: $($r.Messages -join ' / ')"
+    # the PFX check: refused after Test-Pfx, with the pre-flight failed, and the pre-flight comes before any service is stopped
+    $pfxLine = 'elseif ($pfxPw -match ''"'') { Write-Audit -Level ERROR -Message "PFX pre-flight FAILED - the password opens the PFX, but it contains a double quote'
+    $iPfx = $wrapperText.IndexOf($pfxLine); $iTest = $wrapperText.IndexOf('$pfx = Test-Pfx -Path $SslCertPath -Password $SslCertPassword')
+    Assert-True ($iTest -gt 0 -and $iPfx -gt $iTest) 'the PFX pre-flight does not refuse a double quote after opening the PFX'
+    Assert-True ($wrapperText.Substring($iPfx, 400) -match 'Export the PFX again with a password without one\."; \$preflightOk = \$false \}') 'the PFX refusal does not fail the pre-flight'
+    $iProxy = $wrapperText.IndexOf('elseif ($proxyPw -match ''"'')'); $iSvc = $wrapperText.IndexOf('$sa = Test-ServiceAccount -Account $ServiceAccount -Password $svcPw')
+    $iStop = $wrapperText.IndexOf('Stop-ConnectorServices', $wrapperText.IndexOf('# -- PRE-FLIGHT'))
+    $iAbort = $wrapperText.IndexOf('elseif (-not $preflightOk) {')
+    Assert-True ($iProxy -gt 0 -and $iSvc -gt 0 -and $iAbort -gt [Math]::Max($iPfx, [Math]::Max($iSvc, $iProxy)) -and $iStop -gt $iAbort) "order: PFX $iPfx, service account $iSvc, proxy $iProxy, abort on failed pre-flight $iAbort, first service stop $iStop"
+}
+Invoke-TestCase 'helper: a double quote in a password typed on the connector stops the run there, before a -Schedule job is booked' {
+    $ss = { param([string]$Text) $x = [securestring]::new(); foreach ($ch in $Text.ToCharArray()) { $x.AppendChar($ch) }; $x }
+    Assert-True (Test-SecretHasQuote (& $ss 'Ab1"x9')) 'a double quote not found'
+    Assert-True (Test-SecretHasQuote (& $ss '"')) 'a lone double quote not found'
+    Assert-True (-not (Test-SecretHasQuote (& $ss "made-up pass'word"))) 'a password without one refused'
+    Assert-True (-not (Test-SecretHasQuote ([securestring]::new()))) 'an empty password refused here (the empty-password check names it)'
+    Assert-True (-not (Test-SecretHasQuote $null)) 'no password refused here'
+    # each password is checked when the empty-password check asks for it, and the run stops with the names
+    foreach ($l in @("if (Test-SecretHasQuote `$ConfigFilePassword) { `$quotedOnes += 'configuration file' }",
+                     "if (`$job.Pfx -and (Test-SecretHasQuote `$SslCertPassword)) { `$quotedOnes += 'Kerberos PFX' }",
+                     "if (`$needSvc -and `$job.ServiceAccount -and (Test-SecretHasQuote `$ServiceAccountPassword)) { `$quotedOnes += 'service account' }",
+                     "if (`$needProxy -and (Test-SecretHasQuote `$ProxyPassword)) { `$quotedOnes += 'proxy' }",
+                     "if (`$quotedOnes.Count) { Write-ErrorEntry ('Password with a double quote, which the installer''s command line cannot carry: ' + (`$quotedOnes -join ', ') + '. Nothing was changed.') 'secrets'; Write-AuditEntry 'FAILED' 'secrets'; exit 1 }")) {
+        Assert-True ($helperText.Contains($l)) "not in the helper: $l"
+    }
+    # in the same block as the empty-password check (upgrades, not the repairs), after it, and before
+    # the run-as task and the -Schedule block that writes secrets.dat
+    $parentIf = { param($Left) $a = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Operator -eq 'Equals' -and $n.Left.Extent.Text -eq $Left }, $true))
+        if ($a.Count -ne 1) { return $null }; $n = $a[0].Parent; while ($n -and -not ($n -is [System.Management.Automation.Language.IfStatementAst])) { $n = $n.Parent }; $n }
+    $qIf = & $parentIf '$quotedOnes'; $eIf = & $parentIf '$emptyOnes'
+    Assert-True ($qIf -and $eIf -and [object]::ReferenceEquals($qIf, $eIf) -and $qIf.Clauses[1].Item1.Extent.Text -eq '-not $RepairKeytab') 'the double-quote check is not in the block of the empty-password check'
+    $iEmpty = $helperText.IndexOf('if ($emptyOnes.Count) {'); $iQuote = $helperText.IndexOf('if ($quotedOnes.Count) {')
+    $iRunAs = $helperText.IndexOf('$scheduleRun = [bool]$Schedule')
+    $sIf = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$Schedule' }, $true))
+    Assert-True ($iEmpty -gt 0 -and $iQuote -gt $iEmpty -and $iRunAs -gt $iQuote -and $sIf.Count -eq 1 -and $sIf[0].Extent.StartOffset -gt $iRunAs) "order: empty $iEmpty, double quote $iQuote, run-as $iRunAs, -Schedule $($sIf.Extent.StartOffset)"
 }
 Invoke-TestCase 'helper: the command line of a task, and the self-deleting task argument (exact text)' {
     $inner = Get-TaskCommand -ScriptPath 'C:\ProgramData\AccessConnectorUpdate\Invoke-ConnectorUpgradeLocal.ps1' -JobFile 'C:\ProgramData\AccessConnectorUpdate\job.json' -SecretsFile 'C:\ProgramData\AccessConnectorUpdate\secrets.dat'
