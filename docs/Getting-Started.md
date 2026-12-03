@@ -958,7 +958,7 @@ Test-WSMan connector1.example.local
 - To type the sign-in once for every tenant instead of once per tenant, add `-Credential (Get-Credential)`.
 - A sign-in that a connector refuses ("Could not sign in to <host> over WinRM as ...") stops the run at that connector, in a dry run too, so a wrong password is not tried on every connector (section 13).
 
-**Tested:** WinRM upgrades of three connectors without Kerberos Auth, one at a time, and a WinRM dry run of three connectors without Kerberos Auth with version 1.5.1 (`DryRunPassed`, the operator's report). With version 1.5.2, a WinRM dry run with an account that does not exist stopped at the first connector (`0x8009030e`) and did not try the other two; 1.5.1 had tried every connector. Not yet proven: Kerberos Auth connectors over WinRM (section 5.2), and a real WinRM upgrade with version 1.4.0 of the tool or later.
+**Tested:** WinRM upgrades of three connectors without Kerberos Auth, one at a time, and a WinRM dry run of three connectors without Kerberos Auth with version 1.5.1 (`DryRunPassed`, the operator's report). With version 1.5.2, a WinRM dry run with an account that does not exist stopped at the first connector (`0x8009030e`) and did not try the other two; 1.5.1 had tried every connector. Not yet proven: Kerberos Auth connectors over WinRM (section 5.2), a real WinRM upgrade with version 1.4.0 of the tool or later, and the stop at the first connector for a wrong password for a real account.
 
 ### 14.3 Some connectors allow SSH, others only WinRM
 
