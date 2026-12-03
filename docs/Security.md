@@ -68,7 +68,7 @@ These scripts are built and tested offline. They have run in the lab in part: `I
 ## The staging folder on each connector
 
 - `C:\ProgramData\AccessConnectorUpdate` is locked to Administrators and SYSTEM when it is created, and again before a scheduled task is started from it.
-- The lock is applied only to a folder with that name, never to an arbitrary folder someone copied the scripts into.
+- The lock is applied only to a folder with that name, never to an arbitrary folder someone copied the scripts into. A `-RemoteStageDir` with another last name is not locked; the run says so in a `[note]` before it starts.
 - The staged files remain after the run: the installer, the tenant configuration file, and the PFX for Kerberos Auth connectors. The PFX is protected by its own password and by the folder's permissions. Remove the files afterwards if your policy requires it.
 - Keytab copies and configuration copies taken before changes are kept in `KeytabBackup` and `CertBackup` under the same folder.
 

@@ -43,7 +43,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.5.2'
+$script:Version  = '1.5.3'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -278,7 +278,7 @@ function Show-Help {
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when the sign-in used on the connector cannot query Active Directory. The upgrade then leaves an empty keytab, and Kerberos sign-in stays broken until setupKerberos.ps1 is run there by a domain admin.'
     Write-UiParam '-SshUser <name>' 'SSH account. Default: per connector in the fleet file, else administrator.'
     Write-UiParam '-SshKey <path>' 'SSH private key file. Default: your ssh configuration or agent.'
-    Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate.'
+    Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate. A full path whose folder names hold only letters, digits, dot, dash and underscore (no spaces). Only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM.'
     Write-UiParam '-Credential <cred>' 'WinRM only: one credential for every tenant. Default: asked per tenant.'
     Write-UiParam '-RunAsCredential <c>' 'Kerberos connectors: the domain admin account the upgrade runs under on each connector, as a one-time scheduled task, so the Kerberos keytab can be rebuilt. Default: asked per tenant in SSH mode; WinRM mode reuses its sign-in.'
     Write-UiParam '-Authentication <a>' 'WinRM only: Negotiate (default), Kerberos, CredSSP or Default.'
@@ -2543,6 +2543,15 @@ if ($script:Supplied.Contains('ImportFleet')) {
     Invoke-FleetImport
 }
 if ($script:Supplied.Contains('ExportCsv') -and [string]::IsNullOrWhiteSpace($ExportCsv)) { Stop-Run '-ExportCsv needs a file name.' 'precheck' }
+# The commands that start the helper over SSH name the staging folder without quotes, and the
+# folder step puts it in single quotes, so a space or a quote would let the files be copied and
+# then the helper not start. Only a plain local path is taken, before anything is contacted.
+if ($Mode -ne 'Discover') {
+    $givenStageDir = $RemoteStageDir
+    $RemoteStageDir = ([string]$RemoteStageDir).TrimEnd('\')
+    if ($RemoteStageDir -notmatch '^[A-Za-z]:(\\[A-Za-z0-9._-]+)+$' -or $RemoteStageDir -match '\\\.+(\\|$)') {
+        Stop-Run "-RemoteStageDir must be a full path on the connector's own drive, such as C:\ProgramData\AccessConnectorUpdate, with folder names of letters, digits, dot, dash and underscore only (no spaces or quotes). Given: $givenStageDir" 'precheck' }
+}
 
 $fleetWhy = '-FleetConfig'
 if (-not $FleetConfig) {
@@ -2582,6 +2591,7 @@ if ($Parallel -and $ContinueOtherTenants) { $warn.Add('[ignored] -ContinueOtherT
 if ($DryRun -and $ForceReinstall) { $warn.Add('[note] -ForceReinstall with -DryRun only changes the planned action shown; nothing is uninstalled.') }
 if ($Mode -eq 'Discover') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','Yes','ContinueOtherTenants','Parallel','ParallelTenants','RunAsCredential','RemoteStageDir') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Discover.") } } }
 if ($Mode -ne 'Discover' -and $script:Supplied.Contains('ExportCsv')) { $warn.Add('[ignored] -ExportCsv applies only to -Mode Discover.') }
+if ($Mode -notin 'Discover','WinRM' -and ($RemoteStageDir -split '\\')[-1] -ne 'AccessConnectorUpdate') { $warn.Add("[note] -RemoteStageDir: only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, so $RemoteStageDir keeps the permissions it inherits. Make sure only administrators can read or change it.") }
 if ($SkipJavaPatch -and -not $DryRun -and $Mode -notin 'Verify','Discover') { $warn.Add('[note] -SkipJavaPatch: an upgrade may reset the service XML files, leaving the connector without the Java4Shell patch.') }
 foreach ($w in $warn) { Say $w 'WARN' }
 

@@ -33,6 +33,7 @@ Logs to read, in order:
 | `proxy password ... contains a double quote` | The installer's command line cannot carry it | Change the proxy account's password |
 | `-ImportFleet needs the name of a spreadsheet file (.xlsx, .csv, .txt or .tsv).` | `-ImportFleet` was given an empty value, for example from a variable that holds nothing | Give the spreadsheet's file name. Nothing else ran. |
 | `-ExportCsv needs a file name.` | `-ExportCsv` was given an empty value | Give a file name, or leave `-ExportCsv` out for the default |
+| `-RemoteStageDir must be a full path on the connector's own drive, ... Given: <value>` | `-RemoteStageDir` holds a space, a quote or another character the SSH commands cannot carry, or is not a full path such as `C:\ProgramData\AccessConnectorUpdate` (a share, a relative path, forward slashes, a drive root, a `.` or `..` folder). Since 1.5.3; before, a folder with a space was staged and then the helper could not start | Use a folder whose names hold only letters, digits, dot, dash and underscore, or leave `-RemoteStageDir` out for the default. Nothing was contacted. |
 
 ## Building the fleet file from a spreadsheet (-ImportFleet)
 

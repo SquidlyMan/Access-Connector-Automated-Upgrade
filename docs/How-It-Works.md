@@ -39,7 +39,7 @@ Copied to `C:\ProgramData\AccessConnectorUpdate` on the connector (changeable wi
 | `job.json` | What to install: file names, services, service account name, syslog, install folder, FIPS mode, ports, proxy host, port, user and direct hosts, flags. No passwords. |
 | `Run-Upgrade.cmd` | Lets you run the same job by hand on the connector |
 
-When the folder is created it is locked so that only Administrators and SYSTEM can read or change it, because the scripts in it run with high privilege.
+In the SSH modes (including Stage and Verify) the folder is locked when it is created, so that only Administrators and SYSTEM can read or change it, because the scripts in it run with high privilege. Only a folder named `AccessConnectorUpdate` is locked: a `-RemoteStageDir` with another last name keeps the permissions it inherits, and the run says so in a `[note]` before it starts. `-RemoteStageDir` must be a full path on the connector's own drive with folder names of letters, digits, dot, dash and underscore only, because the SSH command that starts the helper names it without quotes.
 
 ### On the connector
 
