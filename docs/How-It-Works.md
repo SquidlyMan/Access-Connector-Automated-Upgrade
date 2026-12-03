@@ -14,7 +14,7 @@ The split exists because the connector side must work with what Windows Server a
 
 ### On the admin machine
 
-1. The fleet file is chosen and read. Tenants and connectors are filtered by `-Tenant` and `-Connector`.
+1. The fleet file is chosen and read. Tenants and connectors are filtered by `-Tenant` and `-Connector`. A connector listed more than once among the selected entries stops the run here, before any connector is contacted (since 1.5.3; `-Mode Verify`, which only reads, notes it instead).
 2. Every file the run needs is checked under the staging folder. A missing file stops the run before any connector is contacted.
 3. The plan is printed: fleet file, order, installer, and each connector.
 4. Over SSH (an upgrade or dry run, and the two repair modes), the tool signs in to every selected connector with a trivial Windows PowerShell command. If one fails, the run stops here with exit code 1, naming SSH's own reason for each, with a hint when the reason suggests one, before anything is asked or changed.

@@ -46,7 +46,7 @@ Each entry in `Tenants` is a **connector group**: a set of connectors that get t
 Rules:
 
 - `Name` must be different for every entry. It is what `-Tenant` selects.
-- List each connector in one entry only.
+- List each connector in one entry only. Since 1.5.3 a run refuses a connector listed more than once in the entries it selects, before it contacts anything; `-Mode Verify`, which only reads, notes it instead. Host names are compared as written, ignoring case, so `connector1` and `connector1.example.local` count as two. `-ImportFleet` refuses a host that is in two rows.
 - Entries of the same Access tenant use the same `ConfigFile`. An entry with Kerberos Auth also needs `Pfx` and `ServiceAccount`; one without it should leave `Pfx` out.
 - Entries run top to bottom and connectors one at a time inside each, so a plain run never has two connectors down together. `-ParallelTenants` runs entries side by side, including two entries of the same Access tenant.
 - To change the services on an installed connector, put it in an entry with the services you want and run with `-ForceReinstall`.
