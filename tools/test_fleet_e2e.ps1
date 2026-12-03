@@ -1012,6 +1012,83 @@ Invoke-TestCase 'Verify: a service that is not running is red: exit 1' {
     Assert-True ((Get-Content -Raw -LiteralPath $err) -match 'red in Verify: not running: UserAuth=Stopped') 'entry'
 }
 
+# ---------------------------------------------------------------- a connector listed twice in a hand-written fleet file
+# connector1 in two Kerberos entries (the second in capitals), connector4 twice in one entry.
+$twiceFleet = Join-Path $fd 'fleet.twice.psd1'
+$kerb = "Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant2-es-config.json'; Pfx = 'ChildCerts\connector.example.local.pfx'; ServiceAccount = 'EXAMPLE\svc-access'"
+[IO.File]::WriteAllText($twiceFleet, @"
+@{
+    InstallScript = 'Silent Install\Install-AccessConnector.ps1'
+    Tenants = @(
+        @{ Name = 'TENANT1'; $kerb; Services = 'DirectorySyncService,UserAuthService,KerberosAuthService,VirtualAppService'
+           Connectors = @( @{ Host = 'connector1.example.local' }; @{ Host = 'connector2.example.local' } ) }
+        @{ Name = 'TENANT1-KERB'; $kerb; Services = 'UserAuthService,KerberosAuthService'
+           Connectors = @( @{ Host = 'CONNECTOR1.example.local' } ) }
+        @{ Name = 'TENANT2'; Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant2-es-config.json'; Services = 'DirectorySyncService,UserAuthService,VirtualAppService'
+           Connectors = @( @{ Host = 'connector3.example.local' }; @{ Host = 'connector4.example.local' }; @{ Host = 'Connector4.Example.Local' } ) }
+    )
+}
+"@)
+foreach ($f in 'Installers/Access-Connector-Installer.exe','Configs/tenant2-es-config.json','TrustedCerts/ca.pem','ChildCerts/connector.example.local.pfx') { $p = Join-Path $base $f; if (-not (Test-Path -LiteralPath $p)) { $null = New-Item -ItemType File -Force -Path $p } }
+Invoke-TestCase 'a connector listed twice among the selected fleet entries (any case): every mode that changes or stages a connector refuses the run, naming it and its entries, before anything is contacted' {
+    $err = Join-Path $base 'twice-errors.log'; $audit = Join-Path $base 'twice-audit.log'
+    $runs = @(
+        @('-DryRun', '-ParallelTenants', '-ErrorLog', $err, '-AuditLog', $audit),
+        @('-ParallelTenants', '-Yes'),
+        @('-Parallel', '-Yes'),
+        @('-Mode', 'Stage'),
+        @('-Mode', 'WinRM', '-DryRun', '-Parallel'),
+        @('-Mode', 'RepairKeytab', '-DryRun'),
+        @('-Mode', 'RepairCertificate', '-Yes'))
+    foreach ($a in $runs) {
+        Set-FakeSsh @{}; Clear-Calls
+        $r = Invoke-Tool (@('-Fleet', 'twice') + $a) -NoInput
+        $what = $a -join ' '
+        Assert-True ($r.Code -eq 1) "${what}: exit $($r.Code): $($r.Text)"
+        Assert-True ($r.Text -match 'A connector is listed more than once in the fleet entries this run selects\. It would be done once for each listing, and with -Parallel or -ParallelTenants by two runs at the same moment\. List each connector once, in one entry only, or select one entry with -Tenant\. Nothing was contacted:') "${what}: no refusal: $($r.Text)"
+        Assert-True ($r.Text -match 'connector1\.example\.local: TENANT1, TENANT1-KERB') "${what}: connector1 and its two entries not named: $($r.Text)"
+        Assert-True ($r.Text -notmatch 'connector2\.example\.local: ' -and $r.Text -notmatch 'connector3\.example\.local: ') "${what}: a connector listed once is named"
+        Assert-True ($r.Text -notmatch 'PLAN - mode' -and $r.Text -notmatch 'SSH sign-in checked') "${what}: it went on to the plan or the sign-in check"
+        Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) "${what}: ssh or scp was called"
+        if ($a -notcontains 'RepairKeytab' -and $a -notcontains 'RepairCertificate') {
+            # the repair modes leave out TENANT2, which has no Kerberos Auth
+            Assert-True ($r.Text -match 'connector4\.example\.local: TENANT2, TENANT2') "${what}: connector4, twice in one entry, not named: $($r.Text)"
+        }
+    }
+    $el = Get-Content -Raw -LiteralPath $err
+    Assert-True ($el -match '\[fleet\] A connector is listed more than once' -and $el -match 'connector1\.example\.local: TENANT1, TENANT1-KERB') "error log: $el"
+    $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
+    Assert-True ($line -match ' outcome=FAILED ' -and $line -match ' stage=fleet ') "audit line: $line"
+    # -Connector alone selects both entries of connector1, and only it
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Fleet', 'twice', '-Mode', 'Stage', '-Connector', 'connector1.example.local')
+    Assert-True ($r.Code -eq 1 -and $r.Text -match 'connector1\.example\.local: TENANT1, TENANT1-KERB' -and $r.Text -notmatch 'connector4\.example\.local: ') "-Connector: $($r.Text)"
+    Assert-True (@(Get-Calls $sshLog).Count -eq 0) '-Connector: ssh was called'
+}
+Invoke-TestCase 'a connector listed twice: -Tenant selecting one of its entries runs, with that entry''s job' {
+    Set-FakeSsh @{}; Clear-Calls
+    $stage1 = Join-Path $remote 'CONNECTOR1.example.local/ProgramData/AccessConnectorUpdate'
+    $r = Invoke-Tool @('-Fleet', 'twice', '-Mode', 'Stage', '-Tenant', 'TENANT1-KERB')
+    Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -notmatch 'listed more than once') 'refused or noted'
+    Assert-True ($r.Text -match 'CONNECTOR1\.example\.local: staged in C:\\ProgramData\\AccessConnectorUpdate') "not staged: $($r.Text)"
+    $job = Get-Content -Raw -LiteralPath (Join-Path $stage1 'job.json') | ConvertFrom-Json
+    Assert-Equal (@($job.Services) -join ',') 'UserAuthService,KerberosAuthService' 'the staged job''s services'
+}
+Invoke-TestCase 'a connector listed twice: Verify only reads, so it notes the connector and reads it once for each listing' {
+    New-VerifyResult 'connector1.example.local' $four
+    New-VerifyResult 'CONNECTOR1.example.local' $four
+    New-VerifyResult 'connector2.example.local' $four   # an earlier case left it red
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Fleet', 'twice', '-Mode', 'Verify', '-Connector', 'connector1.example.local')
+    Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match '\[WARN +\] \[note\] A connector is listed more than once in the fleet entries this run selects; Verify reads it once for each listing, and an upgrade, Stage or repair run would refuse it\. List each connector once, in one entry only: connector1\.example\.local: TENANT1, TENANT1-KERB') "no note: $($r.Text)"
+    Assert-True ($r.Text -match '\[OK +\] TENANT1 +connector1\.example\.local' -and $r.Text -match '\[OK +\] TENANT1-KERB +CONNECTOR1\.example\.local') "not read once for each listing: $($r.Text)"
+    $r = Invoke-Tool @('-Fleet', 'twice', '-Mode', 'Verify', '-Connector', 'connector2.example.local')
+    Assert-True ($r.Code -eq 0 -and $r.Text -notmatch 'listed more than once') "a connector listed once is noted: $($r.Text)"
+}
+Remove-Item -LiteralPath $twiceFleet -Force -ErrorAction SilentlyContinue
+
 # ---------------------------------------------------------------- -Mode Discover
 $null = Invoke-Tool @('-ImportFleet', $csv, '-Yes')   # fleet.psd1 = the example (connector1..4.example.local)
 Invoke-TestCase 'Discover: an -ExportCsv folder that does not exist is made, as for the logs' {
