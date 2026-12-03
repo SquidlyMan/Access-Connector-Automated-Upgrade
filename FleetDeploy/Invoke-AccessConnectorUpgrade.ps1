@@ -2675,11 +2675,13 @@ if ($plan.Count -eq 0) { Stop-Run 'No connectors selected. Check -Tenant / -Conn
 # and job.json: with -Parallel (one batch), and with -ParallelTenants when the listings hold the
 # same place in two entries (batch i is the i-th connector of each entry). -ImportFleet refuses
 # such a fleet; so does a run, before anything is contacted. Verify only reads, so there it is a
-# note. Names are compared as written, ignoring case, as -Connector compares them.
+# note. The repair modes have already left out the entries they do not repair, so a host is
+# refused there only when both listings are kept. Names are compared as written, ignoring case,
+# as -Connector compares them.
 $twice = @($plan | Group-Object -Property { ([string]$_.Host).ToLowerInvariant() } | Where-Object { $_.Name -and $_.Count -gt 1 } |
     ForEach-Object { "  $($_.Group[0].Host): " + (@($_.Group | ForEach-Object { $_.Tenant.Name }) -join ', ') })
 if ($twice.Count) {
-    if ($Mode -eq 'Verify') { Say ("[note] A connector is listed more than once in the fleet entries this run selects; Verify reads it once for each listing, and an upgrade, Stage or repair run would refuse it. List each connector once, in one entry only:`n" + ($twice -join "`n")) 'WARN' }
+    if ($Mode -eq 'Verify') { Say ("[note] A connector is listed more than once in the fleet entries this run selects; Verify reads it once for each listing. An upgrade or Stage run would refuse it, and so would a repair run that keeps both listings. List each connector once, in one entry only:`n" + ($twice -join "`n")) 'WARN' }
     else { Stop-Run ("A connector is listed more than once in the fleet entries this run selects. It would be done once for each listing, and two of those runs can be at the same moment: with -Parallel, or with -ParallelTenants when the listings hold the same place in two entries. List each connector once, in one entry only (when it is in two entries, -Tenant can select one of them). Nothing was contacted:`n" + ($twice -join "`n")) 'fleet' }
 }
 # A misspelt setting would otherwise be dropped without a word (a proxy that is never set, say).

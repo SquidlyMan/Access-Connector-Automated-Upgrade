@@ -1089,7 +1089,7 @@ Invoke-TestCase 'a connector listed twice: Verify only reads, so it notes the co
     Set-FakeSsh @{}; Clear-Calls
     $r = Invoke-Tool @('-Fleet', 'twice', '-Mode', 'Verify', '-Connector', 'connector1.example.local')
     Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
-    Assert-True ($r.Text -match '\[WARN +\] \[note\] A connector is listed more than once in the fleet entries this run selects; Verify reads it once for each listing, and an upgrade, Stage or repair run would refuse it\. List each connector once, in one entry only: connector1\.example\.local: TENANT1, TENANT1-KERB') "no note: $($r.Text)"
+    Assert-True ($r.Text -match '\[WARN +\] \[note\] A connector is listed more than once in the fleet entries this run selects; Verify reads it once for each listing\. An upgrade or Stage run would refuse it, and so would a repair run that keeps both listings\. List each connector once, in one entry only: connector1\.example\.local: TENANT1, TENANT1-KERB') "no note: $($r.Text)"
     Assert-True ($r.Text -match '\[OK +\] TENANT1 +connector1\.example\.local' -and $r.Text -match '\[OK +\] TENANT1-KERB +CONNECTOR1\.example\.local') "not read once for each listing: $($r.Text)"
     $r = Invoke-Tool @('-Fleet', 'twice', '-Mode', 'Verify', '-Connector', 'connector2.example.local')
     Assert-True ($r.Code -eq 0 -and $r.Text -notmatch 'listed more than once') "a connector listed once is noted: $($r.Text)"
