@@ -442,6 +442,25 @@ Check 'start fails with the new sshd_config: the previous one put back, started,
 $null = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($false, $false)
 $stopped = $false; try { Start-SshService *> $null } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } }
 Check 'start fails with either sshd_config: the run stops' ($stopped -and ($global:Starts.Count -eq 2)) ($script:Problems -join '|')
+# no sshd_config_default (1.0.3): the sshd_config step, the start and the step again, as the
+# main block runs them. When there is no start (-WhatIf, or declined at -Confirm), the step
+# again says what it would set, or warns; it is no problem, so -WhatIf ends WHATIF, not FAILED.
+function Run-NoDefault { param([switch]$WhatIf, [string]$Decline, [string]$After = 'Stopped')
+    function Start-SshdOnce { $global:Starts.Add('started'); return $true }   # there is no sshd_config to read
+    $global:DefaultThere = $false
+    $o = Run-Seed -WhatIf:$WhatIf
+    $global:Decline = $Decline; $global:Starts.Clear(); $global:StartResults = @($true)
+    $o += ((Start-SshService 6>&1 | Out-String) -replace '\s+', ' ')
+    $global:SvcStatus = $After
+    if ($script:ConfigAfterStart) { $o += ((Update-SshdConfig 6>&1 | Out-String) -replace '\s+', ' ') }
+    $global:DefaultThere = $true; $global:SvcStatus = 'Stopped'
+    return $o }
+$out = Run-NoDefault -WhatIf
+Check 'no sshd_config_default, -WhatIf: no start, the step again says what it would set, no problem' ($script:Problems.Count -eq 0 -and $script:Warnings.Count -eq 0 -and -not $script:ConfigAfterStart -and $global:Starts.Count -eq 0 -and -not (Test-Path -LiteralPath $script:ConfigFile) -and $out -match 'Would set PubkeyAuthentication yes, PasswordAuthentication no and ChallengeResponseAuthentication no in sshd_config right after sshd makes it on its first start' -and $script:R.PasswordSignIn -eq 'would be off' -and $script:R.Service -eq 'would be started, automatic') ($out + ' | ' + ($script:Problems -join '|') + ' | ' + $script:R.PasswordSignIn)
+$out = Run-NoDefault -Decline 'Start the service'
+Check 'no sshd_config_default, start declined (-Confirm): nothing set, warned, no problem' ($script:Problems.Count -eq 0 -and @($script:Warnings | Where-Object { $_ -match '^sshd was not started, so it has not made sshd_config yet' }).Count -eq 1 -and -not $script:ConfigAfterStart -and $global:Starts.Count -eq 0 -and -not (Test-Path -LiteralPath $script:ConfigFile) -and $script:R.PasswordSignIn -like 'not set:*') ($out + ' | ' + ($script:Problems -join '|') + ' | ' + ($script:Warnings -join '|'))
+$out = Run-NoDefault -After 'Running'
+Check 'no sshd_config_default, started but no sshd_config made: a problem' ($script:Problems.Count -eq 1 -and $script:Problems[0] -match 'sshd_config was not found' -and -not $script:ConfigAfterStart -and $global:Starts.Count -eq 1) ($out + ' | ' + ($script:Problems -join '|'))
 # the install's hint for 0x80072F8F (no trusted connection to Windows Update), seen on a real server
 $script:Cap = [pscustomobject]@{ Name = 'OpenSSH.Server~~~~0.0.1.0' }; $Source = $null; $LimitAccess = $false
 function Add-WindowsCapability { param([switch]$Online, $Name, $Source, [switch]$LimitAccess) throw 'Add-WindowsCapability failed. Error code = 0x80072f8f' }
