@@ -1216,6 +1216,29 @@ Invoke-TestCase 'a connector listed twice: Verify only reads, so it notes the co
 }
 Remove-Item -LiteralPath $twiceFleet -Force -ErrorAction SilentlyContinue
 
+# ---------------------------------------------------------------- -Connector names that select nothing
+Invoke-TestCase '-Connector: a host not in the fleet file, or in a group -Tenant leaves out, stops the run before any connector is contacted; case does not matter' {
+    if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
+    $err = Join-Path $base 'connector-errors.log'; $audit = Join-Path $base 'connector-audit.log'
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Mode', 'Verify', '-Tenant', 'TENANT1', '-Connector', 'connector1.example.local,conector2.example.local', '-ErrorLog', $err, '-AuditLog', $audit)
+    Assert-True ($r.Code -eq 1) "typo: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match 'Unknown connector\(s\): conector2\.example\.local \(not in the fleet file in use\)\. Name each by its Host value in the fleet file\. Nothing was contacted\.') "typo: message: $($r.Text)"
+    Assert-True ($r.Text -notmatch 'PLAN - mode') 'typo: a plan was shown'
+    Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) 'typo: a connector was contacted'
+    Assert-True ((Get-Content -Raw -LiteralPath $err) -match '\[fleet\] Unknown connector\(s\): conector2\.example\.local') 'typo: error log'
+    $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
+    Assert-True ($line -match ' outcome=FAILED ' -and $line -match ' stage=fleet ') "typo: audit line: $line"
+    $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT1', '-Connector', 'connector1.example.local,connector3.example.local,nosuch.example.invalid')
+    Assert-True ($r.Code -eq 1) "other group: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match 'Unknown connector\(s\): connector3\.example\.local \(in TENANT2, which -Tenant leaves out\); nosuch\.example\.invalid \(not in the fleet file in use\)\.') "other group: message: $($r.Text)"
+    Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) 'other group: a connector was contacted'
+    # the fleet file's spelling is matched without regard to case, as before; a host of a group named with -Tenant passes
+    $r = Invoke-Tool @('-Mode', 'Verify', '-Tenant', 'TENANT2', '-Connector', 'CONNECTOR4.Example.Local')
+    Assert-True ($r.Code -eq 0) "case: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -notmatch 'Unknown connector' -and $r.Text -match '\[OK +\] TENANT2 +connector4\.example\.local') "case: $($r.Text)"
+}
+
 # ---------------------------------------------------------------- -Mode Discover
 $null = Invoke-Tool @('-ImportFleet', $csv, '-Yes')   # fleet.psd1 = the example (connector1..4.example.local)
 Invoke-TestCase 'Discover: an -ExportCsv folder that does not exist is made, as for the logs' {

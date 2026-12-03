@@ -270,7 +270,7 @@ function Show-Help {
     Write-UiParam '-Fleet <name>' 'Use fleet.<name>.psd1 beside this script, for example -Fleet lab.'
     Write-UiParam '-Mode <name>' 'SSH, WinRM, Stage, Verify, RepairKeytab, RepairCertificate or Discover.'
     Write-UiParam '-Tenant <names>' 'Only these tenants (fleet order is kept).'
-    Write-UiParam '-Connector <hosts>' 'Only these connector hosts.'
+    Write-UiParam '-Connector <hosts>' 'Only these connector hosts. A host that is not in the fleet file, or is in a group that -Tenant leaves out, stops the run before any connector is contacted (Discover reads hosts that are not in it).'
     Write-UiParam '-DryRun' 'Stage, then run the installer pre-flight only. Nothing is installed. The pre-flight always runs, also on a connector a real run would skip (already on the installer version); the result then says that a real run would skip it.'
     Write-UiParam '-ForceReinstall' 'Same version: uninstall then fresh install.'
     Write-UiParam '-Reapply' 'RepairCertificate only: install the PFX certificate even when the connector already serves it, or when the certificate does not name the connector.'
@@ -2651,6 +2651,17 @@ foreach ($t in $tenants) {
         $u = if ($SshUser) { $SshUser } elseif ($c.SshUser) { $c.SshUser } else { 'administrator' }
         $plan.Add([pscustomobject]@{ Tenant = $t; Host = $c.Host; SshUser = $u })
     }
+}
+# A -Connector host that selects nothing (a typo, or a host of a group -Tenant leaves out) stops the
+# run, as an unknown -Tenant does. Otherwise the others would run and exit 0, and that host would be
+# left out without a word.
+if ($Connector) {
+    $groupOf = @{}   # host -> its first fleet group; keys compare without regard to case, as -notin does
+    foreach ($ft in @($script:FleetData.Tenants)) { foreach ($fc in @($ft.Connectors)) { if ($fc.Host -and -not $groupOf.ContainsKey([string]$fc.Host)) { $groupOf[[string]$fc.Host] = [string]$ft.Name } } }
+    $badHosts = @(foreach ($ch in $Connector) {
+        if (-not $groupOf.ContainsKey($ch)) { "$ch (not in the fleet file in use)" }
+        elseif ($ch -notin @($plan.Host)) { "$ch (in $($groupOf[$ch]), which -Tenant leaves out)" } })
+    if ($badHosts.Count) { Stop-Run ('Unknown connector(s): ' + ($badHosts -join '; ') + '. Name each by its Host value in the fleet file. Nothing was contacted.') 'fleet' }
 }
 # One entry per selected tenant, in fleet order. (Select-Object -Unique cannot compare hashtables.)
 $planTenants = [System.Collections.Generic.List[object]]::new()
