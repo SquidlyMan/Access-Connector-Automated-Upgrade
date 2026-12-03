@@ -239,7 +239,7 @@ function Show-Help {
     Write-UiItem '1.' 'Installs the OpenSSH.Server Windows capability when there is no sshd service, from Windows Update or WSUS, or from -Source. This can take several minutes, and on Windows 10 and 11 often much longer. The install adds rule OpenSSH-Server-In-TCP, which lets TCP 22 in from any address. With -AllowFrom that rule is limited to those networks at once, before sshd first starts; if it cannot be limited it is disabled until step 4, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom it stays open to any address, and the run warns.'
     Write-UiItem '2.' 'Checks the host keys. A key made by hand (ssh-keygen -A in an admin''s window) can carry an access entry for that admin which icacls /inheritance:r does not remove; sshd then refuses it and stops with "no hostkeys available". Such keys are reset to SYSTEM and Administrators only.'
     Write-UiItem '3.' 'Adds each key from -PublicKey and -PublicKeyFile that sshd does not yet read from C:\ProgramData\ssh\administrators_authorized_keys, the file OpenSSH reads for members of the local Administrators group, then limits that file to Administrators and SYSTEM: OpenSSH ignores it otherwise. A key counts as there only on a line sshd uses: not a # comment, and with nothing in front of it but options sshd accepts. A file saved as UTF-16 or with a byte-order mark, which sshd cannot read, is saved again as plain text; until it is, the keys sshd cannot read do not count.'
-    Write-UiItem '4.' 'With -AllowFrom, limits the OpenSSH-Server-In-TCP firewall rules to those networks, then reads back the rules Windows enforces. Windows lets a connection in when any enabled rule allows it, so a narrower rule added beside the original would limit nothing. A rule is limited before it is enabled: when none is enabled, OpenSSH-Server-In-TCP is enabled once it is limited, and a missing one is added already limited. Other enabled rules that let TCP 22 in from any address, whatever their name, are named. Without -AllowFrom no rule is added, enabled or changed: the run reads back which rules let TCP 22 in, and warns when none does.'
+    Write-UiItem '4.' 'With -AllowFrom, limits the OpenSSH-Server-In-TCP firewall rules to those networks, then reads back the rules Windows enforces. Windows lets a connection in when any enabled rule allows it, so a narrower rule added beside the original would limit nothing. A rule is limited before it is enabled: when none is enabled, OpenSSH-Server-In-TCP is enabled once it is limited, and a missing one is added already limited. Other enabled rules that let TCP 22 in from any address, whatever their name, are named. When sshd is not running yet (installed but never started, for example), an enabled rule that cannot be limited is disabled before step 6 starts sshd, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom no rule is added, enabled or changed: the run reads back which rules let TCP 22 in, and warns when none does.'
     Write-UiItem '5.' 'In sshd_config, sets PubkeyAuthentication yes and, unless -KeepPasswordSignIn, turns password and keyboard-interactive sign-in off when that is safe (see IT DOES NOT LOCK YOU OUT). The new file is tested with sshd -t first and not used if it fails; the old one is kept as sshd_config.bak-<date>. When there is no sshd_config yet (OpenSSH Server installed now, or installed but never started), it is first made from sshd_config_default beside sshd.exe, as sshd makes it on its first start, so that sshd never runs with password sign-in on.'
     Write-UiItem '6.' 'Sets the sshd service to start automatically and starts it, after steps 3 to 5, so that it starts with the key file, the firewall rule and sshd_config already in place. If it does not start and there are no host keys, they are made with ssh-keygen -A and the start is tried again. If it does not start with an sshd_config changed in step 5, the previous one is put back.'
     Write-UiItem '7.' 'Applies -DefaultShell, -Banner and -LoginAlert when given.'
@@ -1334,7 +1334,7 @@ function Set-SshFirewallScope {
         elseif (-not $script:IsWhatIf) { $declined = $true }
     } else {
         # each rule is limited first and enabled only after that, so it never lets every address in
-        $scoped = @{}
+        $scoped = @{}; $off = @{}
         foreach ($r in $rules) {
             $cur = @(($r | Get-NetFirewallAddressFilter).RemoteAddress)
             if ((Get-AddressKey $cur) -eq $wantKey) { $scoped[$r.Name] = $true; Say ($r.Name + ': already TCP 22 from ' + $wantText + ' only.') 'OK'; continue }
@@ -1342,12 +1342,23 @@ function Set-SshFirewallScope {
                 try { Set-NetFirewallRule -Name $r.Name -RemoteAddress $want -Confirm:$false; $scoped[$r.Name] = $true; Say ($r.Name + ': TCP 22 now only from ' + $wantText + ' (was ' + (Format-Scope $cur) + ').') 'OK' }
                 catch {
                     $failed[$r.Name] = $true
+                    $why = $_.Exception.Message
                     $still = ' It is disabled, and stays so.'
-                    if ("$($r.Enabled)" -eq 'True') { $still = ' It is enabled, and still lets TCP 22 in from ' + (Format-Scope $cur) + '.' }
-                    Add-Problem ('Rule ' + $r.Name + ' could not be limited to ' + $wantText + ': ' + $_.Exception.Message + $still) 'firewall' } }
+                    if ("$($r.Enabled)" -eq 'True') {
+                        $still = ' It is enabled, and still lets TCP 22 in from ' + (Format-Scope $cur) + '.'
+                        # Since 1.0.3: sshd is not running, so the service step below starts it (for
+                        # the first time where OpenSSH Server is installed but has never started). As
+                        # after a first install (Limit-InstallRule), the rule is disabled rather than
+                        # left open when sshd starts; one that cannot be disabled either stops the run
+                        # before sshd starts. A running sshd is left as it is, rule and all.
+                        if ("$((Get-Service -Name sshd -ErrorAction SilentlyContinue).Status)" -ne 'Running') {
+                            try { Disable-NetFirewallRule -Name $r.Name -Confirm:$false; $off[$r.Name] = $true }
+                            catch { Stop-Run ('Rule ' + $r.Name + ' lets TCP 22 in from ' + (Format-Scope $cur) + ' and could be neither limited to ' + $wantText + ' (' + $why + ') nor disabled (' + $_.Exception.Message + '). sshd was not started. Limit or disable the rule, then run the script again.') 'firewall' }
+                            $still = ' sshd is not running yet, so the rule is disabled before sshd is started, and lets no TCP 22 in until it is limited and enabled again.' } }
+                    Add-Problem ('Rule ' + $r.Name + ' could not be limited to ' + $wantText + ': ' + $why + $still) 'firewall' } }
             elseif ($script:IsWhatIf) { $scoped[$r.Name] = $true }
             else { $declined = $true } }
-        if (@($rules | Where-Object { "$($_.Enabled)" -eq 'True' }).Count -eq 0) {
+        if (@($rules | Where-Object { "$($_.Enabled)" -eq 'True' -and -not $off.ContainsKey($_.Name) }).Count -eq 0) {
             $pick = @($rules | Where-Object { $_.Name -eq 'OpenSSH-Server-In-TCP' })
             if (-not $pick.Count) { $pick = @($rules[0]) }
             $name = $pick[0].Name

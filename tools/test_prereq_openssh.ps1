@@ -256,10 +256,36 @@ Check '-AllowFrom: limited first, then enabled' (($global:FwLog -join '; ') -eq 
 Reset-Run; $script:Specs = @(ConvertTo-NetSpec '10.0.0.0/24'); $global:FW = @{}
 Set-SshFirewallScope *> $null
 Check '-AllowFrom, no rule: created already limited' (($global:FwLog -join '; ') -eq 'CREATED OpenSSH-Server-In-TCP from 10.0.0.0/24' -and $script:Problems.Count -eq 0) ($global:FwLog -join '; ')
+$global:SvcStatus = 'Running'
+function Get-Service { param($Name, $ErrorAction) [pscustomobject]@{ Name = 'sshd'; Status = $global:SvcStatus } }
 Reset-Run; $script:Specs = @(ConvertTo-NetSpec '10.0.0.0/24'); $global:FailSet = $true
 $global:FW = @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
 Set-SshFirewallScope *> $null
-Check '-AllowFrom, enabled wide rule, limit fails: one problem, rule untouched' ($script:Problems.Count -eq 1 -and $script:Problems[0] -match 'still lets TCP 22 in from any address' -and $global:FW['OpenSSH-Server-In-TCP'].Enabled -eq 'True') ($script:Problems -join '|')
+Check '-AllowFrom, enabled wide rule, limit fails, sshd running: one problem, rule untouched' ($global:FwLog.Count -eq 0 -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'still lets TCP 22 in from any address' -and $global:FW['OpenSSH-Server-In-TCP'].Enabled -eq 'True') ("log=" + ($global:FwLog -join '; ') + " p=" + ($script:Problems -join '|'))
+# 1.0.3: sshd installed but never started (not running), so the service step starts it after
+# this step. A rule that cannot be limited is disabled before that start, as after a first
+# install; one that can be neither limited nor disabled stops the run before sshd starts.
+$global:SvcStatus = 'Stopped'
+Reset-Run; $script:Specs = @(ConvertTo-NetSpec '10.0.0.0/24'); $global:FailSet = $true
+$global:FW = @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
+Set-SshFirewallScope *> $null
+Check '-AllowFrom, enabled wide rule, limit fails, sshd not running: rule disabled before sshd starts, one problem' (($global:FwLog -join '; ') -eq 'DISABLED OpenSSH-Server-In-TCP' -and $global:FW['OpenSSH-Server-In-TCP'].Enabled -eq 'False' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'disabled before sshd is started' -and $script:Problems[0] -notmatch 'still lets TCP 22 in' -and $script:R.Firewall -eq 'no enabled rule lets TCP 22 in') ("log=" + ($global:FwLog -join '; ') + " p=" + ($script:Problems -join '|') + " fw=" + $script:R.Firewall)
+$global:FailSet = $false; $global:SvcStatus = 'Running'; $script:Problems.Clear(); $global:FwLog.Clear()
+Set-SshFirewallScope *> $null
+Check '-AllowFrom, rule disabled by an earlier run: next run limits it, then enables it' (($global:FwLog -join '; ') -eq 'SCOPED OpenSSH-Server-In-TCP 10.0.0.0/24; ENABLED OpenSSH-Server-In-TCP' -and $script:Problems.Count -eq 0 -and $script:R.Firewall -eq 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP)') (($global:FwLog -join '; ') + ' | ' + ($script:Problems -join '|'))
+$savedStopFw = ${function:Stop-Run}
+function Stop-Run { param($Message, $Stage) Add-Problem $Message $Stage; throw 'STOPPED' }
+$global:SvcStatus = 'Stopped'
+Reset-Run; $script:Specs = @(ConvertTo-NetSpec '10.0.0.0/24'); $global:FailSet = $true; $global:FailDisable = $true; $global:Stopped = $false
+$global:FW = @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
+try { Set-SshFirewallScope *> $null } catch { if ("$_" -eq 'STOPPED') { $global:Stopped = $true } else { throw } }
+Check '-AllowFrom, sshd not running, neither limit nor disable: run stops before sshd starts' ($global:Stopped -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'neither limited to 10.0.0.0/24' -and $script:Problems[0] -match 'sshd was not started' -and $global:FW['OpenSSH-Server-In-TCP'].Enabled -eq 'True') ($script:Problems -join '|')
+Set-Item -Path function:Stop-Run -Value $savedStopFw
+Reset-Run; $script:Specs = @(ConvertTo-NetSpec '10.0.0.0/24'); $global:FailSet = $true
+$global:FW = @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP' -Enabled 'False' -Active $false) }
+Set-SshFirewallScope *> $null
+Check '-AllowFrom, disabled rule, limit fails, sshd not running: stays disabled, nothing else changed' ($global:FwLog.Count -eq 0 -and $global:FW['OpenSSH-Server-In-TCP'].Enabled -eq 'False' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'It is disabled, and stays so') ("log=" + ($global:FwLog -join '; ') + " p=" + ($script:Problems -join '|'))
+Remove-Item function:Get-Service
 Reset-Run; $script:Specs = @(ConvertTo-NetSpec '10.0.0.0/24'); $script:IsWhatIf = $true
 $global:FW = @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP' -Enabled 'False' -Active $false) }
 Set-SshFirewallScope *> $null
