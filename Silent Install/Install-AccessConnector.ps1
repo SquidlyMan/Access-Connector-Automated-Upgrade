@@ -113,16 +113,20 @@
 
 .PARAMETER SslCertPassword
     SecureString password for the Kerberos SSL PFX. Omit to be prompted when
-    -SslCertPath is supplied.
+    -SslCertPath is supplied. A password with a double quote is refused by the
+    pre-flight: the installer's command line cannot carry one.
 
 .PARAMETER ServiceAccountPassword
     SecureString password for the domain service account. Omit to be prompted when
     -ServiceAccount is supplied. Allowed characters: letters, digits, and
     ! ( & % @ / = ? * , . #
+    Others give a warning; a double quote is refused by the pre-flight,
+    because the installer's command line cannot carry one.
 
 .PARAMETER ProxyPassword
     SecureString password for an authenticated proxy. Omit to be prompted when
-    -ProxyUser is supplied.
+    -ProxyUser is supplied. A password with a double quote is refused by the
+    pre-flight: the installer's command line cannot carry one.
 
 .PARAMETER InstallDir
     Installation directory. Defaults to C:\Program Files\ when omitted.
@@ -394,12 +398,15 @@ SERVICES (stopped before install, started after)
   AccessUserAuthService, AccessVirtualAppService
 
 PRE-FLIGHT (runs in -DryRun and real installs)
-  PFX      verified with its password (true offline check)
+  PFX      verified with its password (true offline check); a password
+             with a double quote is refused
   Config   JSON validity + es-config structure + passwordHash shape + password
              complexity gate. Does NOT verify the password against the stored
              hash (no published algorithm) - installer is the sole authority.
-  Account  DOMAIN\user format + Kerberos-allowed password chars (offline);
+  Account  DOMAIN\user format + Kerberos-allowed password chars (offline;
+             a double quote is refused, other characters give a warning);
              add -ValidateServiceAccount for a live AD credential bind
+             (skipped when the checks above already fail)
 
 NOTES
   * Version selection = point -InstallerPath at a different exe.
@@ -443,6 +450,9 @@ function ConvertTo-Plain {
 }
 
 # Wrap only values containing whitespace in escaped quotes for the MSI /v blob.
+# A double quote inside a value is NOT escaped: it would end the /v argument early,
+# so the pre-flight refuses a password that holds one (configuration file by its
+# complexity rule, PFX, service account and proxy by their own checks).
 function Protect-Value {
     param([string]$Value)
     if ($Value -match '\s') { "\$DQ$Value\$DQ" } else { $Value }
@@ -543,7 +553,8 @@ function Test-ConfigFile {
 # Service account pre-flight - DOMAIN\user format + Kerberos-allowed password
 # chars (offline). With -Live, also binds to AD to confirm the credentials
 # authenticate. CAUTION: a live check with a wrong password is a real auth
-# attempt and, repeated, can contribute to account lockout.
+# attempt and, repeated, can contribute to account lockout. So it is skipped
+# when the offline checks have already failed the pre-flight.
 function Test-ServiceAccount {
     param([string]$Account,[string]$Password,[switch]$Live)
     $r = [pscustomobject]@{ Ok=$true; HardFail=$false; Messages=@() }
@@ -555,11 +566,17 @@ function Test-ServiceAccount {
 
     if ([string]::IsNullOrEmpty($Password)) {
         $r.Messages += "no service account password supplied"
+    } elseif ($Password -match '"') {
+        # it would end the installer's /v"..." argument early, after the services are stopped
+        $r.Messages += "password contains a double quote, which the installer's command line cannot carry"
+        $r.Ok = $false; $r.HardFail = $true
     } elseif ($Password -match '[^A-Za-z0-9!\(\)&%@/=\?\*,\.#]') {
         $r.Messages += "password contains characters outside the Kerberos-allowed set (install may fail silently)"
     }
 
-    if ($Live -and $Account -match '\\') {
+    if ($Live -and $r.HardFail) {
+        $r.Messages += "live AD credential check skipped: the checks above already fail the pre-flight, so no sign-in was attempted"
+    } elseif ($Live -and $Account -match '\\') {
         $domain, $user = $Account -split '\\', 2
         try {
             Add-Type -AssemblyName System.DirectoryServices.AccountManagement -ErrorAction Stop
@@ -1038,8 +1055,9 @@ try {
 
     if ($SslCertPath) {
         $pfx = Test-Pfx -Path $SslCertPath -Password $SslCertPassword
-        if ($pfx.Ok) { Write-Audit -Level OK -Message "PFX pre-flight passed - $($pfx.Message)" }
-        else { Write-Audit -Level ERROR -Message "PFX pre-flight FAILED - $($pfx.Message)"; $preflightOk = $false }
+        if (-not $pfx.Ok) { Write-Audit -Level ERROR -Message "PFX pre-flight FAILED - $($pfx.Message)"; $preflightOk = $false }
+        elseif ($pfxPw -match '"') { Write-Audit -Level ERROR -Message "PFX pre-flight FAILED - the password opens the PFX, but it contains a double quote, which the installer's command line cannot carry. Export the PFX again with a password without one."; $preflightOk = $false }
+        else { Write-Audit -Level OK -Message "PFX pre-flight passed - $($pfx.Message)" }
     } else {
         Write-Audit -Level INFO -Message "PFX pre-flight skipped (no -SslCertPath)."
     }

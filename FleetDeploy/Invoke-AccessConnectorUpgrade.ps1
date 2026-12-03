@@ -366,6 +366,16 @@ function Protect-Text { param([string]$Text)
 function ConvertTo-PlainText { param([securestring]$S)
     if (-not $S) { return '' }
     return [System.Net.NetworkCredential]::new('', $S).Password }
+# The wrapper hands these passwords to the vendor installer inside one /v"..." argument and does
+# not escape a double quote, so one would end that argument early, after the services are stopped:
+# the properties after it (the service account, REBOOT=ReallySuppress, the MSI log) would be lost
+# or mangled. Returns the message that stops the run, or '' when no password holds one.
+function Get-QuotedSecretProblem { param([System.Collections.IDictionary]$Secrets, [string]$Tenant)
+    $names = [ordered]@{ Cfg = 'configuration file'; Pfx = 'Kerberos PFX'; Svc = 'service account'; Proxy = 'proxy' }
+    $bad = @(foreach ($k in $names.Keys) { if ($Secrets.Contains($k) -and $Secrets[$k] -and (ConvertTo-PlainText $Secrets[$k]).Contains('"')) { $names[$k] } })
+    if ($bad.Count -eq 0) { return '' }
+    $what = if ($bad.Count -eq 1) { "$($bad[0]) password for $Tenant contains" } else { (@($bad[0..($bad.Count - 2)]) -join ', ') + " and $($bad[-1]) passwords for $Tenant each contain" }
+    return "The $what a double quote, which the installer's command line cannot carry. Nothing was changed." }
 function Resolve-LogPath { param([string]$Value, [string]$DefaultName)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
     $v = $Value.Trim()
@@ -2837,9 +2847,11 @@ foreach ($t in $planTenants) {
         if ($t.ServiceAccount -and ($t.Services -match 'KerberosAuthService|VirtualAppService')) { $s.Svc = Read-UiSecret "    Service account password ($($t.ServiceAccount))" }
         if ($t.ProxyHost -and $t.ProxyUser) { $s.Proxy = Read-UiSecret "    Proxy password ($($t.ProxyUser))" }
         foreach ($k in @($s.Keys)) { Register-Secret (ConvertTo-PlainText $s[$k]) }
-        # An empty password would reach the installer after the services are stopped, so stop here.
+        # An empty password, or one with a double quote, would reach the installer after the
+        # services are stopped, so stop here.
         $names = @{ Cfg = 'configuration file'; Pfx = 'Kerberos PFX'; Svc = 'service account'; Proxy = 'proxy' }
-        if ($s.Proxy -and (ConvertTo-PlainText $s.Proxy) -match '"') { Stop-Run "The proxy password for $($t.Name) contains a double quote, which the installer's command line cannot carry. Nothing was changed." 'secrets' }
+        $quoteProblem = Get-QuotedSecretProblem $s $t.Name
+        if ($quoteProblem) { Stop-Run $quoteProblem 'secrets' }
         foreach ($k in @($s.Keys)) { if ($s[$k].Length -eq 0) { Stop-Run "Empty $($names[$k]) password for $($t.Name). Nothing was changed." 'secrets' } }
     }
     $secrets[$t.Name] = $s

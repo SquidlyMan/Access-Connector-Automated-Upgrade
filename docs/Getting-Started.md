@@ -655,6 +655,7 @@ Passwords are only ever asked at prompts. A run started with no terminal to type
 Typing is hidden. Passwords are never written to the fleet file, a command line of this tool, or its logs.
 
 - Write accounts as `DOMAIN\name`, for example `EXAMPLE\svc-access`.
+- The configuration file, PFX, service account and proxy passwords must not contain a double quote (`"`): the installer's command line cannot carry one. Such a password stops the run before anything is copied, with `... contains a double quote, which the installer's command line cannot carry. Nothing was changed.` Change that password; for the PFX, export it again with another one.
 - Every question comes before anything is copied to or changed on a connector. Just before the first one, an SSH run signs in to every selected connector to check that it can. If one fails, the run stops there, before it asks anything, and names SSH's own reason, with a hint when it suggests one (section 13).
 - Over SSH, a wrong domain admin password stops the run at the first Kerberos Auth connector, with nothing changed: it is tried once, not once per connector (with `-ContinueOtherTenants`, the other groups go on). Over WinRM, where that account is also the sign-in to the connectors, a sign-in that a connector refuses stops the run at that connector too, in a dry run as well, so a wrong password is not tried on every connector. Rehearse on one connector first, with `-Connector`.
 - For a Kerberos Auth group, the dry run's service account check is a real sign-in attempt against the domain. A wrong password counts towards that account's lockout, so retype it with care rather than running again and again.
@@ -1191,7 +1192,7 @@ Unregister-ScheduledTask -TaskName AccessConnectorUpgrade -Confirm:$false
 **Watch out:**
 
 - There is no health gate between scheduled jobs: each one runs on its own, even if the one before failed. Schedule one connector per group per night and Verify it before you schedule the next, or leave a wide gap: a connector took 9 to 18 minutes in testing.
-- When you schedule, only an empty password is caught. A dry run from the admin machine beforehand checks what you type there, not what you type on the connector, so type carefully. A wrong PFX password stops the job before any service is stopped; a wrong configuration file password is found only by the installer.
+- When you schedule, only an empty password, or one with a double quote, is caught. A dry run from the admin machine beforehand checks what you type there, not what you type on the connector, so type carefully. A wrong PFX password stops the job before any service is stopped; a wrong configuration file password is found only by the installer.
 - After you schedule, run no upgrade, dry run or Stage against that connector until the job has run: they replace the job file it reads. Do not update the tool in between.
 - The job deletes itself as soon as its run ends, whatever the result, so Task Scheduler no longer shows it afterwards: read the result in the logs (step 4).
 - A job that never ran (the connector was off at that time, say) is deleted by Task Scheduler 12 hours after its time, but its `secrets.dat` stays on the connector: delete it (step 5).

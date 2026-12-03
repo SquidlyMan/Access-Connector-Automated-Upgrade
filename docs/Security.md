@@ -27,7 +27,7 @@ How the tool handles passwords, keys and files, and what you should do yourself.
 
 - **PowerShell module logging.** If a connector's policy records command parameters in the event log, the helper refuses to start, because the passwords would be recorded there. Turn the policy off for that server for the duration of the run.
 - **Empty passwords.** An empty password stops the run before any service is touched.
-- **Awkward characters.** A PFX password or path containing `%`, `^`, `"` or non-printable characters is refused for certificate repair, because the vendor's batch files would silently alter it.
+- **Awkward characters.** A PFX password or path containing `%`, `^`, `"` or non-printable characters is refused for certificate repair, because the vendor's batch files would silently alter it. For an install or upgrade, a password the installer gets on its command line (configuration file, PFX, service account, proxy) that holds a double quote is refused before any service is touched, because it would end the installer's `/v"..."` argument early.
 
 ## SSH
 
