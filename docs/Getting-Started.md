@@ -658,7 +658,7 @@ Typing is hidden. Passwords are never written to the fleet file, a command line 
 - Write accounts as `DOMAIN\name`, for example `EXAMPLE\svc-access`.
 - The configuration file, PFX, service account and proxy passwords must not contain a double quote (`"`): the installer's command line cannot carry one. Such a password stops the run before anything is copied, with `... contains a double quote, which the installer's command line cannot carry. Nothing was changed.` Change that password; for the PFX, export it again with another one.
 - Every question comes before anything is copied to or changed on a connector. Just before the first one, an SSH run signs in to every selected connector to check that it can. If one fails, the run stops there, before it asks anything, and names SSH's own reason, with a hint when it suggests one (section 13).
-- Over SSH, a wrong domain admin password stops the run at the first Kerberos Auth connector, with nothing changed: it is tried once, not once per connector (with `-ContinueOtherTenants`, the other groups go on). Over WinRM, where that account is also the sign-in to the connectors, a sign-in that a connector refuses stops the run at that connector too, in a dry run as well, so a wrong password is not tried on every connector. Rehearse on one connector first, with `-Connector`.
+- Over SSH, a wrong domain admin password stops the run at the first Kerberos Auth connector, with nothing changed there: it is tried once, not once per connector (with `-ContinueOtherTenants`, the other groups go on, and a `-RunAsCredential` they share is tried once in each of them). Since 1.5.3 this holds with `-Parallel` and `-ParallelTenants` too, and it is the one thing they do differently: the first Kerberos Auth connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: the task is registered with that password, a real sign-in against the domain, and a mistyped password tried on many connectors at once would count as many failed sign-ins and could lock the account out before the tool saw the first failure. Tried once first, it costs one failed sign-in. Connectors already started that do not use that account (a group without Kerberos Auth, say) finish. Over WinRM, where that account is also the sign-in to the connectors, a sign-in that a connector refuses stops the run at that connector too, in a dry run as well, so a wrong password is not tried on every connector. Rehearse on one connector first, with `-Connector`.
 - For a Kerberos Auth group, the dry run's service account check is a real sign-in attempt against the domain. A wrong password counts towards that account's lockout, so retype it with care rather than running again and again.
 
 ## 9. Kerberos Auth connectors
@@ -1500,14 +1500,14 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 **You want:** the tenants done side by side to save time, knowing exactly when a tenant could be left with no connector.
 
-1. A day or more before the window, dry run every group in one command. A connector that ends `DryRunFailed` stops only the rest of its own group. A domain admin account that cannot start the work on a connector ("Could not start the task as ..."), or over WinRM a sign-in that a connector refuses, stops the whole run, unless you add `-ContinueOtherTenants` as here; then one run shows the first problem of each group. A connector that SSH cannot sign in to stops the run at its sign-in check, before any question, even with `-ContinueOtherTenants`: fix it, or leave it out with `-Connector`. The installer copied now is not copied again by the real run.
+1. A day or more before the window, dry run every group in one command. A connector that ends `DryRunFailed` stops only the rest of its own group. A domain admin account that cannot start the work on a connector ("Could not start the task as ..."), or over WinRM a sign-in that a connector refuses, stops the whole run, unless you add `-ContinueOtherTenants` as here; then one run shows the first problem of each group (a `-RunAsCredential` that cannot start the task is then tried once in each group, so type it with care). A connector that SSH cannot sign in to stops the run at its sign-in check, before any question, even with `-ContinueOtherTenants`: fix it, or leave it out with `-Connector`. The installer copied now is not copied again by the real run.
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -DryRun -ContinueOtherTenants
 ```
 
 2. Look for groups of the same Access tenant: they have the same `ConfigFile`. Side by side, one connector from each could be down together, so do those groups in a plain run instead.
-3. In the window, do the first connector of each tenant side by side, check each tenant by hand, then do the rest. With `-ParallelTenants`, the next connector of every group starts at the same time; the tool waits for all of them before it starts the next ones.
+3. In the window, do the first connector of each tenant side by side, check each tenant by hand, then do the rest. With `-ParallelTenants`, the next connector of every group starts at the same time; the tool waits for all of them before it starts the next ones. The one exception is a Kerberos Auth group's first connector under a domain admin account: it starts on its own, a few seconds before the others, so a mistyped password costs one failed sign-in, not one per group, which could lock the account out (section 8).
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -ParallelTenants `
@@ -1520,7 +1520,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 **Watch out:**
 
-- `-Parallel` starts every selected connector at once: each tenant is offline until its connectors finish, and one failure stops nothing, except over WinRM a sign-in that a connector refuses: the connectors not yet started are then left alone. Keep it for labs, and for tenants with one connector each.
+- `-Parallel` starts every selected connector at once: each tenant is offline until its connectors finish, and one failure stops nothing, except over WinRM a sign-in that a connector refuses, and a domain admin account that cannot start the task on a Kerberos Auth connector: the connectors not yet started are then left alone. That account is tried on one connector first, which starts a few seconds before the others, so a mistyped password counts as one failed sign-in, not one per connector (section 8). Keep it for labs, and for tenants with one connector each.
 - Two connectors of one tenant can also be down together when one was already down before the run, or when two runs are started at once (by two people, or from two staging folders): nothing links separate runs.
 - Each set of connectors takes as long as its slowest one: 9 to 18 minutes per connector in testing.
 

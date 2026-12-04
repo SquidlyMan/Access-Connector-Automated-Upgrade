@@ -287,9 +287,9 @@ function Show-Help {
     Write-UiParam '-Credential <cred>' 'WinRM only: one credential for every tenant. Default: asked per tenant.'
     Write-UiParam '-RunAsCredential <c>' 'Kerberos connectors: the domain admin account the upgrade runs under on each connector, as a one-time scheduled task, so the Kerberos keytab can be rebuilt. Default: asked per tenant in SSH mode; WinRM mode reuses its sign-in.'
     Write-UiParam '-Authentication <a>' 'WinRM only: Negotiate (default), Kerberos, CredSSP or Default.'
-    Write-UiParam '-Parallel' 'Upgrade every selected connector at the same time. Fastest, but each tenant is fully offline while it runs and a failure cannot stop the others, except a WinRM sign-in that a connector refuses: the connectors not yet started are then left alone.'
-    Write-UiParam '-ParallelTenants' 'Run tenants side by side, still one connector at a time inside each tenant, so every tenant with two or more connectors keeps one online.'
-    Write-UiParam '-ContinueOtherTenants' 'After a failure, stop that tenant but carry on with the others. Default: stop everything.'
+    Write-UiParam '-Parallel' 'Upgrade every selected connector at the same time. Fastest, but each tenant is fully offline while it runs and a failure cannot stop the others, except a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task on a Kerberos connector: the connectors not yet started are then left alone. One difference: the first Kerberos connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: a mistyped password tried on many connectors at once counts as many failed sign-ins and can lock the account out; tried once first, it costs one failed sign-in. If that first connector ends before it gets to its task, the next one is tried on its own too. Over WinRM without -RunAsCredential the account is the sign-in itself, which is already tried one connector at a time.'
+    Write-UiParam '-ParallelTenants' 'Run tenants side by side, still one connector at a time inside each tenant, so every tenant with two or more connectors keeps one online. As with -Parallel, the first Kerberos connector under each domain admin account (typed for a tenant, or -RunAsCredential) starts on its own, a few seconds before the others: the same password tried in several tenants at once could lock the account out.'
+    Write-UiParam '-ContinueOtherTenants' 'After a failure, stop that tenant but carry on with the others. Default: stop everything. Ignored with -Parallel. A -RunAsCredential that cannot start the task is then tried once in each tenant.'
     Write-UiParam '-Yes' 'Do not ask for confirmation before changing connectors.'
     Write-UiParam '-ImportFleet <file>' 'Check a spreadsheet (.xlsx, .csv, .txt, .tsv) and write the fleet file from it: -FleetConfig or -Fleet name it, else fleet.psd1. With -DryRun, check only. Replacing a file that holds groups asks for YES (or -Yes); the old one is kept as <file>.bak-<date>.'
     Write-UiParam '-ExportCsv <path>' 'Discover only: file or folder for the draft spreadsheet. Default fleet.discovered_<date>.csv beside this script; a folder gets that name in it. An existing file is never overwritten.'
@@ -2679,7 +2679,7 @@ if ($Mode -eq 'Stage')  { foreach ($n in 'Yes','ContinueOtherTenants') { if ($sc
 if ($Mode -in 'Verify','Stage') { foreach ($n in 'Parallel','ParallelTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode $Mode.") } } }
 if ($Fleet -and $script:Supplied.Contains('FleetConfig')) { $warn.Add('[ignored] -Fleet: -FleetConfig names the file directly.') }
 if ($Parallel -and $ParallelTenants) { $warn.Add('[ignored] -ParallelTenants: -Parallel already runs every selected connector at once.') }
-if ($Parallel -and $ContinueOtherTenants) { $warn.Add('[ignored] -ContinueOtherTenants: with -Parallel everything starts together, so there is nothing left to stop; a WinRM sign-in that a connector refuses stops every connector not yet started.') }
+if ($Parallel -and $ContinueOtherTenants) { $warn.Add('[ignored] -ContinueOtherTenants: with -Parallel everything starts together, so there is nothing left to stop; a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task, stops every connector not yet started.') }
 if ($DryRun -and $ForceReinstall) { $warn.Add('[note] -ForceReinstall with -DryRun only changes the planned action shown; nothing is uninstalled.') }
 if ($Mode -eq 'Discover') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','Yes','ContinueOtherTenants','Parallel','ParallelTenants','RunAsCredential','RemoteStageDir') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Discover.") } } }
 if ($Mode -ne 'Discover' -and $script:Supplied.Contains('ExportCsv')) { $warn.Add('[ignored] -ExportCsv applies only to -Mode Discover.') }
@@ -2942,7 +2942,7 @@ if (-not $DryRun -and -not $Yes) {
     if ($Mode -eq 'RepairKeytab') { Write-UiWarn 'On each connector the Kerberos AD account password is reset and a new keytab is written. Kerberos sign-in through that connector stops for about a minute while its service restarts.' }
     elseif ($Mode -eq 'RepairCertificate') { Write-UiWarn 'On each connector the Kerberos Auth service is stopped, given the certificate from the PFX and started again. Kerberos sign-in through that connector stops for a few minutes. The other services keep running.' }
     else { Write-UiWarn 'Each connector''s services stop for roughly 10 minutes while it upgrades.' }
-    if ($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate') { Write-UiWarn '-Parallel: ALL selected connectors upgrade at the same time. Each tenant is fully offline until its connectors finish, and one failure cannot stop the others.' }
+    if ($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate') { Write-UiWarn '-Parallel: ALL selected connectors upgrade at the same time. Each tenant is fully offline until its connectors finish, and one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task. The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped password is tried once.' }
     $a = Read-UiConfirm '  Type YES to continue'
     if ($a -cne 'YES') { Stop-Run 'Not confirmed. Nothing was changed.' 'confirm' }
 }
@@ -2987,7 +2987,12 @@ foreach ($t in $planTenants) {
             $what = if ($Mode -eq 'RepairKeytab') { 'keytab repair' } else { 'upgrade' }
             $rc = if ($RunAsCredential) { $RunAsCredential } elseif ($Mode -eq 'WinRM') { $creds[$t.Name] } else { Read-UiCredential "Domain admin that runs the $what on the $($t.Name) connectors:" }
             Register-Secret $rc.GetNetworkCredential().Password
-            $runAs[$t.Name] = @{ User = $rc.UserName; Password = $rc.Password }
+            # Key: the connectors that share this account and password. When several connectors start
+            # together, the first one under each key is waited for until its task has started (the
+            # start loop, Wait-RunAsTaskStart). Over WinRM without -RunAsCredential the account is the
+            # sign-in itself, which a refused sign-in already stops at the first connector.
+            $key = if ($RunAsCredential) { 'RunAsCredential' } elseif ($Mode -eq 'WinRM') { '' } else { "tenant:$($t.Name)" }
+            $runAs[$t.Name] = @{ User = $rc.UserName; Password = $rc.Password; Key = $key }
         }
     }
 }
@@ -3035,8 +3040,58 @@ function Send-PayloadWinRM { param($Session, $T, $X)
     try { Copy-Item -ToSession $Session -Force -LiteralPath $job -Destination (Join-Path $RemoteStageDir 'job.json') } finally { Remove-Item -LiteralPath $job -Force -ErrorAction SilentlyContinue }
 }
 
-function Start-ConnectorRun { param($X, [bool]$Async)
-    # Stages the payload and launches the helper on the connector. Returns a handle.
+function Start-SshHelperProcess { param($Conn, [string]$Command)
+    # ssh to the connector running $Command, with its three pipes redirected
+    $psi = [System.Diagnostics.ProcessStartInfo]::new('ssh')
+    foreach ($a in (Get-SshBaseArgs)) { $psi.ArgumentList.Add($a) }
+    $psi.ArgumentList.Add((Get-SshTarget $Conn))
+    $psi.ArgumentList.Add($Command)
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    return [System.Diagnostics.Process]::Start($psi)
+}
+
+function Wait-RunAsTaskStart { param($H)
+    # Several connectors at once (-Parallel, -ParallelTenants): the helper registers the task with
+    # the domain admin password, a real sign-in against the domain. So the first connector under
+    # each account is waited for until its helper has started the task, and a wrong password is
+    # tried there once, not on every connector at the same moment. Returns 'started', 'refused'
+    # (its result is 'Could not start the task as ...'), or 'ended' (the helper ended, or gave a
+    # result, before it got that far). Over SSH the lines read are kept in $H.Pre for
+    # Complete-ConnectorRun; over WinRM they stay in the job (Receive-Job -Keep).
+    $verdict = { param([string]$Line)
+        # the helper's own line once Start-ScheduledTask has run (Invoke-ConnectorUpgradeLocal.ps1)
+        if ($Line.Contains('The work is running on this server as a scheduled task under ')) { return 'started' }
+        if ($Line.StartsWith('RESULT_JSON:')) {
+            $m = ''; try { $m = [string]($Line.Substring(12) | ConvertFrom-Json).Message } catch { }
+            if ($m -like 'Could not start the task as*') { return 'refused' }
+            return 'ended'
+        }
+        return '' }
+    try {
+        if ($H.Proc) {
+            $H.Pre = [System.Collections.Generic.List[string]]::new()
+            while ($null -ne ($l = $H.Proc.StandardOutput.ReadLine())) {
+                $H.Pre.Add($l)
+                $v = & $verdict $l
+                if ($v) { return $v }
+            }
+            return 'ended'
+        }
+        while ($true) {
+            $done = [string]$H.Job.State -notin 'NotStarted','Running'
+            foreach ($o in @(Receive-Job -Job $H.Job -Keep -ErrorAction SilentlyContinue)) {
+                foreach ($l in ([string]$o -split "`r?`n")) { $v = & $verdict $l; if ($v) { return $v } }
+            }
+            if ($done) { return 'ended' }
+            Start-Sleep -Milliseconds 500
+        }
+    } catch { return 'ended' }
+}
+
+function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
+    # Stages the payload and launches the helper on the connector. Returns a handle. With
+    # -WaitTaskStart, returns only once the helper has started its task under the domain admin
+    # account, or could not (TaskStart in the handle: Wait-RunAsTaskStart).
     $t = $X.Tenant; $s = $secrets[$t.Name]
     if ($Mode -in 'SSH','RepairKeytab','RepairCertificate') {
         if ($Mode -eq 'RepairKeytab') { Send-PayloadSsh -Conn $X -T $t -RunnerOnly }
@@ -3052,19 +3107,18 @@ function Start-ConnectorRun { param($X, [bool]$Async)
         }
         if ($Mode -eq 'RepairKeytab') { $extra = ' -RepairKeytab' + $(if ($DryRun) { ' -CheckOnly' } else { '' }) + $extra }
         if ($Mode -eq 'RepairCertificate') { $extra = ' -RepairCertificate -CertFile ' + (Split-Path ([string]$t.Pfx) -Leaf) + $(if ($DryRun) { ' -CheckOnly' } else { '' }) + $(if ($Reapply) { ' -Reapply' } else { '' }) }
-        $psi = [System.Diagnostics.ProcessStartInfo]::new('ssh')
-        foreach ($a in (Get-SshBaseArgs)) { $psi.ArgumentList.Add($a) }
-        $psi.ArgumentList.Add((Get-SshTarget $X))
-        $psi.ArgumentList.Add("powershell -NoProfile -ExecutionPolicy Bypass -File $RemoteStageDir\Invoke-ConnectorUpgradeLocal.ps1 -SecretsFromStdin$extra 2>&1")
-        $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
-        $p = [System.Diagnostics.Process]::Start($psi)
+        $p = Start-SshHelperProcess -Conn $X -Command "powershell -NoProfile -ExecutionPolicy Bypass -File $RemoteStageDir\Invoke-ConnectorUpgradeLocal.ps1 -SecretsFromStdin$extra 2>&1"
         $errTask = $p.StandardError.ReadToEndAsync()
         foreach ($l in $b64) { $p.StandardInput.WriteLine($l) }
         $p.StandardInput.Close()
         if ($Mode -eq 'RepairKeytab') { Say "Keytab repair started on $($X.Host)..." }
         elseif ($Mode -eq 'RepairCertificate') { Say "Certificate $(if ($DryRun) { 'check' } else { 'repair' }) started on $($X.Host)..." }
         else { Say "Upgrade started on $($X.Host) (this takes several minutes)..." }
-        $h = @{ X = $X; Proc = $p; Task = $null; Err = $errTask }
+        $h = @{ X = $X; Proc = $p; Task = $null; Err = $errTask; Pre = $null; TaskStart = '' }
+        if ($WaitTaskStart -and $ra) {
+            Say "Waiting until $($X.Host) has started the task as $($ra.User) before the next connector is started, so that a wrong password is tried only once..."
+            $h.TaskStart = Wait-RunAsTaskStart -H $h
+        }
         # several at once: drain each output pipe in the background so none can block
         if ($Async) { $h.Task = $p.StandardOutput.ReadToEndAsync() }
         return $h
@@ -3088,7 +3142,12 @@ function Start-ConnectorRun { param($X, [bool]$Async)
             & (Join-Path $d 'Invoke-ConnectorUpgradeLocal.ps1') @a *>&1 | ForEach-Object { [string]$_ } }
     } catch { Remove-PSSession $session -ErrorAction SilentlyContinue; throw }
     Say "Upgrade started on $($X.Host) (this takes several minutes)..."
-    return @{ X = $X; Session = $session; Job = $job }
+    $h = @{ X = $X; Session = $session; Job = $job; TaskStart = '' }
+    if ($WaitTaskStart -and $ra) {
+        Say "Waiting until $($X.Host) has started the task as $($ra.User) before the next connector is started, so that a wrong password is tried only once..."
+        $h.TaskStart = Wait-RunAsTaskStart -H $h
+    }
+    return $h
 }
 
 function Complete-ConnectorRun { param($H)
@@ -3099,6 +3158,8 @@ function Complete-ConnectorRun { param($H)
         if ($line.StartsWith('RESULT_JSON:')) { try { $state.R = $line.Substring(12) | ConvertFrom-Json } catch { } ; return }
         Write-RemoteLine $line }
     if ($H.Proc) {
+        # lines already read while waiting for the task to start (Wait-RunAsTaskStart)
+        if ($H.Pre) { foreach ($l in $H.Pre) { & $show $l } }
         if ($H.Task) { $H.Proc.WaitForExit(); foreach ($l in ($H.Task.Result -split "`r?`n")) { & $show $l } }
         else { while ($null -ne ($l = $H.Proc.StandardOutput.ReadLine())) { & $show $l }; $H.Proc.WaitForExit() }
         Show-SshErrors -Task $H.Err -HostName $H.X.Host
@@ -3136,6 +3197,12 @@ elseif ($ParallelTenants -and $Mode -notin 'RepairKeytab','RepairCertificate') {
     for ($i = 0; $i -lt $depth; $i++) { $batches.Add(@($groups | Where-Object { $_.Count -gt $i } | ForEach-Object { $_[$i] })) }
 }
 else { foreach ($x in $plan) { $batches.Add(@($x)) } }
+# Several connectors at once: a Kerberos connector's helper registers its task with the domain
+# admin password, a real sign-in against the domain. The first connector under each account
+# (Key in $runAs) is waited for until its task has started, and only then is the next connector
+# started, so a wrong password is tried once, not on every connector at the same moment. The
+# accounts that have started a task in this run:
+$runAsStarted = @{}
 
 foreach ($batch in $batches) {
     $async = (@($batch).Count -gt 1)
@@ -3147,7 +3214,16 @@ foreach ($batch in $batches) {
         $rows.Add($row)
         if ($haltAll -or $haltedTenants.ContainsKey($t.Name)) { $row.Message = 'not attempted - an earlier connector failed'; continue }
         Write-UiSection "$($t.Name) / $($x.Host)"
-        try { $running.Add(@{ H = (Start-ConnectorRun -X $x -Async $async); Row = $row }) }
+        $raKey = ''; if ($runAs[$t.Name]) { $raKey = [string]$runAs[$t.Name].Key }
+        $waitTask = [bool]($async -and $raKey -and -not $runAsStarted.ContainsKey($raKey))
+        try {
+            $handle = Start-ConnectorRun -X $x -Async $async -WaitTaskStart $waitTask
+            $running.Add(@{ H = $handle; Row = $row })
+            # A task that could not be started with that account: as for a refused WinRM sign-in
+            # below, the connectors not yet started are left alone. The health gate says so, once.
+            if ($handle.TaskStart -eq 'started') { $runAsStarted[$raKey] = $true }
+            elseif ($handle.TaskStart -eq 'refused') { $haltedTenants[$t.Name] = $true; if ($Parallel -or -not $ContinueOtherTenants) { $haltAll = $true } }
+        }
         catch {
             $row.Status = 'Error'; $row.Message = Protect-Text $_.Exception.Message; Write-ErrorEntry "$($x.Host): $($_.Exception.Message)" 'upgrade' $_
             # A sign-in the connector refused is known before the next connector is started, so it

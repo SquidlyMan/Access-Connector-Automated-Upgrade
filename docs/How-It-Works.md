@@ -75,8 +75,34 @@ After each connector:
 - `Success`: the run continues.
 - Anything else on a real run: that tenant's remaining connectors are not started. By default nothing else is started either; `-ContinueOtherTenants` lets other tenants go on.
 - A failed dry run: the same passwords would fail on the tenant's other connectors, so they are not tried.
-- A domain admin account that could not start the task: the other connectors are not tried, so a wrong password is not repeated against Active Directory.
+- A domain admin account that could not start the task: the other connectors are not tried, so a wrong password is not repeated against Active Directory. Since 1.5.3 with `-Parallel` and `-ParallelTenants` too (next section). With `-ContinueOtherTenants`, run one connector at a time or with `-ParallelTenants`, only that tenant stops, so a `-RunAsCredential` shared by the tenants is tried once in each.
 - A sign-in that a connector refuses over WinRM (a wrong user name or password, an account that is locked out, disabled or has an expired password, or, since 1.5.2, Negotiate's `0x8009030E`, `A specified logon session does not exist`, which it gives for an account that does not exist): that tenant's other connectors are not tried and, unless `-ContinueOtherTenants`, nothing else is started, in a dry run too. It is known before the next connector is started, so with `-Parallel` too the connectors not yet started are left alone. A connector WinRM cannot reach does not stop a dry run.
+
+### Several connectors at once: one domain admin sign-in first
+
+Since 1.5.3, `-Parallel` and `-ParallelTenants` start one connector differently from the rest, and this is why.
+
+On a Kerberos Auth connector the helper registers its one-time scheduled task with the domain admin password (`Register-ScheduledTask -User ... -Password ...`). That is a real sign-in against the domain. Run one connector at a time, a wrong password fails on the first Kerberos Auth connector and the health gate stops there: one failed sign-in. With several connectors starting together, every one of them would try the mistyped password at about the same moment, and a dozen connectors are more failed sign-ins than a typical lockout threshold, so the domain admin account could be locked out before the health gate saw the first failure.
+
+So when several connectors start together, the start loop waits on the first connector under each domain admin account, and starts the next connector only once that wait has ended:
+
+| The helper there | Then |
+|---|---|
+| Says `The work is running on this server as a scheduled task under ...`, which it prints only after `Start-ScheduledTask`, so the password was accepted | The account is proven for this run. The other connectors that use it start without waiting, side by side as before. |
+| Gives the result `Could not start the task as ...` | The connectors not yet started are left alone, as for a refused WinRM sign-in (`-Parallel` ignores `-ContinueOtherTenants`); the ones already started finish. The health gate says so once. The wrong password has cost one failed sign-in. |
+| Gives another result, or ends, before it gets to its task (another check failed first) | Nothing is proven about the password, so the next connector under the same account is waited on too, until one has started its task. |
+
+What this costs: the first Kerberos Auth connector under each account starts a few seconds before the others, the time its helper takes to get to its task. Run one connector at a time nothing changes, as each connector already finishes before the next starts.
+
+The details:
+
+- An account is one domain admin account as typed: one per tenant typed at the SSH prompt, or one for every tenant with `-RunAsCredential`. The same account typed for two tenants counts as two, so each is tried on its own first connector, one after the other; a mistyped password stops the run at the first (unless `-ContinueOtherTenants` with `-ParallelTenants`).
+- Over WinRM without `-RunAsCredential` nothing is waited on: the account is the WinRM sign-in itself, which is made one connector at a time and stops the run at the first refusal (the health gate, above).
+- The wait has no time limit. A helper that stalls before it starts its task (a slow permission change on a large staging folder, say) holds back the connectors after it in the plan; the run would wait for it at the end anyway.
+- Any `Could not start the task as ...` stops the connectors not yet started, not only a wrong password: also an earlier run's task still running on that connector, or a staging folder whose permissions could not be set. This is the conservative choice, and the same rule as one connector at a time.
+- Over SSH, the lines read while waiting are kept and shown first when the connector's output is collected, so its output stays whole and in order. Over WinRM the job is read with `Receive-Job -Keep`, which leaves all output for the final read.
+
+Built and tested offline; not yet run on a server (Validation Record).
 
 ## Why Kerberos Auth connectors run under a scheduled task
 

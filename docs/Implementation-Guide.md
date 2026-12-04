@@ -148,8 +148,8 @@ Allow about ten minutes per connector. In testing each connector took between ni
 
 | Switch | Effect |
 |---|---|
-| `-ParallelTenants` | Fleet entries run side by side, one connector at a time in each. Each multi-connector entry still keeps one online. If an Access tenant is split over two entries (connector groups with different services), one connector from each can be down together. |
-| `-Parallel` | Everything at once. Every tenant is offline until its connectors finish and a failure cannot stop the others, except a WinRM sign-in that a connector refuses: the connectors not yet started are then left alone. For labs and for single-connector tenants. |
+| `-ParallelTenants` | Fleet entries run side by side, one connector at a time in each. Each multi-connector entry still keeps one online. If an Access tenant is split over two entries (connector groups with different services), one connector from each can be down together. The first Kerberos Auth connector under each domain admin account starts a few seconds before the others, as with `-Parallel`. |
+| `-Parallel` | Everything at once. Every tenant is offline until its connectors finish and a failure cannot stop the others, except a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task on a Kerberos Auth connector: the connectors not yet started are then left alone. One difference (1.5.3): the first Kerberos Auth connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: the task is registered with that password, a real sign-in against the domain; a mistyped password tried on many connectors at once would count as many failed sign-ins and can lock the account out, while tried once first it costs one. For labs and for single-connector tenants. |
 
 Neither has been through a real run yet (see the Validation Record).
 
