@@ -53,6 +53,9 @@ $script:AuditWritten = $false
 $script:SecretValues = [System.Collections.Generic.List[string]]::new()
 # The helper's Protect-StageFolder as sent to the connector (Get-StageFolderScript reads it once).
 $script:StageFolderText = $null
+# Each group's run-as account (filled before the SSH and WinRM runs; empty in Stage and Verify,
+# where Get-StageRunAs must not find one left in the caller's session).
+$runAs = @{}
 $script:Supplied = [System.Collections.Generic.HashSet[string]]::new([string[]]$PSBoundParameters.Keys)
 # Screen spacing: what the last relayed line was, so blank lines go in once and only where wanted.
 $script:Rm = @{ Prev = ''; Blank = $false; InBlock = $false; AtGap = $false }
@@ -280,7 +283,7 @@ function Show-Help {
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when the sign-in used on the connector cannot query Active Directory. The upgrade then leaves an empty keytab, and Kerberos sign-in stays broken until setupKerberos.ps1 is run there by a domain admin.'
     Write-UiParam '-SshUser <name>' 'SSH account. Default: per connector in the fleet file, else administrator.'
     Write-UiParam '-SshKey <path>' 'SSH private key file. Default: your ssh configuration or agent.'
-    Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate. A full path whose folder names hold only letters, digits, dot, dash and underscore (no spaces). A folder that is or holds a link (junction or symbolic link) is refused, whatever its name. Only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, over SSH and WinRM alike, and refused when another account owns anything in it or has an entry of its own there.'
+    Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate. A full path whose folder names hold only letters, digits, dot, dash and underscore (no spaces). A folder that is or holds a link (junction or symbolic link) is refused, whatever its name. Only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, over SSH and WinRM alike, and refused when another account owns anything in it, or any account but Administrators and SYSTEM has an entry of its own there. Give a folder whose parent only administrators can change, as C:\ProgramData.'
     Write-UiParam '-Credential <cred>' 'WinRM only: one credential for every tenant. Default: asked per tenant.'
     Write-UiParam '-RunAsCredential <c>' 'Kerberos connectors: the domain admin account the upgrade runs under on each connector, as a one-time scheduled task, so the Kerberos keytab can be rebuilt. Default: asked per tenant in SSH mode; WinRM mode reuses its sign-in.'
     Write-UiParam '-Authentication <a>' 'WinRM only: Negotiate (default), Kerberos, CredSSP or Default.'

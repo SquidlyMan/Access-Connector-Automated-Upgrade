@@ -138,12 +138,12 @@ function Show-Help {
     Write-UiParam '-JobFile <path>' 'Job JSON staged beside this script. Default: job.json in this script folder.'
     Write-UiParam '-Prompt' 'Ask for the passwords at hidden prompts. Use when run by hand. An empty password, or one with a double quote (the installer''s command line cannot carry one), stops the run before anything is changed or, with -Schedule, written.'
     Write-UiParam '-SecretsFromStdin' 'Read four base64 lines (config, PFX, service account, proxy; empty where not needed) from standard input. Used by SSH mode.'
-    Write-UiParam '-Schedule <when>' 'With -Prompt: register a one-time scheduled task for the given local time (yyyy-MM-dd HH:mm) instead of running now. It asks for the account the job runs as (DOMAIN\user; Enter takes the signed-in account) and its Windows password, or takes -RunAsUser (and -RunAsPassword). The task runs under that account with highest privileges, so the account must be an administrator of this server. A job with the Kerberos Auth service needs a domain admin (its keytab step queries and changes Active Directory): a local account is refused, even with -SkipDomainCheck. Task Scheduler keeps that password until the task deletes itself: when the run ends, or 12 hours after that time if it has not run by then. The passwords for the job go to secrets.dat, encrypted for this server, so -Schedule works over SSH with key sign-in as well as at the console. Output: Logs\task-console_<yyyyMMdd_HHmm>.log. Refused, with nothing written: a time that has passed, a time given while an earlier scheduled run is still running, and an account the job cannot use. Before the password is asked, the staging folder (AccessConnectorUpdate only) is checked and locked to Administrators and SYSTEM, as when it was staged; a folder that holds a link, or in which another account owns anything or has an entry of its own, is refused, with no task registered. Not with -RunAsTask.'
+    Write-UiParam '-Schedule <when>' 'With -Prompt: register a one-time scheduled task for the given local time (yyyy-MM-dd HH:mm) instead of running now. It asks for the account the job runs as (DOMAIN\user; Enter takes the signed-in account) and its Windows password, or takes -RunAsUser (and -RunAsPassword). The task runs under that account with highest privileges, so the account must be an administrator of this server. A job with the Kerberos Auth service needs a domain admin (its keytab step queries and changes Active Directory): a local account is refused, even with -SkipDomainCheck. Task Scheduler keeps that password until the task deletes itself: when the run ends, or 12 hours after that time if it has not run by then. The passwords for the job go to secrets.dat, encrypted for this server, so -Schedule works over SSH with key sign-in as well as at the console. Output: Logs\task-console_<yyyyMMdd_HHmm>.log. Refused, with nothing written: a time that has passed, a time given while an earlier scheduled run is still running, and an account the job cannot use. Before the password is asked, the staging folder (AccessConnectorUpdate only) is checked and locked to Administrators and SYSTEM, as when it was staged; a folder that is or holds a link, in which another account owns anything, or in which any account but Administrators and SYSTEM has an entry of its own, is refused, with no task registered. Not with -RunAsTask.'
     Write-UiParam '-SecretsFile <path>' 'Secrets file written by -Schedule or -RunAsUser. Deleted when read.'
     Write-UiParam '-...Password <s>' 'Four SecureString parameters, -ConfigFilePassword, -SslCertPassword, -ServiceAccountPassword and -ProxyPassword, carry the passwords when another script calls this one (WinRM mode).'
     Write-UiParam '-VerifyOnly' 'Change nothing; report version, services and patch state.'
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when this sign-in cannot query Active Directory. The keytab is then left empty until setupKerberos.ps1 is run by a domain admin. It does not relax the account rule of -Schedule: a job with the Kerberos Auth service is still scheduled under a domain account only.'
-    Write-UiParam '-RunAsUser <acct>' 'Do the work in a one-time scheduled task under this account (a domain admin) and show its output here. Used by the SSH and WinRM modes for Kerberos connectors, because only a full sign-in can rebuild the keytab. With -RunAsPassword, or -RunAsTask to read both from standard input after the four secrets. With -Schedule: the account the scheduled job runs as (its password is asked unless -RunAsPassword is given).'
+    Write-UiParam '-RunAsUser <acct>' 'Do the work in a one-time scheduled task under this account (a domain admin) and show its output here. Used by the SSH and WinRM modes for Kerberos connectors, because only a full sign-in can rebuild the keytab. With -RunAsPassword, or -RunAsTask to read both from standard input after the four secrets. With -Schedule: the account the scheduled job runs as (its password is asked unless -RunAsPassword is given). Before the task is registered, the staging folder (AccessConnectorUpdate only) is checked and locked again, as when it was staged; a refused folder starts nothing.'
     Write-UiParam '-RunAsPassword <s>' 'SecureString password for -RunAsUser. It is stored by Task Scheduler only while the task exists; the task removes itself when the work ends.'
     Write-UiParam '-RunAsTask' 'With -SecretsFromStdin: read the -RunAsUser account and its password as two more base64 lines, after the four secrets.'
     Write-UiParam '-CheckOnly' 'With -RepairKeytab: test the sign-in and change nothing. With -RepairCertificate: test the PFX and its password and change nothing.'
@@ -321,27 +321,33 @@ function Test-DomainReach {
 # before the tool does. So it fails closed: what another account may already have touched is
 # refused, never repaired. Each step runs only when the one before it worked:
 #  1. The folder is made when it is missing; it is refused when it is a link or not a folder.
-#  2. It is walked, never into a link, and refused when it holds a link. Steps 1 and 2 hold for
-#     any folder name; a folder of another name then only gets its missing subfolders.
-#  3. Before anything is changed: it is refused when anything in it is owned by, or has an entry
-#     of its own for, an account other than Administrators, SYSTEM, the account this runs as and
-#     the run-as account ($RunAs). Windows checks access when an item is opened, so such an
-#     account can keep a handle it opened then and undo the lock with it later; and it may have
-#     changed the files. Entries an item only inherits (from C:\ProgramData, on a folder an older
-#     WinRM run made) are no reason: the lock replaces them.
+#  2. It is walked, never into a link, and refused when it holds a link, or when the folder itself
+#     has become a link since step 1 (every walk checks that). Steps 1 and 2 hold for any folder
+#     name; a folder of another name then only gets its missing subfolders.
+#  3. Before anything is changed: it is refused when anything in it is owned by an account other
+#     than Administrators, SYSTEM, the account this runs as and the run-as account ($RunAs), or has
+#     an entry of its own for any account but Administrators and SYSTEM. Windows checks access when
+#     an item is opened, so such an account can keep a handle it opened then and undo the lock with
+#     it later; and it may have changed the files. The tool gives entries of their own to
+#     Administrators and SYSTEM only, so any other one was put there by hand or by another program.
+#     Entries an item only inherits (from C:\ProgramData, on a folder an older WinRM run made) are
+#     no reason: the lock replaces them.
 #  4. The folder is locked (inheritance removed, full control for Administrators and SYSTEM), and
 #     every other entry on it, and any deny entry of those two, removed.
 #  5. It is walked again, before anything is given to Administrators. From the lock on, only
 #     Administrators and SYSTEM can add to it, so this sees whatever anyone else added since the
-#     first walk: a link, an item that was not there then (when step 1 made the folder: anything
-#     at all), or an item that fails step 3, is refused. That item keeps its owner, so the next
-#     run refuses it again.
+#     first walk: the folder become a link, a link in it, an item that was not there then (when
+#     step 1 made the folder: anything at all), or an item that fails step 3, is refused. That item
+#     keeps its owner, so the next run refuses it again. Once the folder passes this walk, only
+#     Administrators and SYSTEM can delete it or put a link in its place, as long as its parent is
+#     one that only they can change (C:\ProgramData is).
 #  6. The missing subfolders are made; they take the folder's lock.
 #  7. The folder and everything in it is given to Administrators, and the folder checked: owned
 #     by Administrators, inheritance off, only Administrators and SYSTEM allowed.
 #  8. Everything below it is reset to take only that lock.
-#  9. It is walked a last time: a link, an item that was not there and that this did not make, an
-#     item not owned by Administrators, or one with entries of its own, is refused.
+#  9. It is walked a last time: the folder become a link, a link in it, an item that was not there
+#     and that this did not make, an item not owned by Administrators, or one with entries of its
+#     own, is refused.
 # Every icacls call has /L, so that it acts on a link itself, never on its target. Hard links are
 # not detected, and a handle opened before the lock keeps the access it was opened with.
 # The orchestrator reads this function from this file and runs it on the connector before it
@@ -352,12 +358,16 @@ function Protect-StageFolder { param([string]$Path, [string]$RunAs)
     $d = $Path
     $admins = 'S-1-5-32-544'; $system = 'S-1-5-18'
     $advice = 'Another account may have changed what is in it. Rename the folder or delete it (rd /s /q removes a link, not what it points to), keeping a copy of its KeytabBackup and CertBackup folders if you need them, and stage again: the tool then makes the folder anew and locks it'
-    $others = 'items in it are owned by, or have entries of their own for, an account other than Administrators, SYSTEM, the signed-in account or the run-as account: '
+    $others = 'items in it are owned by an account other than Administrators, SYSTEM, the signed-in account or the run-as account, or have entries of their own for an account other than Administrators and SYSTEM: '
+    $swapped = "it was replaced by a link (junction or symbolic link) while it was being checked or locked, which is never followed. $advice"
     function Get-StageTree { param([string]$Root)
-        # Everything at and below $Root, and the links among them. A link is never walked into.
+        # Everything at and below $Root, and the links among them. A link is never walked into, nor
+        # is $Root when it has become one since step 1 (Swapped): Get-ChildItem and Get-Acl would
+        # read its target, while icacls with /L acts on the link.
         $items = @(); $links = @()
         $top = Get-Item -LiteralPath $Root -Force -ErrorAction Stop
         $items += $top.FullName
+        if ($top.Attributes -band [IO.FileAttributes]::ReparsePoint) { return (New-Object psobject -Property @{ Items = $items; Links = @($top.FullName); Swapped = $true }) }
         $todo = New-Object System.Collections.Queue
         $todo.Enqueue($top.FullName)
         while ($todo.Count -gt 0) {
@@ -365,15 +375,16 @@ function Protect-StageFolder { param([string]$Path, [string]$RunAs)
                 $items += $i.FullName
                 if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { $links += $i.FullName }
                 elseif ($i.PSIsContainer) { $todo.Enqueue($i.FullName) } } }
-        New-Object psobject -Property @{ Items = $items; Links = $links } }
+        New-Object psobject -Property @{ Items = $items; Links = $links; Swapped = $false } }
     function Get-ShortList { param($List)
         $more = ''; if (@($List).Count -gt 10) { $more = ' and ' + (@($List).Count - 10) + ' more' }
         (@($List | Select-Object -First 10) -join ', ') + $more }
     function Get-SidName { param([string]$Sid)
         $n = $Sid; try { $n = [string]([Security.Principal.SecurityIdentifier]$Sid).Translate([Security.Principal.NTAccount]).Value } catch { }
         $n }
-    function Get-OtherHand { param($Items, $Known)
-        # Each item owned by, or with an entry of its own for, an account not in $Known, with why.
+    function Get-OtherHand { param($Items, $Owners, $Entries)
+        # Each item owned by an account not in $Owners, or with an entry of its own for an account
+        # not in $Entries, with why.
         $odd = @()
         foreach ($p in @($Items)) {
             $o = $null; $rules = @()
@@ -384,10 +395,10 @@ function Protect-StageFolder { param([string]$Path, [string]$RunAs)
             } catch { $o = $null }
             if (-not $o) { $odd += "$p (permissions unreadable)"; continue }
             $why = @()
-            if ($Known -notcontains $o) { $why += 'owner ' + (Get-SidName $o) }
+            if ($Owners -notcontains $o) { $why += 'owner ' + (Get-SidName $o) }
             foreach ($r in $rules) {
                 $s = [string]$r.IdentityReference.Value
-                if ($Known -notcontains $s) { $e = 'entry for ' + (Get-SidName $s); if ($why -notcontains $e) { $why += $e } } }
+                if ($Entries -notcontains $s) { $e = 'entry for ' + (Get-SidName $s); if ($why -notcontains $e) { $why += $e } } }
             if ($why.Count) { $odd += "$p (" + ($why -join ', ') + ')' } }
         $odd }
     try {
@@ -400,6 +411,7 @@ function Protect-StageFolder { param([string]$Path, [string]$RunAs)
         if (-not $top.PSIsContainer) { return "not made: $d (a file of that name is there)" }
         # 2. Links below it.
         $tree = Get-StageTree $d
+        if ($tree.Swapped) { return $swapped }
         if (@($tree.Links).Count) { return ('it holds links (junctions or symbolic links), which are never followed: ' + (Get-ShortList $tree.Links) + ". $advice") }
         $lock = ((Split-Path -Leaf $d) -eq 'AccessConnectorUpdate')
         # what may be there later: what was there at the first walk, or, when this made the folder, the folder alone
@@ -408,8 +420,8 @@ function Protect-StageFolder { param([string]$Path, [string]$RunAs)
             # 3. Owners and entries, before anything is changed.
             $me = $null; try { $me = [string][Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { }
             $ra = $null; if ($RunAs) { try { $ra = [string](New-Object Security.Principal.NTAccount($RunAs)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { } }
-            $known = @($admins, $system, $me, $ra)
-            $odd = @(Get-OtherHand $tree.Items $known)
+            $known = @($admins, $system, $me, $ra); $plain = @($admins, $system)
+            $odd = @(Get-OtherHand $tree.Items $known $plain)
             if ($odd.Count) { return ($others + (Get-ShortList $odd) + ". $advice") }
             # 4. The lock. /grant:r replaces only the entries of the two it names: take every other
             # entry off, and any deny entry of those two.
@@ -425,10 +437,11 @@ function Protect-StageFolder { param([string]$Path, [string]$RunAs)
                     if ($LASTEXITCODE -ne 0) { return "not locked to Administrators and SYSTEM: the entry for $sid could not be removed (icacls exit $LASTEXITCODE)" } } }
             # 5. The walk after the lock.
             $now = Get-StageTree $d
+            if ($now.Swapped) { return $swapped }
             if (@($now.Links).Count) { return ('links (junctions or symbolic links) were made in it while it was being locked: ' + (Get-ShortList $now.Links) + ". $advice") }
             $extra = @($now.Items | Where-Object { $before -notcontains $_ })
             if ($extra.Count) { return ('items this run did not make appeared in it while it was being locked: ' + (Get-ShortList $extra) + ". $advice") }
-            $odd = @(Get-OtherHand $now.Items $known)
+            $odd = @(Get-OtherHand $now.Items $known $plain)
             if ($odd.Count) { return ($others + (Get-ShortList $odd) + ". $advice") }
         }
         # 6. The missing subfolders.
@@ -456,6 +469,7 @@ function Protect-StageFolder { param([string]$Path, [string]$RunAs)
         if ($LASTEXITCODE -ne 0) { return "not locked to Administrators and SYSTEM: icacls could not reset what is below it to the folder's lock (exit $LASTEXITCODE)" }
         # 9. The last walk.
         $after = Get-StageTree $d
+        if ($after.Swapped) { return $swapped }
         if (@($after.Links).Count) { return ('links (junctions or symbolic links) were made in it while it was being locked: ' + (Get-ShortList $after.Links) + ". $advice") }
         $extra = @($after.Items | Where-Object { $before -notcontains $_ -and $ours -notcontains $_ })
         if ($extra.Count) { return ('items this run did not make appeared in it while it was being locked: ' + (Get-ShortList $extra) + ". $advice") }
@@ -1456,7 +1470,7 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         # The scripts in this folder are about to run under a privileged account, so make sure
         # only Administrators and SYSTEM can change or read anything in it: checked and locked
         # again (Protect-StageFolder, as when the folder was staged), and refused when another
-        # account owns anything in it or has an entry of its own there.
+        # account owns anything in it, or any account but those two has an entry of its own there.
         # Done only for the tool's own staging folder, never for an arbitrary folder someone copied the script to.
         if ((Split-Path -Leaf $here) -eq 'AccessConnectorUpdate') {
             $lockWhy = Protect-StageFolder -Path $here -RunAs $RunAsUser
