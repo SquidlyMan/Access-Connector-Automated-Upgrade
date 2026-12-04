@@ -25,7 +25,7 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM')
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy')
 $helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
@@ -278,6 +278,389 @@ Invoke-TestCase 'WinRM health gate with -Parallel and -ParallelTenants: a refuse
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -ParallelTenants $true -ContinueOtherTenants $true
     Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector4.example.local' '-ParallelTenants -ContinueOtherTenants: connectors tried'
 }
+# The staging folder step (1.5.3): the helper's Protect-StageFolder, which both folder steps run on
+# the connector before anything is copied, runs here under pwsh on a temporary folder (a link is a
+# junction on Windows and a symbolic link elsewhere), through either transport: -Transport WinRM
+# runs Send-PayloadWinRM with a stand-in for remoting, -Transport SSH runs Send-PayloadSsh with a
+# stand-in Invoke-SshPs that runs the text it would send on standard input. Stand-ins for
+# icacls.exe and Get-Acl keep a small model: the owner of each item (Administrators unless -Owners
+# names another), the entries on the folder itself (-Rules; an entry with Inherited = $true is one
+# it inherits), and the entries of its own an item below it has (-Explicit). icacls records each
+# call and changes the model as Windows would, unless told to fail (-IcaclsExit) or to change
+# nothing (-IcaclsNoEffect); -OnIcacls runs a script block during a call (given the folder, a
+# folder outside it and the model). -Setup makes files and links first. -RunAsSid gives the group
+# a run-as account with that SID. -AfterMake runs a script block just after the step makes the
+# folder. The payload and the copies are stand-ins; a copy is recorded by its file name.
+# The step runs here in a scope below the stand-ins, so the model's variables have names it does not
+# use ($tOwner, $tOwn, $tModel).
+$script:LinkType = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+$script:Here = Join-Path $repo 'FleetDeploy'
+function Join-Rel { param([string]$Base, [string]$Rel) $p = $Base; foreach ($s in @($Rel -split '/' | Where-Object { $_ })) { $p = Join-Path $p $s }; $p }
+function New-TestLink { param([string]$Path, [string]$Target) $null = New-Item -ItemType $script:LinkType -Path $Path -Target $Target }
+function Invoke-FolderStep { param([ValidateSet('WinRM', 'SSH')][string]$Transport = 'WinRM', [string]$Leaf = 'AccessConnectorUpdate', [hashtable]$IcaclsExit = @{}, [string[]]$IcaclsNoEffect = @(), [hashtable]$OnIcacls = @{}, [scriptblock]$Setup, [hashtable]$Owners = @{}, [object[]]$Rules = @(), [string[]]$Unreadable = @(), [hashtable]$Explicit = @{}, [string]$RunAsSid, [scriptblock]$AfterMake, [switch]$FileInTheWay)
+    $base = Join-Path ([IO.Path]::GetTempPath()) ('acstage_' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $base -Force
+    try {
+        $RemoteStageDir = Join-Path $base $Leaf
+        $outside = Join-Path $base 'elsewhere'; $null = New-Item -ItemType Directory -Path $outside -Force
+        if ($FileInTheWay) { Set-Content -LiteralPath $RemoteStageDir -Value 'a file where the folder should be' }
+        if ($Setup) { & $Setup $RemoteStageDir $outside }
+        $events = [System.Collections.Generic.List[string]]::new()
+        $tOwner = @{}; foreach ($k in $Owners.Keys) { $tOwner[(Join-Rel $RemoteStageDir $k)] = $Owners[$k] }
+        $tOwn = @{}; foreach ($k in $Explicit.Keys) { $tOwn[(Join-Rel $RemoteStageDir $k)] = $Explicit[$k] }
+        $locked = @($Unreadable | ForEach-Object { Join-Rel $RemoteStageDir $_ })
+        $tModel = @{ Protected = $false; Rules = @(foreach ($r in $Rules) { @{ Sid = $r.Sid; Type = $r.Type; Inherited = [bool]$r.Inherited } }) }
+        $ctx = @{ Events = $events; Owner = $tOwner; Explicit = $tOwn }
+        $script:StagingRoot = $base; $script:HashCache = @{ (Join-Path $base 'installer.exe') = 'HASH1' }
+        $runAs = @{}
+        if ($RunAsSid) {
+            $runAs = @{ TENANT1 = @{ User = 'EXAMPLE\svc-access' } }
+            function New-Object { param([string]$TypeName, $ArgumentList, $Property)
+                if ($TypeName -eq 'Security.Principal.NTAccount') {
+                    $events.Add("lookup $ArgumentList")
+                    $a = [pscustomobject]@{ Sid = $RunAsSid }
+                    $a | Add-Member -MemberType ScriptMethod -Name Translate -Value { param($Type) [pscustomobject]@{ Value = $this.Sid } }
+                    return $a }
+                $p = @{ TypeName = $TypeName }; if ($null -ne $ArgumentList) { $p.ArgumentList = $ArgumentList }; if ($Property) { $p.Property = $Property }
+                , (Microsoft.PowerShell.Utility\New-Object @p) }
+        }
+        function icacls.exe {
+            $events.Add('icacls ' + ($args -join ' ')); $k = [string]$args[1]
+            if ($OnIcacls.ContainsKey($k)) { & $OnIcacls[$k] $RemoteStageDir $outside $ctx }
+            if ($IcaclsNoEffect -notcontains $k -and -not $IcaclsExit.ContainsKey($k)) {
+                $s = ([string]$args[2]).TrimStart('*')
+                switch ($k) {
+                    '/setowner' { foreach ($p in @($tOwner.Keys)) { $tOwner[$p] = 'S-1-5-32-544' } }
+                    '/inheritance:r' { $tModel.Protected = $true; $tModel.Rules = @($tModel.Rules | Where-Object { -not $_.Inherited -and -not ($_.Type -eq 'Allow' -and $_.Sid -in 'S-1-5-32-544', 'S-1-5-18') }) + @(@{ Sid = 'S-1-5-32-544'; Type = 'Allow'; Inherited = $false }, @{ Sid = 'S-1-5-18'; Type = 'Allow'; Inherited = $false }) }
+                    '/remove' { $tModel.Rules = @($tModel.Rules | Where-Object { $_.Sid -ne $s }) }
+                    '/remove:d' { $tModel.Rules = @($tModel.Rules | Where-Object { -not ($_.Sid -eq $s -and $_.Type -eq 'Deny') }) }
+                    '/reset' { $tOwn.Clear() } } }
+            $global:LASTEXITCODE = $(if ($IcaclsExit.ContainsKey($k)) { $IcaclsExit[$k] } else { 0 }) }
+        function Get-Acl { param([string]$LiteralPath)
+            if ($locked -contains $LiteralPath) { throw 'Attempted to perform an unauthorized operation.' }
+            $dir = ($LiteralPath -eq $RemoteStageDir); $x = $tOwn[$LiteralPath]
+            $o = [pscustomobject]@{
+                Owner = $(if ($tOwner.ContainsKey($LiteralPath)) { $tOwner[$LiteralPath] } else { 'S-1-5-32-544' })
+                AreAccessRulesProtected = $(if ($dir) { $tModel.Protected } elseif ($x) { [bool]$x.Protected } else { $false })
+                Rules = @(if ($dir) { foreach ($r in $tModel.Rules) { @{ Sid = $r.Sid; Type = $r.Type; Inherited = [bool]$r.Inherited } } } elseif ($x) { foreach ($r in @($x.Rules)) { @{ Sid = $r.Sid; Type = $r.Type; Inherited = $false } } }) }
+            $o | Add-Member -MemberType ScriptMethod -Name GetOwner -Value { param($Type) [pscustomobject]@{ Value = $this.Owner } }
+            $o | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value { param($Explicit, $Inherited, $Type) foreach ($r in $this.Rules) { if (($r.Inherited -and $Inherited) -or (-not $r.Inherited -and $Explicit)) { [pscustomobject]@{ IdentityReference = [pscustomobject]@{ Value = $r.Sid }; AccessControlType = $r.Type; IsInherited = $r.Inherited } } } }
+            $o }
+        function Get-Payload { param($T) $p = [ordered]@{ '' = [System.Collections.Generic.List[string]]::new() }; $p[''].Add((Join-Path $base 'es-config.json')); $p }
+        function New-JobJson { param($T) Join-Path $base 'acjob_test.json' }
+        function Say { param([string]$Message, [string]$Level) if ($Level -eq 'WARN') { $events.Add("say $Level $Message") } }
+        if ($Transport -eq 'WinRM') {
+            function Invoke-Command { param($Session, $ArgumentList, $ScriptBlock)
+                if ([string]@($ArgumentList)[0] -eq $RemoteStageDir) { & $ScriptBlock @ArgumentList } else { 'HASH1' } }
+            function Copy-Item { param($ToSession, [switch]$Force, $LiteralPath, $Destination) $events.Add('copy ' + (Split-Path -Leaf $LiteralPath)) }
+        } else {
+            # what the connector would run: the folder step's text (standard input) and the reset of
+            # the copies run here; the hash check and Run-Upgrade.cmd only answer
+            function Invoke-SshPs { param($Conn, [string]$ScriptText, [int]$TimeoutSec = 0, [switch]$ViaInput)
+                if ($ViaInput) { $events.Add('ssh standard input'); $sent.Text = $ScriptText }
+                $lines = @()
+                if ($ViaInput -or $ScriptText.Contains('icacls.exe')) { $lines = @(& ([scriptblock]::Create($ScriptText)) | ForEach-Object { [string]$_ }) }
+                elseif ($ScriptText.Contains('Get-FileHash')) { $lines = @('HASH1') } else { $lines = @('ok') }
+                [pscustomobject]@{ ExitCode = 0; Lines = $lines; Errors = @(); TimedOut = $false } }
+            function Copy-ScpTo { param($Conn, [string[]]$LocalFiles, [string]$RemoteDir) foreach ($f in $LocalFiles) { $events.Add('copy ' + (Split-Path -Leaf $f)) } }
+            function Copy-Item { param([switch]$Force, $LiteralPath, $Destination) }
+        }
+        $sent = @{ Text = '' }
+        if ($AfterMake) {
+            function New-Item { $i = Microsoft.PowerShell.Management\New-Item @args; $at = [array]::IndexOf(@($args | ForEach-Object { [string]$_ }), '-Path'); if ($at -ge 0 -and [string]$args[$at + 1] -eq $RemoteStageDir) { & $AfterMake $RemoteStageDir $outside $ctx }; $i } }
+        $err = $null
+        $tenant = @{ Name = 'TENANT1'; Installer = 'installer.exe' }; $conn = @{ Host = 'connector1.example.local' }
+        try {
+            if ($Transport -eq 'WinRM') { Send-PayloadWinRM -Session 'session' -T $tenant -X $conn }
+            else { Send-PayloadSsh -Conn $conn -T $tenant }
+        } catch { $err = $_.Exception.Message }
+        $subs = @('Logs', 'TrustedCerts', 'Java4shellPatch' | Where-Object { Test-Path -LiteralPath (Join-Path $RemoteStageDir $_) -PathType Container })
+        $made = @(Get-ChildItem -LiteralPath $outside -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        $ownersAfter = @{}; foreach ($k in $tOwner.Keys) { $ownersAfter[$k] = $tOwner[$k] }
+        [pscustomobject]@{ Transport = $Transport; Events = @($events | Where-Object { $_ -ne 'ssh standard input' }); Error = $err; Dir = $RemoteStageDir; Subs = ($subs -join ','); Outside = $outside; MadeOutside = ($made -join ','); OwnersAfter = $ownersAfter; Sent = $sent.Text }
+    } finally { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue } }
+function Get-FolderStepIcacls { param($R) @($R.Events | Where-Object { $_ -like 'icacls *' }) }
+function Get-FolderStepCopies { param($R) @($R.Events | Where-Object { $_ -like 'copy *' }) }
+function Get-FolderStepError { param($R, [string]$What)
+    if ($R.Transport -eq 'WinRM') { return "could not prepare $($R.Dir) on connector1.example.local: $What. Nothing was copied." }
+    return "signed in to connector1.example.local over SSH, but could not prepare $($R.Dir): $What. Nothing was copied." }
+function Get-FolderStepTail { param($R, [switch]$Locked)
+    # what follows a folder step that worked: the copies (and, over SSH in the tool's own folder, the reset of them)
+    if ($R.Transport -eq 'WinRM') { return 'copy es-config.json | copy acjob_test.json' }
+    return 'copy es-config.json | copy job.json' + $(if ($Locked) { " | icacls $($R.Dir)\* /reset /T /C /L /Q" } else { '' }) }
+$script:LockCall = '/inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F /L /Q'
+$script:User1 = 'S-1-5-21-1-2-3-1001'
+$script:Advice = 'Another account may have changed what is in it. Rename the folder or delete it (rd /s /q removes a link, not what it points to), keeping a copy of its KeytabBackup and CertBackup folders if you need them, and stage again: the tool then makes the folder anew and locks it'
+$script:Others = 'items in it are owned by, or have entries of their own for, an account other than Administrators, SYSTEM, the signed-in account or the run-as account: '
+$script:Transports = @('WinRM', 'SSH')
+Invoke-TestCase 'staging folder (1.5.3), both transports: the folder is locked, walked again, the missing subfolders made, all given to Administrators and reset, before anything is copied; another name is left as it is' {
+    foreach ($tr in $script:Transports) {
+        $probe = @{ '/inheritance:r' = { param($d, $o, $m) $m.Events.Add('Logs at the lock: ' + (Test-Path -LiteralPath (Join-Path $d 'Logs'))) } }
+        $r = Invoke-FolderStep -Transport $tr -OnIcacls $probe
+        $d = $r.Dir
+        Assert-Equal $r.Error '' "${tr}: an error"
+        Assert-Equal $r.Subs 'Logs,TrustedCerts,Java4shellPatch' "${tr}: the subfolders made"
+        Assert-Equal ($r.Events -join ' | ') ("icacls $d $script:LockCall | Logs at the lock: False | icacls $d /setowner *S-1-5-32-544 /T /C /L /Q | icacls $d\* /reset /T /C /L /Q | " + (Get-FolderStepTail $r -Locked)) "${tr}: the steps, in order"
+        $r = Invoke-FolderStep -Transport $tr -Setup { param($d, $o) foreach ($f in 'TrustedCerts/a.pem', 'Logs/old.log', 'KeytabBackup/20261120_101010/krb5.keytab') { $p = Join-Rel $d $f; $null = New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force; Set-Content -LiteralPath $p -Value 'x' } }
+        Assert-Equal $r.Error '' "${tr}: a folder already there, its items owned by Administrators: an error"
+        Assert-Equal ((Get-FolderStepIcacls $r | Select-Object -First 3) -join ' | ') ("icacls $($r.Dir) $script:LockCall | icacls $($r.Dir) /setowner *S-1-5-32-544 /T /C /L /Q | icacls $($r.Dir)\* /reset /T /C /L /Q") "${tr}: a folder already there: the steps"
+        Assert-Equal (Get-FolderStepCopies $r).Count 2 "${tr}: a folder already there: the copies"
+        $r = Invoke-FolderStep -Transport $tr -Leaf 'OtherStage' -Owners @{ '' = $script:User1 }
+        Assert-Equal $r.Error '' "${tr}: another folder name: an error"
+        Assert-Equal $r.Subs 'Logs,TrustedCerts,Java4shellPatch' "${tr}: another folder name: the subfolders made"
+        Assert-Equal ($r.Events -join ' | ') (Get-FolderStepTail $r) "${tr}: another folder name: its permissions and owners are left as they are, and the payload is copied"
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3), both transports: a step that fails stops the steps after it, and nothing is copied' {
+    foreach ($tr in $script:Transports) {
+        foreach ($c in @(@('/inheritance:r', 5, 'icacls could not lock the folder (exit 5)', 1), @('/setowner', 1, 'icacls could not give it to Administrators (exit 1)', 2), @('/reset', 2, "icacls could not reset what is below it to the folder's lock (exit 2)", 3))) {
+            $r = Invoke-FolderStep -Transport $tr -IcaclsExit @{ $c[0] = $c[1] }
+            Assert-Equal $r.Error (Get-FolderStepError $r "not locked to Administrators and SYSTEM: $($c[2])") "${tr}: icacls $($c[0]) failing: the error"
+            Assert-Equal (Get-FolderStepIcacls $r).Count $c[3] "${tr}: icacls $($c[0]) failing: icacls calls: $($r.Events -join ' | ')"
+            Assert-Equal (Get-FolderStepCopies $r).Count 0 "${tr}: icacls $($c[0]) failing: copied anyway"
+        }
+        Assert-Equal $r.Subs 'Logs,TrustedCerts,Java4shellPatch' "${tr}: the reset failing: the subfolders"
+        $r = Invoke-FolderStep -Transport $tr -IcaclsExit @{ '/inheritance:r' = 5 }
+        Assert-Equal $r.Subs '' "${tr}: the lock failing: subfolders made in a folder that is not locked"
+        $r = Invoke-FolderStep -Transport $tr -FileInTheWay
+        Assert-Equal $r.Error (Get-FolderStepError $r "not made: $($r.Dir) (a file of that name is there)") "${tr}: a file where the folder should be: the error"
+        Assert-Equal ($r.Events -join ' | ') '' "${tr}: a file where the folder should be: icacls run, or a copy made"
+        $r = Invoke-FolderStep -Transport $tr -Setup { param($d, $o) $null = New-Item -ItemType Directory -Path $d -Force; Set-Content -LiteralPath (Join-Path $d 'Logs') -Value 'x' }
+        Assert-Equal $r.Error (Get-FolderStepError $r "not made: $($r.Dir)\Logs") "${tr}: a file where Logs should be: the error"
+        Assert-Equal ($r.Events -join ' | ') "icacls $($r.Dir) $script:LockCall" "${tr}: a file where Logs should be: the folder is locked first, and nothing after"
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3), both transports: a folder that is a link is refused before anything is made or changed, for any folder name' {
+    foreach ($tr in $script:Transports) {
+        foreach ($leaf in 'AccessConnectorUpdate', 'OtherStage') {
+            foreach ($to in 'a folder', 'nothing') {
+                $setup = if ($to -eq 'a folder') { { param($d, $o) New-TestLink $d $o } } else { { param($d, $o) $g = Join-Path $o 'gone'; $null = New-Item -ItemType Directory -Path $g; New-TestLink $d $g; Remove-Item -LiteralPath $g -Force } }
+                $r = Invoke-FolderStep -Transport $tr -Leaf $leaf -Setup $setup
+                Assert-Equal $r.Error (Get-FolderStepError $r "it is a link (junction or symbolic link), which is never followed. $script:Advice") "${tr}, $leaf, a link to $($to): the error"
+                Assert-Equal ($r.Events -join ' | ') '' "${tr}, $leaf, a link to $($to): icacls run, or a copy made"
+                Assert-Equal $r.MadeOutside '' "${tr}, $leaf, a link to $($to): made in the link's target"
+            }
+        }
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3), both transports: a link anywhere below the folder is refused before anything is made or changed, and one made during the lock or later; the walk does not go into links' {
+    foreach ($tr in $script:Transports) {
+        $setup = { param($d, $o)
+            $null = New-Item -ItemType Directory -Path (Join-Rel $d 'KeytabBackup/deep') -Force
+            New-TestLink (Join-Rel $d 'KeytabBackup/deep/x') $o
+            New-TestLink (Join-Path $o 'loop') (Split-Path -Parent $o) }
+        $r = Invoke-FolderStep -Transport $tr -Setup $setup
+        Assert-Equal $r.Error (Get-FolderStepError $r "it holds links (junctions or symbolic links), which are never followed: $(Join-Rel $r.Dir 'KeytabBackup/deep/x'). $script:Advice") "${tr}: the error"
+        Assert-Equal ($r.Events -join ' | ') '' "${tr}: icacls run, or a copy made"
+        Assert-Equal $r.Subs '' "${tr}: subfolders made in a refused folder"
+        $r = Invoke-FolderStep -Transport $tr -Leaf 'OtherStage' -Setup { param($d, $o) $null = New-Item -ItemType Directory -Path $d -Force; New-TestLink (Join-Path $d 'TrustedCerts') $o }
+        Assert-Equal $r.Error (Get-FolderStepError $r "it holds links (junctions or symbolic links), which are never followed: $(Join-Path $r.Dir 'TrustedCerts'). $script:Advice") "${tr}: another folder name: the error"
+        Assert-Equal ($r.Events -join ' | ') '' "${tr}: another folder name: a copy made"
+        # made during the lock: found by the walk right after it, before anything is given to Administrators
+        $r = Invoke-FolderStep -Transport $tr -Setup { param($d, $o) $null = New-Item -ItemType Directory -Path (Join-Path $d 'Logs') -Force } -OnIcacls @{ '/inheritance:r' = { param($d, $o) New-TestLink (Join-Rel $d 'Logs/evil') $o } }
+        Assert-Equal $r.Error (Get-FolderStepError $r "links (junctions or symbolic links) were made in it while it was being locked: $(Join-Rel $r.Dir 'Logs/evil'). $script:Advice") "${tr}: a link made during the lock: the error"
+        Assert-Equal ((Get-FolderStepIcacls $r) -join ' | ') "icacls $($r.Dir) $script:LockCall" "${tr}: a link made during the lock: icacls after the lock"
+        # made later (by a handle opened before the lock, say): found by the last walk
+        $r = Invoke-FolderStep -Transport $tr -OnIcacls @{ '/setowner' = { param($d, $o) New-TestLink (Join-Rel $d 'Logs/evil') $o } }
+        Assert-Equal $r.Error (Get-FolderStepError $r "links (junctions or symbolic links) were made in it while it was being locked: $(Join-Rel $r.Dir 'Logs/evil'). $script:Advice") "${tr}: a link made after the walk: the error"
+        Assert-Equal (Get-FolderStepCopies $r).Count 0 "${tr}: a link made after the walk: copied anyway"
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3), both transports: anything owned by another account is refused before anything is changed; the run-as account is accepted' {
+    foreach ($tr in $script:Transports) {
+        $r = Invoke-FolderStep -Transport $tr -Owners @{ '' = $script:User1 }
+        Assert-Equal $r.Error (Get-FolderStepError $r ($script:Others + "$($r.Dir) (owner $script:User1). $script:Advice")) "${tr}: the folder: the error"
+        Assert-Equal ($r.Events -join ' | ') '' "${tr}: the folder: icacls run, or a copy made"
+        Assert-Equal $r.Subs '' "${tr}: the folder: subfolders made"
+        $r = Invoke-FolderStep -Transport $tr -Setup { param($d, $o) $null = New-Item -ItemType Directory -Path (Join-Path $d 'Logs') -Force } -Owners @{ 'Logs' = $script:User1 }
+        Assert-Equal $r.Error (Get-FolderStepError $r ($script:Others + "$(Join-Path $r.Dir 'Logs') (owner $script:User1). $script:Advice")) "${tr}: Logs: the error"
+        Assert-True (($r.Events -join ' | ') -eq '' -and $r.Subs -eq 'Logs') "${tr}: Logs: changed or made: $($r.Events -join ' | '); $($r.Subs)"
+        $setup = { param($d, $o)
+            foreach ($f in 'TrustedCerts/rogue.pem', 'Logs/locked.log', 'mine.txt') { $p = Join-Rel $d $f; $null = New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force; Set-Content -LiteralPath $p -Value 'x' } }
+        $r = Invoke-FolderStep -Transport $tr -Setup $setup -Owners @{ 'TrustedCerts/rogue.pem' = $script:User1; 'mine.txt' = 'S-1-5-18' } -Unreadable @('Logs/locked.log')
+        Assert-True ([string]$r.Error).StartsWith((Get-FolderStepError $r ($script:Others + 'X')).Split('X')[0]) "${tr}: files: $($r.Error)"
+        Assert-True ($r.Error.Contains("$(Join-Rel $r.Dir 'TrustedCerts/rogue.pem') (owner $script:User1)") -and $r.Error.Contains("$(Join-Rel $r.Dir 'Logs/locked.log') (permissions unreadable)")) "${tr}: files: what is named: $($r.Error)"
+        Assert-True (-not $r.Error.Contains('mine.txt')) "${tr}: files: a file SYSTEM owns named: $($r.Error)"
+        Assert-Equal ($r.Events -join ' | ') '' "${tr}: files: icacls run, or a copy made"
+        $many = @{}; foreach ($i in 1..12) { $many["TrustedCerts/c$i.pem"] = $script:User1 }
+        $r = Invoke-FolderStep -Transport $tr -Owners $many -Setup { param($d, $o) $null = New-Item -ItemType Directory -Path (Join-Path $d 'TrustedCerts') -Force; foreach ($i in 1..12) { Set-Content -LiteralPath (Join-Path (Join-Path $d 'TrustedCerts') "c$i.pem") -Value 'x' } }
+        Assert-True ($r.Error.Contains(" and 2 more. $script:Advice")) "${tr}: twelve: $($r.Error)"
+        Assert-Equal @([regex]::Matches($r.Error, [regex]::Escape("(owner $script:User1)"))).Count 10 "${tr}: twelve: named"
+        $keys = { param($d, $o) $null = New-Item -ItemType Directory -Path (Join-Rel $d 'KeytabBackup/20261120_101010') -Force }
+        $r = Invoke-FolderStep -Transport $tr -Setup $keys -Owners @{ 'KeytabBackup' = 'S-1-5-21-1-2-3-1002'; 'KeytabBackup/20261120_101010' = 'S-1-5-21-1-2-3-1002' } -RunAsSid 'S-1-5-21-1-2-3-1002'
+        Assert-Equal $r.Error '' "${tr}: the run-as account's folders: an error"
+        Assert-True ($r.Events -contains 'lookup EXAMPLE\svc-access') "${tr}: the run-as account: not looked up: $($r.Events -join ' | ')"
+        Assert-Equal (Get-FolderStepCopies $r).Count 2 "${tr}: the run-as account's folders: the copies"
+        $r = Invoke-FolderStep -Transport $tr -Setup $keys -Owners @{ 'KeytabBackup' = 'S-1-5-21-1-2-3-1002' } -RunAsSid 'S-1-5-21-1-2-3-1003'
+        Assert-True ([string]$r.Error).Contains("$(Join-Path $r.Dir 'KeytabBackup') (owner S-1-5-21-1-2-3-1002)") "${tr}: another run-as account: $($r.Error)"
+        $r = Invoke-FolderStep -Transport $tr -Setup $keys -Owners @{ 'KeytabBackup' = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' }
+        Assert-True ([string]$r.Error).Contains("$(Join-Path $r.Dir 'KeytabBackup') (owner ") "${tr}: TrustedInstaller is not accepted: $($r.Error)"
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3), both transports: an entry of its own for another account, on the folder or anything in it, is refused before anything is changed; an inherited one is not, and the lock removes it' {
+    foreach ($tr in $script:Transports) {
+        $r = Invoke-FolderStep -Transport $tr -Rules @(@{ Sid = 'S-1-5-21-1-2-3-1005'; Type = 'Allow' })
+        Assert-Equal $r.Error (Get-FolderStepError $r ($script:Others + "$($r.Dir) (entry for S-1-5-21-1-2-3-1005). $script:Advice")) "${tr}: an entry on the folder: the error"
+        Assert-Equal ($r.Events -join ' | ') '' "${tr}: an entry on the folder: icacls run, or a copy made"
+        # a file someone put there, which a run-as task then gave to Administrators: its entry is left
+        $planted = { param($d, $o) $p = Join-Rel $d 'TrustedCerts/rogue.pem'; $null = New-Item -ItemType Directory -Path (Split-Path -Parent $p) -Force; Set-Content -LiteralPath $p -Value 'x' }
+        $r = Invoke-FolderStep -Transport $tr -Setup $planted -Explicit @{ 'TrustedCerts/rogue.pem' = @{ Protected = $false; Rules = @(@{ Sid = $script:User1; Type = 'Allow' }, @{ Sid = 'S-1-5-21-1-2-3-1006'; Type = 'Deny' }) } }
+        Assert-Equal $r.Error (Get-FolderStepError $r ($script:Others + "$(Join-Rel $r.Dir 'TrustedCerts/rogue.pem') (entry for $script:User1, entry for S-1-5-21-1-2-3-1006). $script:Advice")) "${tr}: entries on a file Administrators own: the error"
+        Assert-Equal ($r.Events -join ' | ') '' "${tr}: entries on a file Administrators own: icacls run, or a copy made"
+        Assert-True ($r.Error.Contains('Nothing was copied.')) "${tr}: says nothing was copied"
+        # Administrators and SYSTEM may have entries of their own (KeytabBackup has), and so may the run-as account
+        $r = Invoke-FolderStep -Transport $tr -Setup { param($d, $o) $null = New-Item -ItemType Directory -Path (Join-Path $d 'KeytabBackup') -Force } -Explicit @{ 'KeytabBackup' = @{ Protected = $true; Rules = @(@{ Sid = 'S-1-5-32-544'; Type = 'Allow' }, @{ Sid = 'S-1-5-18'; Type = 'Allow' }, @{ Sid = 'S-1-5-21-1-2-3-1002'; Type = 'Allow' }) } } -RunAsSid 'S-1-5-21-1-2-3-1002'
+        Assert-Equal $r.Error '' "${tr}: entries of Administrators, SYSTEM and the run-as account: an error"
+        # entries the folder only inherits (from C:\ProgramData: a folder an older WinRM run made) are no reason to refuse
+        $inh = @(@{ Sid = 'S-1-5-32-545'; Type = 'Allow'; Inherited = $true }, @{ Sid = 'S-1-3-0'; Type = 'Allow'; Inherited = $true }, @{ Sid = 'S-1-5-32-544'; Type = 'Allow'; Inherited = $true })
+        $r = Invoke-FolderStep -Transport $tr -Rules $inh -Setup { param($d, $o) $null = New-Item -ItemType Directory -Path (Join-Path $d 'Logs') -Force }
+        Assert-Equal $r.Error '' "${tr}: inherited entries: an error"
+        Assert-Equal ((Get-FolderStepIcacls $r | Select-Object -First 3) -join ' | ') ("icacls $($r.Dir) $script:LockCall | icacls $($r.Dir) /setowner *S-1-5-32-544 /T /C /L /Q | icacls $($r.Dir)\* /reset /T /C /L /Q") "${tr}: inherited entries: the lock alone removes them"
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3), both transports: after the lock, every other entry on the folder and any deny entry of Administrators or SYSTEM is removed, and the lock checked before the reset' {
+    foreach ($tr in $script:Transports) {
+        $ra = 'S-1-5-21-1-2-3-1002'
+        $rules = @(@{ Sid = 'S-1-5-32-545'; Type = 'Allow'; Inherited = $true }, @{ Sid = $ra; Type = 'Allow' }, @{ Sid = 'S-1-5-18'; Type = 'Deny' })
+        $r = Invoke-FolderStep -Transport $tr -Rules $rules -RunAsSid $ra
+        $d = $r.Dir
+        Assert-Equal $r.Error '' "${tr}: an error"
+        Assert-Equal ((Get-FolderStepIcacls $r | Select-Object -First 5) -join ' | ') ("icacls $d $script:LockCall | icacls $d /remove *$ra /L /Q | icacls $d /remove:d *S-1-5-18 /L /Q | icacls $d /setowner *S-1-5-32-544 /T /C /L /Q | icacls $d\* /reset /T /C /L /Q") "${tr}: the steps, in order"
+        Assert-Equal (Get-FolderStepCopies $r).Count 2 "${tr}: the copies"
+        $r = Invoke-FolderStep -Transport $tr -Rules $rules -RunAsSid $ra -IcaclsExit @{ '/remove:d' = 5 }
+        Assert-Equal $r.Error (Get-FolderStepError $r 'not locked to Administrators and SYSTEM: the entry for S-1-5-18 could not be removed (icacls exit 5)') "${tr}: a removal failing: the error"
+        Assert-True (-not ($r.Events -match '/setowner|/reset') -and (Get-FolderStepCopies $r).Count -eq 0 -and $r.Subs -eq '') "${tr}: a removal failing: went on: $($r.Events -join ' | '); $($r.Subs)"
+        foreach ($c in @(@('/remove', "Allow entry for $ra"), @('/remove:d', 'Deny entry for S-1-5-18'), @('/setowner', 'owner S-1-5-18'), @('/inheritance:r', 'inheritance on'))) {
+            $rs = if ($c[0] -eq '/inheritance:r') { @(@{ Sid = 'S-1-5-18'; Type = 'Deny' }) } else { $rules }
+            $r = Invoke-FolderStep -Transport $tr -Owners @{ '' = 'S-1-5-18' } -Rules $rs -RunAsSid $ra -IcaclsNoEffect $c[0]
+            Assert-Equal $r.Error (Get-FolderStepError $r "not locked to Administrators and SYSTEM: the check after the lock found $($c[1])") "${tr}: icacls $($c[0]) changing nothing: the error"
+            Assert-True (-not ($r.Events -match '/reset') -and (Get-FolderStepCopies $r).Count -eq 0) "${tr}: icacls $($c[0]) changing nothing: reset or copied: $($r.Events -join ' | ')"
+        }
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3), both transports: what appears between the first walk and the lock is refused by the walk right after the lock, before anything is given to Administrators, and is refused again by the next run' {
+    foreach ($tr in $script:Transports) {
+        # a folder already there, as an earlier run left it: KeytabBackup made by a user during the lock
+        $old = { param($d, $o) foreach ($s in 'Logs', 'TrustedCerts', 'Java4shellPatch') { $null = New-Item -ItemType Directory -Path (Join-Path $d $s) -Force } }
+        $plant = @{ '/inheritance:r' = { param($d, $o, $m) $p = Join-Path $d 'KeytabBackup'; $null = New-Item -ItemType Directory -Path $p; $m.Owner[$p] = 'S-1-5-21-1-2-3-1001' } }
+        $r = Invoke-FolderStep -Transport $tr -Setup $old -OnIcacls $plant
+        $k = Join-Path $r.Dir 'KeytabBackup'
+        Assert-Equal $r.Error (Get-FolderStepError $r "items this run did not make appeared in it while it was being locked: $k. $script:Advice") "${tr}: KeytabBackup made during the lock: the error"
+        Assert-Equal ((Get-FolderStepIcacls $r) -join ' | ') "icacls $($r.Dir) $script:LockCall" "${tr}: KeytabBackup made during the lock: given to Administrators or reset"
+        Assert-Equal $r.OwnersAfter[$k] $script:User1 "${tr}: KeytabBackup made during the lock: its owner"
+        Assert-Equal (Get-FolderStepCopies $r).Count 0 "${tr}: KeytabBackup made during the lock: copied anyway"
+        # the next run, on the folder as that run left it
+        $r = Invoke-FolderStep -Transport $tr -Setup { param($d, $o) foreach ($s in 'Logs', 'TrustedCerts', 'Java4shellPatch', 'KeytabBackup') { $null = New-Item -ItemType Directory -Path (Join-Path $d $s) -Force } } -Owners @{ 'KeytabBackup' = $script:User1 }
+        Assert-Equal $r.Error (Get-FolderStepError $r ($script:Others + "$(Join-Path $r.Dir 'KeytabBackup') (owner $script:User1). $script:Advice")) "${tr}: the next run: the error"
+        Assert-Equal ($r.Events -join ' | ') '' "${tr}: the next run: icacls run, or a copy made"
+        # a certificate in TrustedCerts, and Logs in a folder this step made
+        $r = Invoke-FolderStep -Transport $tr -Setup $old -OnIcacls @{ '/inheritance:r' = { param($d, $o, $m) $p = Join-Rel $d 'TrustedCerts/rogue.pem'; Set-Content -LiteralPath $p -Value 'x'; $m.Owner[$p] = 'S-1-5-21-1-2-3-1001' } }
+        Assert-Equal $r.Error (Get-FolderStepError $r "items this run did not make appeared in it while it was being locked: $(Join-Rel $r.Dir 'TrustedCerts/rogue.pem'). $script:Advice") "${tr}: a certificate put in TrustedCerts during the lock: the error"
+        Assert-True (-not ($r.Events -match '/setowner|/reset') -and (Get-FolderStepCopies $r).Count -eq 0) "${tr}: a certificate put in TrustedCerts during the lock: went on: $($r.Events -join ' | ')"
+        $r = Invoke-FolderStep -Transport $tr -OnIcacls @{ '/inheritance:r' = { param($d, $o, $m) $p = Join-Path $d 'Logs'; $null = New-Item -ItemType Directory -Path $p; $m.Owner[$p] = 'S-1-5-21-1-2-3-1001' } }
+        Assert-Equal $r.Error (Get-FolderStepError $r "items this run did not make appeared in it while it was being locked: $(Join-Path $r.Dir 'Logs'). $script:Advice") "${tr}: Logs made in a new folder during the lock: the error"
+        Assert-Equal $r.Subs 'Logs' "${tr}: Logs made in a new folder during the lock: the other subfolders made"
+        Assert-True (-not ($r.Events -match '/setowner|/reset')) "${tr}: Logs made in a new folder during the lock: went on: $($r.Events -join ' | ')"
+        $r = Invoke-FolderStep -Transport $tr -AfterMake { param($d, $o) Set-Content -LiteralPath (Join-Path $d 'early.txt') -Value 'x' }
+        Assert-Equal $r.Error (Get-FolderStepError $r "items this run did not make appeared in it while it was being locked: $(Join-Path $r.Dir 'early.txt'). $script:Advice") "${tr}: a file put in the new folder before the first walk: the error"
+        Assert-Equal ((Get-FolderStepIcacls $r) -join ' | ') "icacls $($r.Dir) $script:LockCall" "${tr}: a file put in the new folder before the first walk: went on after the lock"
+        # an entry put on an item already there, between the first walk and the lock
+        $r = Invoke-FolderStep -Transport $tr -Setup $old -OnIcacls @{ '/inheritance:r' = { param($d, $o, $m) $m.Explicit[(Join-Path $d 'Logs')] = @{ Protected = $false; Rules = @(@{ Sid = 'S-1-5-21-1-2-3-1006'; Type = 'Allow' }) } } }
+        Assert-Equal $r.Error (Get-FolderStepError $r ($script:Others + "$(Join-Path $r.Dir 'Logs') (entry for S-1-5-21-1-2-3-1006). $script:Advice")) "${tr}: an entry put on Logs during the lock: the error"
+        Assert-True (-not ($r.Events -match '/setowner|/reset')) "${tr}: an entry put on Logs during the lock: went on: $($r.Events -join ' | ')"
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3), both transports: after the reset, an item that was not there and that the step did not make, an item not owned by Administrators, or one with entries of its own, is refused' {
+    foreach ($tr in $script:Transports) {
+        $plant = @{ '/setowner' = { param($d, $o) Set-Content -LiteralPath (Join-Rel $d 'TrustedCerts/rogue.pem') -Value 'x' } }
+        foreach ($there in $false, $true) {
+            $setup = if ($there) { { param($d, $o) $null = New-Item -ItemType Directory -Path (Join-Path $d 'TrustedCerts') -Force; Set-Content -LiteralPath (Join-Rel $d 'TrustedCerts/a.pem') -Value 'x' } } else { $null }
+            $r = Invoke-FolderStep -Transport $tr -Setup $setup -OnIcacls $plant
+            Assert-Equal $r.Error (Get-FolderStepError $r "items this run did not make appeared in it while it was being locked: $(Join-Rel $r.Dir 'TrustedCerts/rogue.pem'). $script:Advice") "${tr}: a certificate put in TrustedCerts after the walk (folder already there: $there): the error"
+            Assert-Equal (Get-FolderStepCopies $r).Count 0 "${tr}: a certificate put in TrustedCerts after the walk (folder already there: $there): copied anyway"
+        }
+        $old = { param($d, $o) $null = New-Item -ItemType Directory -Path (Join-Path $d 'Logs') -Force; Set-Content -LiteralPath (Join-Rel $d 'Logs/old.log') -Value 'x' }
+        $r = Invoke-FolderStep -Transport $tr -Setup $old -OnIcacls @{ '/reset' = { param($d, $o, $m) $m.Owner[(Join-Rel $d 'Logs/old.log')] = 'S-1-5-21-1-2-3-1001' } }
+        Assert-Equal $r.Error (Get-FolderStepError $r "not locked to Administrators and SYSTEM: the check after the reset found $(Join-Rel $r.Dir 'Logs/old.log') (owner $script:User1)") "${tr}: a file made again by another account after it was given to Administrators: the error"
+        Assert-Equal (Get-FolderStepCopies $r).Count 0 "${tr}: a file made again: copied anyway"
+        $entries = @{ 'Logs' = @{ Protected = $true; Rules = @(@{ Sid = 'S-1-5-32-544'; Type = 'Allow' }, @{ Sid = 'S-1-5-18'; Type = 'Allow' }) } }
+        $r = Invoke-FolderStep -Transport $tr -Setup $old -Explicit $entries -IcaclsNoEffect '/reset'
+        Assert-Equal $r.Error (Get-FolderStepError $r "not locked to Administrators and SYSTEM: the check after the reset found $(Join-Path $r.Dir 'Logs') (entries of its own)") "${tr}: a reset that changed nothing: the error"
+        Assert-Equal (Get-FolderStepCopies $r).Count 0 "${tr}: a reset that changed nothing: copied anyway"
+        $r = Invoke-FolderStep -Transport $tr -Setup $old -Explicit $entries
+        Assert-Equal $r.Error '' "${tr}: entries of its own, removed by the reset: an error"
+    }
+}
+Invoke-TestCase 'staging folder (1.5.3): SSH sends the helper''s Protect-StageFolder on standard input as one block with no blank line, and resets what scp copied, in the tool''s own folder only' {
+    $r = Invoke-FolderStep -Transport SSH
+    Assert-True ($r.Sent.StartsWith("& {`nfunction Protect-StageFolder {") -and $r.Sent.EndsWith("`n'STAGE_FOLDER: ' + (Protect-StageFolder -Path '$($r.Dir)' -RunAs '')`n}")) "the text sent: $($r.Sent.Substring(0, 60)) ... $($r.Sent.Substring($r.Sent.Length - 120))"
+    Assert-True (-not ($r.Sent -split "`n" | Where-Object { -not $_.Trim() -or $_.Trim().StartsWith('#') })) 'a blank or comment line is sent'
+    $tk = $null; $pe = $null; $null = [System.Management.Automation.Language.Parser]::ParseInput($r.Sent, [ref]$tk, [ref]$pe)
+    Assert-Equal @($pe).Count 0 'the text sent does not parse'
+    $fn = $hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Protect-StageFolder' }, $true)
+    $want = (@($fn.Extent.Text -split "`r?`n" | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') }) -join "`n")
+    Assert-True ($r.Sent.Contains($want)) 'the text sent is not the helper''s function'
+    Assert-Equal @($r.Sent.ToCharArray() | Where-Object { [int]$_ -gt 127 }).Count 0 'non-ASCII characters sent'
+    $r = Invoke-FolderStep -Transport SSH -RunAsSid 'S-1-5-21-1-2-3-1002'
+    Assert-True ($r.Sent.Contains("-RunAs 'EXAMPLE\svc-access')")) 'the run-as account is not passed'
+    # the copies are reset to the folder's lock once made; another name is left as it is
+    $r = Invoke-FolderStep -Transport SSH
+    Assert-Equal ($r.Events | Select-Object -Last 1) "icacls $($r.Dir)\* /reset /T /C /L /Q" 'the copies are not reset last'
+    $r = Invoke-FolderStep -Transport SSH -Leaf 'OtherStage'
+    Assert-True (-not ($r.Events -match '/reset')) "another name: reset: $($r.Events -join ' | ')"
+    # a reset that fails stops the run, with icacls's exit code
+    $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'
+    function Invoke-SshPs { param($Conn, [string]$ScriptText) $script:ResetSent = $ScriptText; [pscustomobject]@{ ExitCode = 0; Lines = @('icacls exit 5'); Errors = @(); TimedOut = $false } }
+    $e = $null; try { Reset-StagedCopy @{ Host = 'connector1.example.local' } } catch { $e = $_.Exception.Message }
+    Assert-Equal $e "signed in to connector1.example.local over SSH, but could not reset what was copied to C:\ProgramData\AccessConnectorUpdate to the folder's lock: icacls exit 5" 'a failing reset of the copies'
+    Assert-True ($script:ResetSent.Contains("& icacls.exe 'C:\ProgramData\AccessConnectorUpdate\*' /reset /T /C /L /Q")) "the reset sent: $script:ResetSent"
+}
+Invoke-TestCase 'staging folder (1.5.3): one function for every path; it is ASCII and uses nothing Windows PowerShell 5.1 lacks; the helper runs it before a run-as task or -Schedule writes anything' {
+    $fn = $hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Protect-StageFolder' }, $true)
+    Assert-True ($null -ne $fn) 'Protect-StageFolder is not in the helper'
+    $new = @($fn.FindAll({ param($n) $n.GetType().Name -in 'TernaryExpressionAst', 'PipelineChainAst' -or ($n -is [System.Management.Automation.Language.BinaryExpressionAst] -and "$($n.Operator)" -in 'QuestionQuestion', 'QuestionQuestionEquals') -or ($n -is [System.Management.Automation.Language.AssignmentStatementAst] -and "$($n.Operator)" -eq 'QuestionQuestionEquals') -or (($n -is [System.Management.Automation.Language.MemberExpressionAst] -or $n -is [System.Management.Automation.Language.IndexExpressionAst]) -and $n.NullConditional) }, $true))
+    Assert-Equal $new.Count 0 'PowerShell 7-only constructs'
+    Assert-Equal @($fn.Extent.Text.ToCharArray() | Where-Object { [int]$_ -gt 127 }).Count 0 'non-ASCII characters'
+    Assert-Equal @($fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $n.StringConstantType -eq 'DoubleQuotedHereString' -or ($n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and "$($n.StringConstantType)" -like '*HereString') }, $true)).Count 0 'a here-string (its lines would be changed on the way)'
+    # it calls nothing of the helper's own
+    $own = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Name })
+    $inner = @($fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+    $calls = @($fn.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -and $own -contains $_ -and $inner -notcontains $_ })
+    Assert-Equal ($calls -join ',') '' 'functions of the helper it calls'
+    # both folder steps run it before their first copy, and the old lock is gone from the orchestrator
+    foreach ($s in @(@('Send-PayloadSsh', 'Copy-ScpTo'), @('Send-PayloadWinRM', 'Copy-Item'))) {
+        $f = $oast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $s[0] }, $true)
+        $c = @($f.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+        $g = @($c | Where-Object { $_.GetCommandName() -eq 'Get-StageFolderScript' } | Select-Object -First 1)
+        $cp = @($c | Where-Object { $_.GetCommandName() -eq $s[1] } | Select-Object -First 1)
+        Assert-True ($g.Count -and $cp.Count -and $g[0].Extent.StartOffset -lt $cp[0].Extent.StartOffset) "$($s[0]): Get-StageFolderScript is not called before $($s[1])"
+    }
+    Assert-True (-not $orchText.Contains("/inheritance:r /grant:r")) 'the orchestrator still has a lock of its own'
+    # the helper: the run-as task and -Schedule lock with it, before the secrets file and the task, and -Schedule before the password
+    $c = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+    $locks = @($c | Where-Object { $_.GetCommandName() -eq 'Protect-StageFolder' })
+    Assert-Equal $locks.Count 2 'the helper''s calls of Protect-StageFolder'
+    Assert-True (-not @($c | Where-Object { $_.GetCommandName() -eq 'icacls.exe' -and $_.Extent.Text -match '\$here\b' }).Count) 'the helper still runs icacls on the folder itself'
+    $first = { param([string]$Name, [string]$Like) @($c | Where-Object { $_.GetCommandName() -eq $Name -and $_.Extent.Text -like $Like } | Sort-Object { $_.Extent.StartOffset } | Select-Object -First 1) }
+    $runAsLock = $locks[0]; $schedLock = $locks[1]
+    Assert-True ($runAsLock.Extent.Text -like '*-RunAs $RunAsUser*' -and $schedLock.Extent.Text -like '*-RunAs $acct*') "the run-as accounts passed: $($runAsLock.Extent.Text) / $($schedLock.Extent.Text)"
+    $rs = & $first 'Set-Content' '*$sfPath*'; $rg = & $first 'Register-ScheduledTask' '*'
+    Assert-True ($rs.Count -and $rg.Count -and $runAsLock.Extent.StartOffset -lt $rs[0].Extent.StartOffset -and $runAsLock.Extent.StartOffset -lt $rg[0].Extent.StartOffset) 'the run-as task: not locked before secrets or the task'
+    $sch = $hast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$Schedule' }, $true)
+    Assert-True ($sch -and $schedLock.Extent.StartOffset -gt $sch.Extent.StartOffset -and $schedLock.Extent.EndOffset -lt $sch.Extent.EndOffset) '-Schedule: not locked in its block'
+    $acctCheck = $sch.Extent.Text.IndexOf('$why = Get-ScheduleAccountProblem -Account $acct'); $pw = $sch.Extent.Text.IndexOf('Read-UiSecret'); $at = $schedLock.Extent.StartOffset - $sch.Extent.StartOffset
+    Assert-True ($acctCheck -gt 0 -and $acctCheck -lt $at -and $at -lt $pw) '-Schedule: not locked after the account check and before the password'
+    Assert-True ($helperText.Contains("if (`$step -eq 'lock') { `$what = `"Could not lock the staging folder `$here to Administrators and SYSTEM`" }") -and $helperText.Contains("if (`$step -eq 'lock') { `$done = ' Nothing was written and no task was registered.' }")) '-Schedule: the lock step has no message of its own'
+    # a helper without the function is named, not run
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('acstage_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $tmp
+    $keep = $script:Here; $keepText = $script:StageFolderText
+    try {
+        Set-Content -LiteralPath (Join-Path $tmp 'Invoke-ConnectorUpgradeLocal.ps1') -Value 'function Other { }'
+        $script:Here = $tmp; $script:StageFolderText = $null; $e = $null
+        try { $null = Get-StageFolderScript } catch { $e = $_.Exception.Message }
+        Assert-Equal $e "Protect-StageFolder was not found in $(Join-Path $tmp 'Invoke-ConnectorUpgradeLocal.ps1'): use the two FleetDeploy scripts of one release together" 'a helper without the function'
+    } finally { $script:Here = $keep; $script:StageFolderText = $keepText; Remove-Item -LiteralPath $tmp -Recurse -Force }
+}
 Invoke-TestCase 'SSH sign-in check: made by an upgrade or dry run over SSH and the two repair modes, and by no other mode' {
     $want = [ordered]@{ SSH = $true; WinRM = $false; Stage = $false; Verify = $false; RepairKeytab = $true; RepairCertificate = $true; Discover = $false }
     $modeParam = @($oast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Mode' })[0]
@@ -417,7 +800,7 @@ Invoke-TestCase 'helper, -Schedule (by the syntax tree, #11): secrets.dat has ma
     Assert-True ($bakRm.Count -eq 1 -and $bakRm[0].Extent.StartOffset -gt $reg[0].Extent.StartOffset) 'the earlier secrets.dat is not deleted only after the new task is registered'
     Assert-True ($catch -match 'Move-Item -LiteralPath \$bakPath -Destination \$sfPath') 'the earlier secrets.dat is not put back when this run fails'
     $steps = @($body.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$step' }, $true) | ForEach-Object { $_.Right.Extent.Text })
-    Assert-Equal ($steps -join ',') "'check','protect','write','register'" 'the steps, in order'
+    Assert-Equal ($steps -join ',') "'check','lock','check','protect','write','register'" 'the steps, in order (1.5.3: the folder locked after the account check, before the password)'
     # the reader: a Machine-scope file is read with Unprotect-MachineText, and deleted before it is decrypted
     $rd = $helperText.IndexOf('$sf = Get-Content -Raw -LiteralPath $SecretsFile | ConvertFrom-Json')
     $rm = $helperText.IndexOf('Remove-Item -LiteralPath $SecretsFile -Force', [Math]::Max($rd, 0))
@@ -614,6 +997,8 @@ Invoke-TestCase 'WinRM payload: TrustedCerts on the connector is emptied before 
         $script:StagingRoot = Join-Path $w 'share'; $script:Here = Join-Path $script:StagingRoot 'FleetDeploy'
         $script:FleetData = @{ InstallScript = 'Silent Install/Install-AccessConnector.ps1'; JavaPatchDir = $null }; $script:HashCache = @{}
         foreach ($f in 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1','Silent Install/Install-AccessConnector.ps1','Installers/inst.exe','Configs/t1.json','TrustedCerts/B/new-ca.pem','TrustedCerts/B/issuing.crt','TrustedCerts/B/notes.txt') { $null = New-Item -ItemType File -Force -Path (Join-Path $script:StagingRoot $f) }
+        # the staging folder step comes from the helper beside the script: the real one
+        Microsoft.PowerShell.Management\Copy-Item -LiteralPath $helper -Destination (Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1') -Force; $keepText = $script:StageFolderText; $script:StageFolderText = $null
         $RemoteStageDir = Join-Path $w 'connector'; $SkipJavaPatch = $false
         $tc = Join-Path $RemoteStageDir 'TrustedCerts'; $null = New-Item -ItemType Directory -Force -Path $tc
         foreach ($f in 'retired-ca.pem','group-a.cer','new-ca.pem','old.txt') { Set-Content -LiteralPath (Join-Path $tc $f) -Value 'old' }
@@ -642,7 +1027,7 @@ Invoke-TestCase 'WinRM payload: TrustedCerts on the connector is emptied before 
         Assert-Equal $msg "could not empty $RemoteStageDir\TrustedCerts on connector1.example.local: 1 file(s) left there" 'error when a file is left'
         Assert-Equal (& $names) 'locked.pem' 'TrustedCerts after the emptying failed (no certificate copied)'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $RemoteStageDir 'job.json'))) 'job.json was copied after the emptying failed'
-    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+    } finally { $script:StageFolderText = $keepText; Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # ================================================================ the real script (not on Windows)
@@ -663,8 +1048,14 @@ $remote = Join-Path $base 'remote'
 $results = Join-Path $base 'results'
 # The ssh stand-in. FAKE_SSH_FAIL_HOST / FAKE_SSH_FAIL_TEXT: for that host, write the text on
 # standard error and exit 255, as ssh does when it cannot connect or sign in. FAKE_SSH_PS_ERROR:
-# answer every -EncodedCommand script with that text in a Windows PowerShell 5.1 CLIXML error
-# record and exit 1, as a connector does when the script fails there.
+# answer every -EncodedCommand script, and the staging folder step, with that text in a Windows
+# PowerShell 5.1 CLIXML error record and exit 1, as a connector does when the script fails there.
+# The staging folder step comes on standard input (it holds Protect-StageFolder): it is kept in
+# ssh-stdin.log and runs with C: as the host's folder and a stand-in Get-Acl (pwsh has Get-Acl on
+# Windows only): every item owned by FAKE_ACL_OWNER (Administrators when unset), the folder
+# itself locked to Administrators and SYSTEM, everything below it inheriting that. The stand-in
+# icacls.exe logs its calls in icacls-calls.log and changes nothing. Other standard input (the
+# discovery script) runs as before.
 $fakeSsh = @'
 #!/bin/sh
 echo "$*" >> '__SSHLOG__'
@@ -681,7 +1072,21 @@ case "$last" in
       exit 1
     fi
     root='__REMOTE__'/"$target"; mkdir -p "$root"
-    ENC="${last#powershell -NoProfile -EncodedCommand }" FAKE_ROOT="$root" exec pwsh -NoLogo -NoProfile -NonInteractive -Command '$null = New-PSDrive -Name C -PSProvider FileSystem -Root $env:FAKE_ROOT; Set-Location C:\; Invoke-Expression ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($env:ENC)))' ;;
+    ENC="${last#powershell -NoProfile -EncodedCommand }" FAKE_ROOT="$root" exec pwsh -NoLogo -NoProfile -NonInteractive -Command '. ''__FAKEACL__''; $null = New-PSDrive -Name C -PSProvider FileSystem -Root $env:FAKE_ROOT; Set-Location C:\; Invoke-Expression ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($env:ENC)))' ;;
+  "powershell -NoProfile -NonInteractive -Command -")
+    in="$(mktemp)"; cat > "$in"
+    if grep -q 'Protect-StageFolder' "$in"; then
+      cat "$in" >> '__STDINLOG__'
+      if [ -n "${FAKE_SSH_PS_ERROR:-}" ]; then
+        rm -f "$in"
+        printf '#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">%s_x000D__x000A_</S><S S="Error">At line:1 char:60_x000D__x000A_</S></Objs>\r\n' "$FAKE_SSH_PS_ERROR" >&2
+        exit 1
+      fi
+      root='__REMOTE__'/"$target"; mkdir -p "$root"
+      { printf '%s\n' ". '__FAKEACL__'; \$null = New-PSDrive -Name C -PSProvider FileSystem -Root '$root'; Set-Location C:\\"; cat "$in"; } | pwsh -NoLogo -NoProfile -NonInteractive -Command -
+      rc=$?; rm -f "$in"; exit $rc
+    fi
+    pwsh -NoProfile -NonInteractive -Command - < "$in"; rc=$?; rm -f "$in"; exit $rc ;;
   *"Invoke-ConnectorUpgradeLocal.ps1 -VerifyOnly"*)
     printf 'output of the helper\r\n'
     if [ -f '__RESULTS__'/"$target.json" ]; then printf 'RESULT_JSON:'; cat '__RESULTS__'/"$target.json"; printf '\r\n'; fi
@@ -706,10 +1111,22 @@ case "$dest" in
 esac
 exit 0
 '@
-$sub = { param([string]$Text) $Text.Replace('__SSHLOG__', $sshLog).Replace('__SCPLOG__', $scpLog).Replace('__REMOTE__', $remote).Replace('__RESULTS__', $results).Replace("`r`n", "`n") }
+$stdinLog = Join-Path $base 'ssh-stdin.log'
+$aclLog = Join-Path $base 'icacls-calls.log'
+$fakeAcl = Join-Path $base 'fakebin/fake-acl.ps1'
+[IO.File]::WriteAllText($fakeAcl, @'
+function Get-Acl { param([string]$LiteralPath)
+    $top = (@($LiteralPath -split '[\\/]' | Where-Object { $_ })[-1] -eq 'AccessConnectorUpdate')
+    $o = [pscustomobject]@{ Owner = $(if ($env:FAKE_ACL_OWNER) { $env:FAKE_ACL_OWNER } else { 'S-1-5-32-544' }); AreAccessRulesProtected = $top; Inherited = (-not $top) }
+    $o | Add-Member -MemberType ScriptMethod -Name GetOwner -Value { param($Type) [pscustomobject]@{ Value = $this.Owner } }
+    $o | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value { param($Explicit, $Inherited, $Type)
+        if (($this.Inherited -and $Inherited) -or (-not $this.Inherited -and $Explicit)) { foreach ($s in 'S-1-5-32-544', 'S-1-5-18') { [pscustomobject]@{ IdentityReference = [pscustomobject]@{ Value = $s }; AccessControlType = 'Allow'; IsInherited = $this.Inherited } } } }
+    $o }
+'@)
+$sub = { param([string]$Text) $Text.Replace('__SSHLOG__', $sshLog).Replace('__SCPLOG__', $scpLog).Replace('__REMOTE__', $remote).Replace('__RESULTS__', $results).Replace('__STDINLOG__', $stdinLog).Replace('__FAKEACL__', $fakeAcl).Replace('__ACLLOG__', $aclLog).Replace("`r`n", "`n") }
 [IO.File]::WriteAllText((Join-Path $base 'fakebin/ssh'), (& $sub $fakeSsh))
 [IO.File]::WriteAllText((Join-Path $base 'fakebin/scp'), (& $sub $fakeScp))
-[IO.File]::WriteAllText((Join-Path $base 'fakebin/icacls.exe'), "#!/bin/sh`nexit 0`n")
+[IO.File]::WriteAllText((Join-Path $base 'fakebin/icacls.exe'), (& $sub "#!/bin/sh`necho `"`$*`" >> '__ACLLOG__'`nexit 0`n"))
 foreach ($f in 'ssh','scp','icacls.exe') { & chmod +x (Join-Path $base "fakebin/$f") }
 $env:PATH = (Join-Path $base 'fakebin') + [IO.Path]::PathSeparator + $env:PATH
 $env:NO_COLOR = '1'
@@ -728,14 +1145,14 @@ function Invoke-Tool { param([string[]]$ToolArgs, [string]$Cwd = $fd, [switch]$N
         return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($t -replace '\s*\n\s*', ' ') }
     } finally { Pop-Location } }
 function Clear-Fleet { Get-ChildItem -LiteralPath $fd -File | Where-Object { $_.Name -like 'fleet*' } | Remove-Item -Force }
-function Clear-Calls { foreach ($f in $sshLog, $scpLog) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } } }
+function Clear-Calls { foreach ($f in $sshLog, $scpLog, $stdinLog, $aclLog) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } } }
 function Get-Calls { param([string]$Log) if (Test-Path -LiteralPath $Log) { @(Get-Content -LiteralPath $Log) } else { @() } }
 function Get-SentScript { param([string]$Call)
     # the script an ssh call sent with -EncodedCommand, or $null
     if ($Call -match '-EncodedCommand (\S+)$') { return [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1])) }
     return $null }
 function Set-FakeSsh { param([hashtable]$Vars)
-    foreach ($k in 'FAKE_SSH_FAIL_HOST','FAKE_SSH_FAIL_TEXT','FAKE_SSH_PS_ERROR') { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'FAKE_SSH_FAIL_HOST','FAKE_SSH_FAIL_TEXT','FAKE_SSH_PS_ERROR','FAKE_ACL_OWNER') { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
     foreach ($k in $Vars.Keys) { Set-Item -LiteralPath "Env:$k" -Value $Vars[$k] } }
 function New-VerifyResult { param([string]$HostName, [string[]]$Services, [string]$Stopped = '', [int]$Keytab = 412, [switch]$SelfSigned, [int]$Java = 4, [int]$Flag = 4)
     # a canned -VerifyOnly result, shaped like the helper's, for the stand-in ssh to return
@@ -987,7 +1404,7 @@ Invoke-TestCase 'Stage: signed in, but the folder could not be made: the connect
     Set-FakeSsh @{ FAKE_SSH_PS_ERROR = "New-Item : Access to the path 'C:\ProgramData\AccessConnectorUpdate' is denied." }; Clear-Calls
     try { $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector3.example.local') } finally { Set-FakeSsh @{} }
     Assert-True ($r.Code -eq 1) "exit $($r.Code): $($r.Text)"
-    Assert-True ($r.Text -match "signed in to connector3\.example\.local over SSH, but could not create C:\\ProgramData\\AccessConnectorUpdate: New-Item : Access to the path 'C:\\ProgramData\\AccessConnectorUpdate' is denied\.") "message: $($r.Text)"
+    Assert-True ($r.Text -match "signed in to connector3\.example\.local over SSH, but could not prepare C:\\ProgramData\\AccessConnectorUpdate: New-Item : Access to the path 'C:\\ProgramData\\AccessConnectorUpdate' is denied\. Nothing was copied\.") "message: $($r.Text)"
     Assert-True ($r.Text -notmatch 'At line:1 char:60') 'a position line is shown'
     Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'scp was called'
 }
@@ -1004,9 +1421,34 @@ Invoke-TestCase 'Stage: the folder script answers ok only when the folders are t
         Set-FakeSsh @{}; Clear-Calls
         $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector3.example.local')
         Assert-True ($r.Code -eq 1) "exit $($r.Code): $($r.Text)"
-        Assert-True ($r.Text -match 'signed in to connector3\.example\.local over SSH, but could not create C:\\ProgramData\\AccessConnectorUpdate: (.* / )?not made: C:\\ProgramData\\AccessConnectorUpdate, ') "message: $($r.Text)"
+        Assert-True ($r.Text -match 'signed in to connector3\.example\.local over SSH, but could not prepare C:\\ProgramData\\AccessConnectorUpdate: not made: C:\\ProgramData\\AccessConnectorUpdate\. Nothing was copied\.') "message: $($r.Text)"
         Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'it went on to copy files'
     } finally { Remove-Item -LiteralPath $pd -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'Stage (1.5.3): the folder step goes on standard input; a folder another account owns is refused with nothing changed or copied; otherwise locked, and the copies reset' {
+    if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
+    foreach ($f in 'Installers/Access-Connector-Installer.exe','Configs/tenant2-es-config.json','TrustedCerts/ca.pem') { if (-not (Test-Path -LiteralPath (Join-Path $base $f))) { $null = New-Item -ItemType File -Force -Path (Join-Path $base $f) } }
+    $dir = 'C:\ProgramData\AccessConnectorUpdate'
+    Set-FakeSsh @{ FAKE_ACL_OWNER = 'S-1-5-21-1000-2000-3000-1105' }; Clear-Calls
+    try { $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local') } finally { Set-FakeSsh @{} }
+    Assert-True ($r.Code -eq 1) "another owner: exit $($r.Code): $($r.Text)"
+    $want = "connector4.example.local: signed in to connector4.example.local over SSH, but could not prepare ${dir}: items in it are owned by, or have entries of their own for, an account other than Administrators, SYSTEM, the signed-in account or the run-as account: "
+    Assert-True ($r.Text.Contains($want) -and $r.Text.Contains('(owner S-1-5-21-1000-2000-3000-1105)') -and $r.Text.Contains('and stage again: the tool then makes the folder anew and locks it. Nothing was copied.')) "another owner: message: $($r.Text)"
+    Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'another owner: scp was called'
+    Assert-True (-not (Test-Path -LiteralPath $aclLog)) "another owner: icacls was run: $(Get-Content -Raw -LiteralPath $aclLog -ErrorAction SilentlyContinue)"
+    $calls = @(Get-Calls $sshLog)
+    Assert-True ($calls.Count -eq 1 -and $calls[0].EndsWith('powershell -NoProfile -NonInteractive -Command -')) "another owner: ssh calls: $($calls -join ' | ')"
+    # the same connector, every item owned by Administrators
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local')
+    Assert-True ($r.Code -eq 0 -and $r.Text.Contains("connector4.example.local: staged in $dir")) "Administrators: exit $($r.Code): $($r.Text)"
+    $ic = @(Get-Content -LiteralPath $aclLog)
+    $lock = "$dir /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F /L /Q"
+    Assert-Equal ($ic -join ' | ') "$lock | $dir /setowner *S-1-5-32-544 /T /C /L /Q | $dir\* /reset /T /C /L /Q | $dir\* /reset /T /C /L /Q" 'Administrators: the icacls calls (the lock, then the copies reset)'
+    $calls = @(Get-Calls $sshLog)
+    Assert-True ($calls[0].EndsWith('powershell -NoProfile -NonInteractive -Command -') -and (Get-SentScript $calls[-1]).Contains("& icacls.exe '$dir\*' /reset /T /C /L /Q")) "Administrators: ssh calls: first $($calls[0]); last $(Get-SentScript $calls[-1])"
+    $sent = Get-Content -Raw -LiteralPath $stdinLog
+    Assert-True ($sent.StartsWith("`$ProgressPreference='SilentlyContinue'`n& {`nfunction Protect-StageFolder {") -and $sent.TrimEnd().EndsWith("'STAGE_FOLDER: ' + (Protect-StageFolder -Path '$dir' -RunAs '')`n}")) "Administrators: what went on standard input: $($sent.Substring(0, 80))"
 }
 Invoke-TestCase '-RemoteStageDir (1.5.3): a space, a quote, no drive or a dot folder stops before any connector is contacted, in every mode that uses it' {
     if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
@@ -1041,8 +1483,10 @@ Invoke-TestCase '-RemoteStageDir (1.5.3): a plain folder of another name is used
     Assert-True ($r.Text.Contains($note)) "no note: $($r.Text)"
     Assert-True ($r.Text.Contains('connector4.example.local: staged in C:\Stage-2.x_test ') -and $r.Text.Contains('C:\Stage-2.x_test\Run-Upgrade.cmd') -and $r.Text.Contains('-File C:\Stage-2.x_test\Invoke-ConnectorUpgradeLocal.ps1 -Prompt')) "folder not named as given: $($r.Text)"
     Assert-True (-not $r.Text.Contains('Stage-2.x_test\\')) 'the trailing backslash was kept'
-    $mk = Get-SentScript @(Get-Calls $sshLog)[0]
-    Assert-True ($mk.Contains("`$dirs='C:\Stage-2.x_test','C:\Stage-2.x_test\Logs',") -and $mk.Contains("if((Split-Path -Leaf 'C:\Stage-2.x_test') -eq 'AccessConnectorUpdate')")) "folder script: $mk"
+    Assert-True (@(Get-Calls $sshLog)[0].EndsWith('powershell -NoProfile -NonInteractive -Command -')) "the folder step is not the first ssh call, on standard input: $(@(Get-Calls $sshLog)[0])"
+    $mk = Get-Content -Raw -LiteralPath $stdinLog
+    Assert-True ($mk.Contains("'STAGE_FOLDER: ' + (Protect-StageFolder -Path 'C:\Stage-2.x_test' -RunAs '')")) "folder script: $mk"
+    Assert-True (-not (Test-Path -LiteralPath $aclLog)) "icacls was run on a folder of another name: $(Get-Content -Raw -LiteralPath $aclLog -ErrorAction SilentlyContinue)"
     $stage = Join-Path $remote 'connector4.example.local/Stage-2.x_test'
     foreach ($f in 'Invoke-ConnectorUpgradeLocal.ps1','job.json','Run-Upgrade.cmd','Logs') { Assert-True (Test-Path -LiteralPath (Join-Path $stage $f)) "not staged: $f" }
     # Verify starts the helper from the same folder
@@ -1058,9 +1502,9 @@ Invoke-TestCase '-RemoteStageDir (1.5.3): a plain folder of another name is used
     Assert-True ($r.Code -eq 0) "default: exit $($r.Code): $($r.Text)"
     Assert-True ($r.Text -notmatch '\[note\] -RemoteStageDir') "default: a note: $($r.Text)"
     Assert-True ($r.Text.Contains('connector4.example.local: staged in C:\ProgramData\AccessConnectorUpdate ')) "default: $($r.Text)"
-    # WinRM mode does not lock the folder when it makes it, so no note there (here it then stops: WinRM needs Windows)
+    # WinRM mode locks only a folder of that name too (since 1.5.3), so the same note there (here it then stops: WinRM needs Windows)
     $r = Invoke-Tool @('-Mode', 'WinRM', '-Tenant', 'TENANT2', '-RemoteStageDir', 'C:\Stage-2.x_test') -NoInput
-    Assert-True ($r.Code -eq 1 -and $r.Text -match '-Mode WinRM needs Windows' -and $r.Text -notmatch '\[note\] -RemoteStageDir') "WinRM: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Code -eq 1 -and $r.Text -match '-Mode WinRM needs Windows' -and $r.Text.Contains($note)) "WinRM: exit $($r.Code): $($r.Text)"
     # Discover ignores the switch and does not check it
     $r = Invoke-Tool @('-Mode', 'Discover', '-Connector', 'connector1.example.local', '-RemoteStageDir', 'D:\Access Connector Update', '-ExportCsv', (Join-Path $base 'sheets/stagedir-discover.csv'))
     Assert-True ($r.Code -eq 0) "Discover: exit $($r.Code): $($r.Text)"

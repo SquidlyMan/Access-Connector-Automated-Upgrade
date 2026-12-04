@@ -39,7 +39,7 @@ Copied to `C:\ProgramData\AccessConnectorUpdate` on the connector (changeable wi
 | `job.json` | What to install: file names, services, service account name, syslog, install folder, FIPS mode, ports, proxy host, port, user and direct hosts, flags. No passwords. |
 | `Run-Upgrade.cmd` | Lets you run the same job by hand on the connector |
 
-In the SSH modes (including Stage and Verify) the folder is locked when it is created, so that only Administrators and SYSTEM can read or change it, because the scripts in it run with high privilege. Only a folder named `AccessConnectorUpdate` is locked: a `-RemoteStageDir` with another last name keeps the permissions it inherits, and the run says so in a `[note]` before it starts. `-RemoteStageDir` must be a full path on the connector's own drive with folder names of letters, digits, dot, dash and underscore only, because the SSH command that starts the helper names it without quotes.
+Before anything is copied, the folder is made and locked so that only Administrators and SYSTEM can read or change it, because the scripts in it run with high privilege and the vendor's install log in `Logs` holds the passwords until the helper cleans it. Since 1.5.3 this is one step over SSH (including Stage and Verify) and over WinRM alike: the helper's `Protect-StageFolder`, which the orchestrator reads from the helper and sends to the connector (over SSH on standard input, since it is too long for a command line). It fails closed, each step only when the one before it worked, and nothing is copied to that connector unless all of them did: the folder is made when it is missing; it is refused when it is a link (junction or symbolic link) or holds one, whatever its name; then, for a folder named `AccessConnectorUpdate` only, it is refused, before anything is changed, when anything in it is owned by, or has an entry of its own for, an account other than Administrators, SYSTEM, the account the run signed in with or the group's run-as account (such an account could undo the lock afterwards, and may have changed the files); entries an item only inherits are no reason. Then the folder is locked and every other entry on it removed; it is walked again at once, refusing a link, an item that was not there at the first walk, or one that now fails that check; the missing subfolders are made; the folder and everything in it is given to Administrators and the folder checked; everything below it is reset to take only the folder's lock; and it is walked a last time, refusing a link, an item that was not there before and that the step did not make, an item not owned by Administrators, or one with entries of its own. Over SSH, what scp copied is reset to the folder's lock once more after the copies. Up to 1.5.2 WinRM mode did not lock the folder, and the SSH step locked the folder itself only, without checking the result (Security). Only a folder named `AccessConnectorUpdate` is locked: a `-RemoteStageDir` with another last name keeps the permissions it inherits, and the run says so in a `[note]` before it starts. `-RemoteStageDir` must be a full path on the connector's own drive with folder names of letters, digits, dot, dash and underscore only, because the SSH command that starts the helper names it without quotes.
 
 ### On the connector
 
@@ -84,10 +84,11 @@ The vendor's Kerberos set-up script (`setupKerberos.ps1`) creates or resets an A
 
 A scheduled task with a stored password is a full sign-in. So for Kerberos Auth tenants the helper:
 
-1. writes the passwords for the task into a file protected with Windows machine-scope data protection, readable by Administrators and SYSTEM only;
-2. registers a one-time task named `AccessConnectorUpgrade-RunAs` under the domain admin account;
-3. starts it and relays its console output as it is written;
-4. the task deletes the secrets file as soon as it has read it, and deletes itself (and with it the stored account password) when the work ends, even if your connection drops.
+1. checks and locks the staging folder again with the same step as staging (`Protect-StageFolder`; since 1.5.3, before which it gave the folder to Administrators and locked the folder itself only), and stops if it is refused;
+2. writes the passwords for the task into a file protected with Windows machine-scope data protection, readable by Administrators and SYSTEM only;
+3. registers a one-time task named `AccessConnectorUpgrade-RunAs` under the domain admin account;
+4. starts it and relays its console output as it is written;
+5. the task deletes the secrets file as soon as it has read it, and deletes itself (and with it the stored account password) when the work ends, even if your connection drops.
 
 If the account name or password is wrong, the task fails to start and nothing is changed.
 
@@ -97,9 +98,10 @@ After `-Mode Stage`, the helper's `-Prompt -Schedule "<time>"` registers a one-t
 
 1. after the passwords for the job are typed, it checks the time (not passed on the server's clock) and that no task of that name is running, before it asks for the account and before anything is written;
 2. it asks for the account the job runs as (or takes `-RunAsUser`) and refuses one the job cannot use: a built-in service account always, and for a job with Kerberos Auth any local account, since the keytab step needs a domain admin. The signed-in account is offered at Enter only when it would pass;
-3. it asks that account's Windows password (unless `-RunAsPassword` is given), then checks the time and the running task again;
-4. it encrypts the passwords for the job with machine-scope data protection, as the run-as task does, moves aside a `secrets.dat` left by an earlier `-Schedule` (whose task may still be pending), creates `secrets.dat` empty, limits it to Administrators and SYSTEM, and only then writes it;
-5. it registers the task under that account with highest privileges, replacing an earlier `AccessConnectorUpgrade` task that has not run yet, with a trigger that expires 12 hours after the start time and is then deleted by Task Scheduler. Only then is the earlier `secrets.dat` deleted.
+3. since 1.5.3, it checks and locks the staging folder (`AccessConnectorUpdate` only) with the same step as staging, accepting what that account owns, and stops with `Could not lock the staging folder ...` and no task registered when it is refused;
+4. it asks that account's Windows password (unless `-RunAsPassword` is given), then checks the time and the running task again;
+5. it encrypts the passwords for the job with machine-scope data protection, as the run-as task does, moves aside a `secrets.dat` left by an earlier `-Schedule` (whose task may still be pending), creates `secrets.dat` empty, limits it to Administrators and SYSTEM, and only then writes it;
+6. it registers the task under that account with highest privileges, replacing an earlier `AccessConnectorUpgrade` task that has not run yet, with a trigger that expires 12 hours after the start time and is then deleted by Task Scheduler. Only then is the earlier `secrets.dat` deleted.
 
 At the set time the job reads `secrets.dat`, deletes it, then decrypts the passwords, runs the upgrade with no standard input, and deletes the task (and with it the stored Windows password) when the run ends. A step that fails removes the `secrets.dat` it wrote, puts back the earlier one it moved aside (so an earlier task still pending runs as booked), and names the step. In 1.5.1 the task always ran as the signed-in account and the passwords were encrypted for that user, which a session signed in by key cannot do; a `secrets.dat` in that form is still read.
 
@@ -162,7 +164,7 @@ A connector that cannot be reached is listed on screen and still gets a row, wit
 | `...\KeytabBackup\` | Copies of keytabs taken before an install or repair |
 | `...\CertBackup\change_<stamp>\` | Copy of the Kerberos Auth configuration taken before each certificate change |
 
-The folder is readable by Administrators and SYSTEM only. Nothing in it is removed automatically.
+The folder is readable by Administrators and SYSTEM only, checked by every run that stages into it (since 1.5.3; up to 1.5.2 over SSH only when its lock worked, which that step did not check, and over WinRM not at all). Nothing in it is removed automatically.
 
 `-Mode Discover` writes nothing on a connector. (Windows still records the SSH sign-in, as it does any other.)
 
