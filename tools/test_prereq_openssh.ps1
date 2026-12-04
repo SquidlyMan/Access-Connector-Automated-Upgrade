@@ -758,11 +758,90 @@ Check 'Assert-SshFolder, folder as sshd makes it: carries on' ($null -eq $global
 $global:FakeAcl = New-FakeAcl $u1 (@((Rule $u1 $F)) + $fromProgramData)
 try { Assert-SshFolder 'precheck' 'Nothing was changed.' } catch { if ("$_" -ne 'STOPPED') { throw } }
 $msg = [string]$global:Stop.Message
-Check 'Assert-SshFolder, folder made by a standard user: the run stops, saying why and what to do' ($global:Stop.Stage -eq 'precheck' -and $msg.StartsWith($script:SshDir + ' is not safe to use: owned by ' + $u1) -and $msg -match 'administrators_authorized_keys' -and $msg -match 'Check every file in it' -and $msg -match '-Help \(NOTES\)' -and $msg.EndsWith('Nothing was changed.')) $msg
+Check 'Assert-SshFolder, folder made by a standard user: the run stops, saying why and what to do' ($global:Stop.Stage -eq 'precheck' -and $msg.StartsWith($script:SshDir + ' is not safe to use: owned by ' + $u1) -and $msg -match 'administrators_authorized_keys' -and $msg -match 'add its own key or turn password sign-in back on' -and $msg -match 'remove the links in it first, check every file in it' -and $msg -match '-Help \(NOTES\)' -and $msg.EndsWith('Nothing was changed.')) $msg
 $defLog = Join-Path (Join-Path $script:SshDir 'logs') 'Install-OpenSSHServer-errors.log'
 $out = (Test-LogReady $defLog $true 6>&1 | Out-String)
 Check 'no default log is written into a folder that is not safe to use, and the run says so once' ($out -match 'False' -and $out -match 'No log is written in' -and -not (Test-Path -LiteralPath (Join-Path $script:SshDir 'logs')) -and ((Test-LogReady $defLog $true 6>&1 | Out-String) -notmatch 'No log is written')) $out
 Check 'a log named on the command line is still written' ((Test-LogReady (Join-Path $work 'named-errors.log') $false) -eq $true)
+# The folder is checked before each default log entry, also on a stop before the precheck (bad
+# arguments, no capability, no -Source), when nothing has found it unsafe yet. An administrator's
+# run, so without that check the logs folder would be made, or written into when it is there.
+$savedIsAdmin = $script:IsAdmin; $script:IsAdmin = $true
+$script:SshDirOpen = ''; $script:LogWarned = $false
+$global:FakeAcl = New-FakeAcl $u1 (@((Rule $u1 $F)) + $fromProgramData)
+$out = (Test-LogReady $defLog $true 6>&1 | Out-String)
+Check 'default log, folder not checked yet and not safe to use: no logs folder made, the reason kept' ($out -match 'False' -and $out -match 'No log is written in' -and $script:SshDirOpen -match "^owned by $u1" -and -not (Test-Path -LiteralPath (Join-Path $script:SshDir 'logs'))) $out
+$logsDir = Join-Path $script:SshDir 'logs'
+$null = [System.IO.Directory]::CreateDirectory($logsDir)
+$script:SshDirOpen = ''; $script:LogWarned = $false; $script:AuditWritten = $false
+$script:ErrorPath = $defLog; $script:ErrorDefault = $true
+$script:AuditPath = Join-Path $logsDir 'Install-OpenSSHServer-audit.log'; $script:AuditDefault = $true
+$null = (Write-ErrorEntry '-DefaultShell Bash: use None, WindowsPowerShell or PowerShell7. Nothing was changed.' 'args' 6>&1 | Out-String)
+$null = (Write-AuditEntry 'FAILED' 'args' 6>&1 | Out-String)
+$written = @(Get-ChildItem -LiteralPath $logsDir -Force)
+Check 'a stop at args, folder not safe to use and its logs folder there: no error or audit line written' ($written.Count -eq 0 -and $script:SshDirOpen) (($written | ForEach-Object { $_.Name }) -join ',')
+$script:SshDirOpen = ''; $script:LogWarned = $false; $script:AuditWritten = $false
+$global:FakeAcl = New-FakeAcl $ba $sshdOwn
+$null = (Write-ErrorEntry 'example problem' 'args' 6>&1 | Out-String)
+$null = (Write-AuditEntry 'FAILED' 'args' 6>&1 | Out-String)
+Check 'a stop at args, folder as sshd makes it: the error and audit lines written in its logs folder' ((Test-Path -LiteralPath $defLog) -and (Test-Path -LiteralPath $script:AuditPath) -and -not $script:SshDirOpen)
+[System.IO.Directory]::Delete($logsDir, $true)
+$script:ErrorPath = $null; $script:AuditPath = $null; $script:ErrorDefault = $false; $script:AuditDefault = $false; $script:AuditWritten = $false
+# Initialize-SshFolder itself (elsewhere the suite uses a stand-in): a folder it makes gets sshd's
+# permissions and Administrators as its owner, then is checked; one that is already there is
+# checked too, because another account may have made it after the last Assert-SshFolder.
+$fnInit = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Initialize-SshFolder' }, $true))[0]
+. ([scriptblock]::Create(($fnInit.Extent.Text -replace '^function Initialize-SshFolder', 'function Initialize-SshFolderReal')))
+$savedInit = ${function:Initialize-SshFolder}; $savedNative = ${function:Invoke-Native}
+# the real New-Item (the default-shell cases above left a stand-in that makes nothing)
+$savedNewItem = ${function:New-Item}; if ($savedNewItem) { Remove-Item function:New-Item }
+Set-Item -Path function:Initialize-SshFolder -Value ${function:Initialize-SshFolderReal}
+$global:Native = New-Object System.Collections.Generic.List[string]; $global:NativeFail = ''; $global:NativePlant = $false
+function Invoke-Native { param([string]$FilePath, [string[]]$Arguments)
+    $line = (Split-Path -Leaf $FilePath) + ' ' + ($Arguments -join ' '); $global:Native.Add($line)
+    if ($global:NativePlant) { $global:NativePlant = $false; [System.IO.File]::WriteAllText((Join-Path $script:SshDir 'administrators_authorized_keys'), 'planted') }
+    $code = 0; if ($global:NativeFail -and $line -match $global:NativeFail) { $code = 5 }
+    [pscustomobject]@{ ExitCode = $code; Output = @('Access is denied.') } }
+$fresh = Join-Path $work 'ProgramData-ssh-new'; $script:SshDir = $fresh
+$script:SshDirOpen = ''; $global:Stop = $null; $global:FakeAcl = New-FakeAcl $ba $sshdOwn; $n0 = $global:AclRead
+Initialize-SshFolder
+Check 'Initialize-SshFolder, no folder: made with sshd''s permissions, Administrators made its owner, then checked' ((Test-Path -LiteralPath $fresh) -and $global:Native.Count -eq 2 -and $global:Native[0] -eq "icacls.exe $fresh /inheritance:r /grant *S-1-5-18:(OI)(CI)F /grant *S-1-5-32-544:(OI)(CI)F /grant *S-1-5-11:(OI)(CI)RX" -and $global:Native[1] -eq "icacls.exe $fresh /setowner *S-1-5-32-544" -and $global:AclRead -eq $n0 + 1 -and $null -eq $global:Stop -and -not $script:SshDirOpen) ($global:Native -join ' | ')
+$global:Native.Clear(); $n0 = $global:AclRead
+Initialize-SshFolder
+Check 'Initialize-SshFolder, folder there and safe: left as it is, checked again' ($global:Native.Count -eq 0 -and $global:AclRead -eq $n0 + 1 -and $null -eq $global:Stop) ($global:Native -join ' | ')
+$global:FakeAcl = New-FakeAcl $u1 (@((Rule $u1 $F)) + $fromProgramData)
+try { Initialize-SshFolder } catch { if ("$_" -ne 'STOPPED') { throw } }
+$msg = [string]$global:Stop.Message
+Check 'Initialize-SshFolder, folder made by another account since the last check: the run stops, nothing written' ($global:Stop.Stage -eq 'folder' -and $msg.StartsWith($fresh + ' is not safe to use: owned by ' + $u1) -and $msg.EndsWith('Nothing was written into it.') -and $script:SshDirOpen -match "^owned by $u1" -and $global:Native.Count -eq 0) $msg
+$global:Stop = $null; $script:SshDirOpen = ''
+$err = ''; try { Initialize-SshFolder -NoStop } catch { $err = "$_" }
+Check 'Initialize-SshFolder -NoStop (for a log), folder not safe to use: throws, does not stop the run' ($err -eq ($fresh + ' is not safe to use: owned by ' + $u1 + ', open to changes by ' + $u1 + ', open to changes by ' + $users + '.') -and $null -eq $global:Stop -and $script:SshDirOpen) $err
+[System.IO.Directory]::Delete($fresh, $true); $global:Native.Clear(); $script:SshDirOpen = ''; $global:Stop = $null
+$global:FakeAcl = New-FakeAcl $ba $sshdOwn; $global:NativePlant = $true
+try { Initialize-SshFolder } catch { if ("$_" -ne 'STOPPED') { throw } }
+Check 'Initialize-SshFolder, a file put in the folder before its permissions were set: the run stops' ($global:Stop.Stage -eq 'folder' -and [string]$global:Stop.Message -match ' is not safe to use: something was put in it while this run made it\. ') ([string]$global:Stop.Message)
+[System.IO.Directory]::Delete($fresh, $true); $global:Native.Clear(); $script:SshDirOpen = ''; $global:Stop = $null; $global:NativeFail = '/setowner'
+$err = ''; try { Initialize-SshFolder } catch { $err = "$_" }
+Check 'Initialize-SshFolder, the owner cannot be set: an error naming why, the folder not used' ($err -match '^icacls could not make Administrators the owner of ' -and $null -eq $global:Stop) $err
+$global:NativeFail = ''
+$ni = @($fnInit.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'New-Item' }, $true))
+Check 'Initialize-SshFolder makes the folder without -Force, so one made meanwhile is not taken over' ($ni.Count -eq 1 -and @($ni[0].CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Force' }).Count -eq 0) (($ni | ForEach-Object { $_.Extent.Text }) -join ' | ')
+[System.IO.Directory]::Delete($fresh, $true); $global:Native.Clear(); $script:SshDirOpen = ''; $script:LogWarned = $false
+$freshLog = Join-Path (Join-Path $fresh 'logs') 'Install-OpenSSHServer-errors.log'
+$ok = Test-LogReady $freshLog $true
+Check 'default log with no folder yet: the folder made as sshd makes it, then its logs folder' ($ok -eq $true -and (Test-Path -LiteralPath (Join-Path $fresh 'logs')) -and @($global:Native | Where-Object { $_ -match '/setowner' }).Count -eq 1) ($global:Native -join ' | ')
+Set-Item -Path function:Initialize-SshFolder -Value $savedInit; Set-Item -Path function:Invoke-Native -Value $savedNative
+if ($savedNewItem) { Set-Item -Path function:New-Item -Value $savedNewItem }
+$script:IsAdmin = $savedIsAdmin; $script:SshDir = $real
+# -Help (NOTES, Folder): the repair removes the links in the folder before takeown /R and
+# icacls /T could follow one, resets the files in it as well as the folder, needs no answer
+# letter of one Windows language (/D Y), and says why the run stops
+$helpText = (Show-Help 6>&1 | Out-String)
+$iLinks = $helpText.IndexOf('dir C:\ProgramData\ssh /AL /S'); $iTake = $helpText.IndexOf('takeown /F C:\ProgramData\ssh /A /R')
+$iGrant = $helpText.IndexOf('icacls C:\ProgramData\ssh /inheritance:r'); $iReset = $helpText.IndexOf('icacls C:\ProgramData\ssh\* /reset /T /C')
+Check 'help: the repair lists and removes links first, then takeown, the folder''s permissions, the files reset' ($iLinks -gt 0 -and $iTake -gt $iLinks -and $iGrant -gt $iTake -and $iReset -gt $iGrant -and $helpText -notmatch '/D Y') "links=$iLinks takeown=$iTake grant=$iGrant reset=$iReset"
+$helpFlat = $helpText -replace '\s+', ' '
+Check 'help: why the run stops at such a folder (an account that can write there can add its key or turn password sign-in on)' ($helpFlat -match 'can add its own key there, or turn password sign-in back on' -and $helpFlat -match 'older OpenSSH install' -and $helpFlat -match 'made by hand with mkdir' -and $helpFlat -match 'copied or restored from another computer')
 $script:SshDirOpen = ''; $script:LogWarned = $false
 Set-Item -Path function:Stop-Run -Value $savedStopRun
 Remove-Item function:Get-Acl; $script:SshDir = $savedSshDir

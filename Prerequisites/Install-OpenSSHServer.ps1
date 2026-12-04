@@ -255,7 +255,7 @@ function Show-Help {
     Write-UiSection 'IT DOES NOT LOCK YOU OUT'
     Write-UiText 'Password sign-in is turned off only when all of these hold: administrators_authorized_keys holds at least one key that sshd reads from the file as it is on disk; only Administrators and SYSTEM can reach the file; sshd_config points administrators at that file (the Match Group administrators block Windows installs does); and nothing in sshd_config that applies to administrators turns key sign-in off for them (PubkeyAuthentication no) or asks them for more than a key (AuthenticationMethods). Otherwise it stays as it is and the summary says why. This script never turns password sign-in on in an sshd_config that had it off. When sshd does not start with the new sshd_config (step 6), or does not come back after the restart (step 8), the sshd_config that was there before the run is put back as it was; when there was none, nothing is put back. The one exception is a server without sshd_config_default: sshd made the file at its first start, with password sign-in on, and a restart that fails puts that file back.'
     Write-UiText 'Bad input stops the run before anything is changed: a key line whose data does not decode, a key line with text in front of the key that sshd would not read as options, an -AllowFrom value that is not an address or a CIDR network, or a run inside an SSH session that comes from outside -AllowFrom. Put the admin machine inside -AllowFrom as well, or the Access Connector tool is shut out too.'
-    Write-UiText 'So does a C:\ProgramData\ssh that is already there and is not safe to use: one owned by an account other than SYSTEM, Administrators or TrustedInstaller, one that another account may change, or a link to another place. It is checked again right after the install. sshd reads sshd_config and administrators_authorized_keys from that folder, and every user may make folders in C:\ProgramData, so a standard user can make it before OpenSSH Server first starts. The run does not put such a folder right, because files in it may already have been put there or changed; nothing is written into it, no log either. See NOTES.'
+    Write-UiText 'So does a C:\ProgramData\ssh that is already there and is not safe to use: one owned by an account other than SYSTEM, Administrators or TrustedInstaller, one that another account may change, or a link to another place. It is checked again right after the install, and each time the script is about to write into it. Why: sshd trusts administrators_authorized_keys and sshd_config in that folder, so an account that can write there can add its own key or turn password sign-in back on. The script writes no key, setting or log into a folder it cannot trust, and does not put the folder right by itself, because files in it may already have been put there or changed. NOTES (Folder) says where such a folder comes from and how to put it right.'
     Write-UiSection 'PARAMETERS'
     Write-UiParam '-PublicKey <lines>' 'Position 0. One or more public key lines as in a .pub file: ssh-ed25519, ecdsa-sha2-nistp256/384/521 or ssh-rsa, optionally with authorized_keys options in front that sshd accepts, such as from="10.0.0.0/24" or no-pty. Each one sshd does not yet read from administrators_authorized_keys is added. Keys run together in one value with spaces between them are read one by one, or refused when it is unclear where one ends. Text that holds a private key is refused and never shown.'
     Write-UiParam '-AllowFrom <networks>' 'Position 1. Addresses or CIDR networks (10.0.0.0/24, 10.0.0.5, fd00::/64) that may reach TCP 22; separate several with commas. The OpenSSH-Server-In-TCP rules are changed to allow only these. Default: no firewall rule is added, enabled or changed.'
@@ -266,8 +266,8 @@ function Show-Help {
     Write-UiParam '-DefaultShell <name>' 'None (default): leave the OpenSSH default shell as it is; when that is PowerShell 7, a warning says what that means for upgrades (see NOTES). WindowsPowerShell or PowerShell7: SSH sessions start in that shell. The Access Connector tool needs neither. Read NOTES before choosing PowerShell7.'
     Write-UiParam '-Banner' 'Show a warning before sign-in: this server''s name, role and domain, AUTHORIZED ACCESS ONLY, and that sessions are monitored and logged. Written to C:\ProgramData\ssh\banner.txt.'
     Write-UiParam '-LoginAlert' 'Write a Warning event to the Application log for each SSH sign-in (source SSHLoginAlert, event 1000), so your event collection can raise an alert. Done by a scheduled task, SSH-Login-Alert, that runs as SYSTEM on each sshd event.'
-    Write-UiParam '-AuditLog <path>' 'Append-only audit log, one line per run. File or folder. Default: C:\ProgramData\ssh\logs\ on the server.'
-    Write-UiParam '-ErrorLog <path>' 'Error log, appended. File or folder. Default: the same folder as the audit log.'
+    Write-UiParam '-AuditLog <path>' 'Append-only audit log, one line per run. File or folder. Default: C:\ProgramData\ssh\logs\ on the server, except when C:\ProgramData\ssh is not safe to use (NOTES, Folder): then only a log named here is written.'
+    Write-UiParam '-ErrorLog <path>' 'Error log, appended. File or folder. Default: the same folder as the audit log, with the same exception.'
     Write-UiParam '-WhatIf' 'Check everything and show what would change; change nothing. -Confirm asks before each change instead.'
     Write-UiParam '-Help' 'Show this help.'
     Write-UiSection 'EXAMPLES'
@@ -304,21 +304,35 @@ function Show-Help {
     Write-Host ''
     Write-UiCaption '# PowerShell 7 as the default SSH shell (read NOTES first)'
     Write-UiCmd '.\Install-OpenSSHServer.ps1 -DefaultShell PowerShell7'
+    Write-Host ''
+    Write-UiCaption '# Exit code 1 and no log in C:\ProgramData\ssh\logs (under Group Policy,'
+    Write-UiCaption '# say): see why, change nothing, keep the log elsewhere'
+    Write-UiCmd '.\Install-OpenSSHServer.ps1 -WhatIf -AuditLog C:\Logs\ -ErrorLog C:\Logs\'
     Write-UiSection 'OUTPUT'
     Write-UiText 'A line for each check and change, then a summary. Exit code 0 when every step succeeded (with -WhatIf: every check passed), otherwise 1.'
     Write-UiText 'Exit codes do not come back through Invoke-Command, so in a remote session the script also returns one object: Computer, Result (SUCCESS, WHATIF or FAILED), OpenSSH, Service, HostKeys, KeysAdded, KeysInFile, KeyFileAccess, Firewall, PasswordSignIn, DefaultShell, Banner, LoginAlert, Restarted, HostKey, HostPublicKey, Problems and Warnings. Invoke-Command adds PSComputerName.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog): one appended key=value line per run, on every exit path: who ran it, how (local, ssh or remote), what changed and the outcome. Error log (-ErrorLog): one line per problem. Both default to C:\ProgramData\ssh\logs\ on the server.'
+    Write-UiText 'When C:\ProgramData\ssh is not safe to use (NOTES, Folder), nothing is written there, whatever stops the run: whoever can change that folder could send the lines to another file, such as a system file. The run says so once, and keeps only logs named with -AuditLog and -ErrorLog. Under Group Policy such a run leaves exit code 1 and no log: run it by hand with -WhatIf to see why (EXAMPLES).'
     Write-UiText 'This script takes no password. Keys are shown and logged by fingerprint and comment, never in full; a long comment is cut short. Text that holds a private key, given as a key or as -AllowFrom, is refused without being shown or logged, and an -AllowFrom value that could be key data is not shown either.'
     Write-UiSection 'NOTES'
     Write-UiText ('Default shell. ' + $script:Pwsh7Note)
     Write-UiText 'Accounts. administrators_authorized_keys serves every member of the local Administrators group, which is what the Access Connector tool signs in with. For other accounts OpenSSH reads .ssh\authorized_keys in that user''s profile; this script does not write that file.'
     Write-UiText 'Group Policy. When Group Policy manages a firewall profile and ignores local rules, the rule changed here has no effect on that profile; set the limit in that policy. The script says so when it sees this. With -AllowFrom the run then fails, because the limit is not in force; without it, that is a warning.'
-    Write-UiText 'Folder. sshd makes C:\ProgramData\ssh owned by Administrators, with full control for SYSTEM and Administrators, read for Authenticated Users, and nothing inherited. When the run stops because the folder is not safe to use, check every file in it first: the account that could change it may have put sshd_config or administrators_authorized_keys there, or changed them. If OpenSSH Server has never been set up on this computer, delete the folder instead. Then, elevated, give the folder and each file in it to Administrators and set the folder''s permissions as sshd does:'
-    Write-UiCmd 'takeown /F C:\ProgramData\ssh /A /R /D Y'
-    Write-UiCmd 'icacls C:\ProgramData\ssh /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" `'
+    Write-UiText 'Folder. Why the run stops at a C:\ProgramData\ssh it cannot trust: sshd trusts two files in that folder, administrators_authorized_keys (the keys that may sign in as any administrator) and sshd_config (whether a password is accepted, among others). An account that can write in the folder can add its own key there, or turn password sign-in back on, and sshd obeys at its next start. A key file that account put there would even be kept by this script and limited to Administrators and SYSTEM, which is what makes sshd trust its keys. So the script writes no key, setting or log into such a folder, and does not put it right by itself: whether the files already in it can be trusted is for an administrator to judge.'
+    Write-UiText 'sshd makes the folder owned by Administrators, with full control for SYSTEM and Administrators, read for Authenticated Users, and nothing inherited. The run stops when an account other than SYSTEM, Administrators or TrustedInstaller owns the folder, when an entry gives another account more than read and execute, or when the folder is a link (a junction or symbolic link). Such a folder can be left by an older OpenSSH install or an earlier set-up script, made by hand with mkdir (it then inherits from C:\ProgramData, where Users may add files), made by a standard user before OpenSSH Server first started (every user may make folders in C:\ProgramData), or copied or restored from another computer or a backup with its permissions.'
+    Write-UiText 'Putting it right, in an elevated Command Prompt (cmd.exe: in PowerShell, dir, rmdir and del are other commands), at the console or over WinRM, not over SSH: from step 4 until step 5, sshd refuses the key file and the host keys.'
+    Write-UiItem '1.' 'Remove the links in the folder first, so that the commands of steps 3 and 4 cannot follow one to another place. List them; remove the first one listed with rmdir (shown as <JUNCTION> or <SYMLINKD>) or del (<SYMLINK>), which removes the link, not what it points to; list again, until none is left. The second command removes a link named logs. When C:\ProgramData\ssh is itself the link (the run said so), rmdir C:\ProgramData\ssh removes it: then run this script again, and skip the other steps.'
+    Write-UiCmd 'dir C:\ProgramData\ssh /AL /S'
+    Write-UiCmd 'rmdir C:\ProgramData\ssh\logs'
+    Write-UiItem '2.' 'Check every file in it: administrators_authorized_keys must hold only keys you gave out, and sshd_config only settings you made. If OpenSSH Server has never been set up on this computer, delete the folder instead (rmdir /S C:\ProgramData\ssh), run this script again, and skip the other steps.'
+    Write-UiItem '3.' 'Give the folder and everything in it to Administrators. takeown asks before it takes a sub-folder it cannot list: answer yes, in the letter of the Windows language.'
+    Write-UiCmd 'takeown /F C:\ProgramData\ssh /A /R'
+    Write-UiItem '4.' 'Set the folder''s permissions as sshd does, then reset everything in it to those. The reset removes an entry another account gave itself on a file in the folder, sshd_config for one.'
+    Write-UiCmd 'icacls C:\ProgramData\ssh /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" ^'
     Write-UiCmd '    /grant "*S-1-5-32-544:(OI)(CI)F" /grant "*S-1-5-11:(OI)(CI)RX"'
-    Write-UiText 'If icacls C:\ProgramData\ssh still lists another account, remove it with icacls C:\ProgramData\ssh /remove:g <account>. Then run this script again: it checks the folder, the key file and the host keys again.'
+    Write-UiCmd 'icacls C:\ProgramData\ssh\* /reset /T /C'
+    Write-UiItem '5.' 'Run this script again at once, with the same parameters. It checks the folder again, and limits the key file and the host keys to SYSTEM and Administrators, as sshd asks of them; after step 4 they are readable by Authenticated Users, and sshd refuses them until then.'
     Write-UiText 'Login alert. It needs sshd to log to the event log, which is the default (not SyslogFacility LOCAL0). The first run of the task starts after the newest event, so earlier sign-ins are not reported. Each run reads every sshd event after the last one it saw, oldest first, so other sshd events logged after a sign-in, however many, cannot hide it.'
     Write-UiText 'Undo. Password sign-in back on: set PasswordAuthentication yes in C:\ProgramData\ssh\sshd_config, then Restart-Service sshd. Banner off: Banner none, then restart sshd. Default shell back to cmd.exe: Remove-ItemProperty HKLM:\SOFTWARE\OpenSSH -Name DefaultShell. Login alert off: Unregister-ScheduledTask -TaskName SSH-Login-Alert. OpenSSH Server off altogether: Stop-Service sshd, then Remove-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; C:\ProgramData\ssh stays, with the keys and settings, until you delete it.'
     Write-UiSection 'REQUIREMENTS'
@@ -340,17 +354,22 @@ function Resolve-LogPath { param([string]$Value, [string]$DefaultName)
     return $v }
 function Test-LogReady { param([string]$Path, $IsDefault)
     # A log named on the command line had its folder made at the start. The default folder,
-    # C:\ProgramData\ssh\logs, is made only when something is written and never under -WhatIf,
-    # and not at all when C:\ProgramData\ssh is not safe to use (Assert-SshFolder): whoever can
-    # change that folder could point logs at another place.
+    # C:\ProgramData\ssh\logs, is made only when something is written and never under -WhatIf.
+    # Nothing is written there when C:\ProgramData\ssh is not safe to use (Get-SshFolderProblem):
+    # whoever can change that folder could point logs at another place, such as a system file.
+    # The folder is checked before each default log entry, so also on a stop before the precheck
+    # (bad arguments, a missing capability or -Source) and when the folder has appeared since.
     if (-not $Path) { return $false }
+    if ([bool]$IsDefault -and -not $script:SshDirOpen -and $script:SshDir) {
+        $why = Get-SshFolderProblem
+        if ($why) { $script:SshDirOpen = $why } }
     if ([bool]$IsDefault -and $script:SshDirOpen) {
         if (-not $script:LogWarned) { $script:LogWarned = $true; Say ('No log is written in ' + (Split-Path -Parent $Path) + ', because ' + $script:SshDir + ' is not safe to use. Name other files with -AuditLog and -ErrorLog to keep a log.') 'WARN' }
         return $false }
     $dir = Split-Path -Parent $Path
     if (Test-Path -LiteralPath $dir) { return $true }
     if (-not [bool]$IsDefault -or $script:IsWhatIf -or -not $script:IsAdmin) { return $false }
-    try { Initialize-SshFolder; $null = New-Item -ItemType Directory -Path $dir -Force -WhatIf:$false -Confirm:$false; return $true }
+    try { Initialize-SshFolder -NoStop; $null = New-Item -ItemType Directory -Path $dir -Force -WhatIf:$false -Confirm:$false; return $true }
     catch {
         if (-not $script:LogWarned) { $script:LogWarned = $true; Say ('No log can be written in ' + $dir + ': ' + $_.Exception.Message) 'WARN' }
         return $false } }
@@ -480,15 +499,33 @@ function Find-OpenSshTool { param([string]$Exe)
     $dirs += (Join-Path $env:ProgramFiles 'OpenSSH')
     foreach ($d in $dirs) { if ($d) { $f = Join-Path $d $Exe; if (Test-Path -LiteralPath $f) { return $f } } }
     return $null }
-function Initialize-SshFolder {
+function Initialize-SshFolder { param([switch]$NoStop)
     # sshd makes C:\ProgramData\ssh on its first start. When this script needs it before that,
-    # it is made with the permissions sshd gives it: full control for SYSTEM and Administrators,
-    # read for Authenticated Users, nothing inherited from C:\ProgramData (where every user may
-    # create files). A folder that is already there has been checked by Assert-SshFolder.
-    if (Test-Path -LiteralPath $script:SshDir) { return }
-    $null = New-Item -ItemType Directory -Path $script:SshDir -Force -WhatIf:$false -Confirm:$false
-    $r = Invoke-Native 'icacls.exe' @($script:SshDir, '/inheritance:r', '/grant', ('*' + $script:SidSystem + ':(OI)(CI)F'), '/grant', ('*' + $script:SidAdmins + ':(OI)(CI)F'), '/grant', ('*' + $script:SidUsers + ':(OI)(CI)RX'))
-    if ($r.ExitCode -ne 0) { throw ('icacls could not set the permissions of ' + $script:SshDir + ': ' + (Join-Output $r.Output)) } }
+    # it is made as sshd makes it: owned by Administrators, full control for SYSTEM and
+    # Administrators, read for Authenticated Users, nothing inherited from C:\ProgramData (where
+    # every user may create files). The owner is set as well: where Windows gives what an
+    # administrator makes to that administrator's own account (client Windows, when UAC does not
+    # split the token, as over remoting), the folder check would otherwise stop the next run.
+    # Then the folder is checked as Assert-SshFolder checks it, also one that was already there:
+    # another account may have made it since that check, or put something in it before its
+    # permissions were set. One that is not safe to use stops the run before anything is written
+    # into it; with -NoStop (for a log) this throws instead.
+    $made = $false
+    if (-not (Test-Path -LiteralPath $script:SshDir)) {
+        # no -Force: a folder another account has made meanwhile is checked below, never reused
+        try { $null = New-Item -ItemType Directory -Path $script:SshDir -WhatIf:$false -Confirm:$false; $made = $true }
+        catch { if (-not (Test-Path -LiteralPath $script:SshDir)) { throw } }
+        if ($made) {
+            $r = Invoke-Native 'icacls.exe' @($script:SshDir, '/inheritance:r', '/grant', ('*' + $script:SidSystem + ':(OI)(CI)F'), '/grant', ('*' + $script:SidAdmins + ':(OI)(CI)F'), '/grant', ('*' + $script:SidUsers + ':(OI)(CI)RX'))
+            if ($r.ExitCode -ne 0) { throw ('icacls could not set the permissions of ' + $script:SshDir + ': ' + (Join-Output $r.Output)) }
+            $r = Invoke-Native 'icacls.exe' @($script:SshDir, '/setowner', ('*' + $script:SidAdmins))
+            if ($r.ExitCode -ne 0) { throw ('icacls could not make Administrators the owner of ' + $script:SshDir + ': ' + (Join-Output $r.Output)) } } }
+    $why = Get-SshFolderProblem
+    if (-not $why -and $made -and @(Get-ChildItem -LiteralPath $script:SshDir -Force).Count) { $why = 'something was put in it while this run made it' }
+    if (-not $why) { return }
+    $script:SshDirOpen = $why
+    if ($NoStop) { throw ($script:SshDir + ' is not safe to use: ' + $why + '.') }
+    Stop-SshFolder $why 'folder' 'Nothing was written into it.' }
 function Get-SidName { param([string]$Sid)
     if (-not $Sid) { return 'an unknown account' }
     try { return (New-Object System.Security.Principal.SecurityIdentifier($Sid)).Translate([System.Security.Principal.NTAccount]).Value } catch { return $Sid } }
@@ -563,6 +600,7 @@ function Get-FolderAclProblem { param([string]$Owner, $Rules)
 function Get-SshFolderProblem {
     # Why C:\ProgramData\ssh is not safe to use, or $null when it is not there, or when only
     # SYSTEM, Administrators and TrustedInstaller own it or can change it (Get-FolderAclProblem).
+    if (-not $script:SshDir) { return $null }
     $attr = $null
     try { $attr = [System.IO.File]::GetAttributes($script:SshDir) } catch { }
     if ($null -eq $attr) {
@@ -580,19 +618,24 @@ function Get-SshFolderProblem {
         $rules += New-Object psobject -Property @{ Sid = $ace.IdentityReference.Value; Allow = ("$($ace.AccessControlType)" -eq 'Allow'); Mask = [long][int]$ace.FileSystemRights } }
     return (Get-FolderAclProblem $owner $rules) }
 function Assert-SshFolder { param([string]$Stage, [string]$Done)
-    # sshd reads sshd_config and administrators_authorized_keys from C:\ProgramData\ssh. Every user
-    # may make folders in C:\ProgramData, so a standard user can make this one before sshd first
-    # starts, and then owns it: that user could replace those files after this run, and may already
-    # have put files there that this run would keep and trust. sshd makes the folder owned by
-    # Administrators, with full control for SYSTEM and Administrators and read for Authenticated
-    # Users. One that another account owns or may change stops the run before anything is written
-    # into it, no log included. It is not put right here: whether the files in it can be trusted is
-    # for an administrator to judge. Checked before anything is changed, and again after the
-    # install, which can take long.
+    # Why: sshd trusts administrators_authorized_keys (who may sign in as an administrator) and
+    # sshd_config (password sign-in among it) in C:\ProgramData\ssh. An account that can write
+    # there can add its own key or turn password sign-in back on, and sshd obeys at its next
+    # start; a key file it put there would even be kept and limited by this run, which makes its
+    # keys trusted. So no key or setting is written into a folder that cannot be trusted. Such a
+    # folder is not made by sshd: it can be left by an older OpenSSH install, made by hand (it then
+    # inherits from C:\ProgramData, where Users may add files), made by a standard user before
+    # OpenSSH Server first started (every user may make folders in C:\ProgramData), or copied or
+    # restored from elsewhere. sshd makes it owned by Administrators, with full control for SYSTEM
+    # and Administrators and read for Authenticated Users. One that another account owns or may
+    # change stops the run before anything is written into it, no default log included. It is not
+    # put right here: whether the files in it can be trusted is for an administrator to judge.
+    # Checked before anything is changed, and again after the install, which can take long.
     $why = Get-SshFolderProblem
-    if (-not $why) { return }
-    $script:SshDirOpen = $why
-    Stop-Run ($script:SshDir + ' is not safe to use: ' + $why + '. sshd reads sshd_config and the administrators'' keys (administrators_authorized_keys) from there, so an account that can change the folder can change who may sign in, and files in it may already have been put there or changed. Only SYSTEM and Administrators may own or change it, as when sshd makes it. Check every file in it, or delete the folder if OpenSSH Server has never been set up on this computer; then set its permissions as -Help (NOTES) shows, and run this script again. ' + $Done) $Stage }
+    if ($why) { Stop-SshFolder $why $Stage $Done } }
+function Stop-SshFolder { param([string]$Why, [string]$Stage, [string]$Done)
+    $script:SshDirOpen = $Why
+    Stop-Run ($script:SshDir + ' is not safe to use: ' + $Why + '. sshd trusts sshd_config and the administrators'' keys (administrators_authorized_keys) in that folder, so an account that can change it can add its own key or turn password sign-in back on, and files in it may already have been put there or changed. Only SYSTEM and Administrators may own or change it, as when sshd makes it. Put it right as -Help (NOTES) shows, elevated, at the console or over WinRM: remove the links in it first, check every file in it (or delete the folder if OpenSSH Server has never been set up on this computer), reset its permissions and those of the files in it, then run this script again. ' + $Done) $Stage }
 
 # ---------------------------------------------------------------- keys
 function Read-SshField { param([byte[]]$Bytes, [int]$At)
