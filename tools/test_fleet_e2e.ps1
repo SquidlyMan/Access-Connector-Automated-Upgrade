@@ -25,8 +25,8 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing')   # from the helper (pwsh parses it)
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogCheck','Write-Result')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
@@ -225,8 +225,9 @@ $script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun
         'ended' { @("[10:00:01] [INFO ] checks on $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Message = 'not started' })))) }
         default { @("[10:00:01] [INFO ] checks on $HostName", '[10:00:02] [INFO ] The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.', "[10:09:00] [OK   ] upgraded $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $ok; Message = '' })))) }
     } }
-function Invoke-RunLoop { param([hashtable]$Fail = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '')
-    # $Fail: host -> 'refused' or 'unreachable', the error New-PSSession gives for it
+function Invoke-RunLoop { param([hashtable]$Fail = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{})
+    # $Fail: host -> 'refused' or 'unreachable', the error New-PSSession gives for it. $Kept: host ->
+    # the event logs its result names (PasswordsInEventLog, -AllowPasswordsInEventLog).
     # $Task: host -> 'started' (default), 'refused' or 'ended', what the helper does there with the
     # domain admin account ($script:HelperLines)
     # $RunAsKind: '' no domain admin account (no Kerberos Auth), 'tenant' one per tenant (typed at the
@@ -259,7 +260,9 @@ function Invoke-RunLoop { param([hashtable]$Fail = @{}, [bool]$DryRun = $true, [
     if ($LoopMode -eq 'WinRM') {
         function Complete-ConnectorRun { param($H)
             if ([string]$Task[[string]$H.X.Host] -eq 'refused') { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = $script:TaskRefusedText } }
-            [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' }); Before = $null; After = $null; InstallerExit = 0; PatchExit = 0; Message = '' } }
+            $o = [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' }); Before = $null; After = $null; InstallerExit = 0; PatchExit = 0; Message = '' }
+            if ($Kept.ContainsKey([string]$H.X.Host)) { $o | Add-Member -NotePropertyName PasswordsInEventLog -NotePropertyValue @($Kept[[string]$H.X.Host]) }
+            $o }
     }
     # SSH: the ssh process, its output the helper's
     function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, $Also) }
@@ -284,7 +287,7 @@ function Invoke-RunLoop { param([hashtable]$Fail = @{}, [bool]$DryRun = $true, [
     function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) }
     . $script:RunLoop
     [pscustomobject]@{ Tried = (@($tried) -join ','); Status = (@($results | ForEach-Object { $_.Status }) -join ','); Rows = @($results); Stops = (@($said | Where-Object { $_ -like 'Stopping:*' }) -join ' | ')
-        Waited = (@($said | Where-Object { $_ -like 'Waiting until *' } | ForEach-Object { ($_ -split ' ')[2] }) -join ','); Shown = @($shown); Events = (@($events) -join ',') } }
+        Waited = (@($said | Where-Object { $_ -like 'Waiting until *' } | ForEach-Object { ($_ -split ' ')[2] }) -join ','); Shown = @($shown); Events = (@($events) -join ','); Kept = (@($passwordsKept | ForEach-Object { $_.Host + '=' + (@($_.Logs) -join '+') }) -join ',') } }
 $script:All4 = 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local'
 $script:Stop1 = 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other connectors.'
 Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops the tenant and the run, in a dry run too; a connector not reached stops only a real run' {
@@ -875,6 +878,21 @@ Invoke-TestCase 'domain admin account with -Parallel and -ParallelTenants: the h
     Assert-True ($orchText.Contains('The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped domain admin password is tried once.')) 'the -Parallel YES warning does not say it'
     Assert-True ($orchText.Contains('one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task.')) 'the -Parallel YES warning does not name the two exceptions'
 }
+Invoke-TestCase 'orchestrator: a connector whose result says the passwords may be kept in an event log is collected, and the run ends by naming it and the passwords to change' {
+    $r = Invoke-RunLoop -DryRun $false -Kept @{ 'connector2.example.local' = @('Security event log (event 4688)'); 'connector3.example.local' = @('PowerShell event log (module logging)', 'Security event log (event 4688)'); 'connector4.example.local' = @() }
+    Assert-Equal $r.Status 'Success,Success,Success,Success' 'statuses'
+    Assert-Equal $r.Kept 'connector2.example.local=Security event log (event 4688),connector3.example.local=PowerShell event log (module logging)+Security event log (event 4688)' 'collected'
+    Assert-Equal (Invoke-RunLoop -DryRun $false).Kept '' 'collected when no result names a log'
+    $k = @([pscustomobject]@{ Host = 'connector2.example.local'; Logs = @('Security event log (event 4688)') })
+    Assert-Equal (Get-PasswordChangeAdvice $k) ("-AllowPasswordsInEventLog: the passwords given to this run may be kept in an event log on 1 connector(s):`n  connector2.example.local: Security event log (event 4688)`nChange the passwords this run used, so that what those logs keep is of no use: the configuration file, PFX, service account and proxy passwords, as this run used them.") 'the advice, command lines'
+    $k += [pscustomobject]@{ Host = 'connector3.example.local'; Logs = @('PowerShell event log (module logging)') }
+    $adv = Get-PasswordChangeAdvice $k
+    Assert-True ($adv.StartsWith("-AllowPasswordsInEventLog: the passwords given to this run may be kept in an event log on 2 connector(s):`n  connector2.example.local: Security event log (event 4688)`n  connector3.example.local: PowerShell event log (module logging)`n")) "the advice, two: $adv"
+    Assert-True ($adv.EndsWith('as this run used them, and the Windows password of the account a scheduled task ran as (-RunAsCredential, its prompt, or the WinRM sign-in), which the PowerShell event log keeps too.')) "the advice, module logging: $adv"
+    $i = $orchText.IndexOf("if (`$passwordsKept.Count) { Write-UiBlank; Say (Get-PasswordChangeAdvice `$passwordsKept) 'WARN' }")
+    Assert-True ($i -gt $orchText.IndexOf("Write-UiSection 'SUMMARY'") -and $i -lt $orchText.LastIndexOf('Write-AuditEntry -Outcome')) 'the advice is not given after the summary'
+    Assert-True ($orchText.Contains("`$(if (`$passwordsKept.Count) { ' passwordsInEventLog=' + (@(`$passwordsKept | ForEach-Object { `$_.Host }) -join ',') } else { '' })")) 'the audit detail does not name them'
+}
 Invoke-TestCase 'SSH sign-in check: made by an upgrade or dry run over SSH and the two repair modes, and by no other mode' {
     $want = [ordered]@{ SSH = $true; WinRM = $false; Stage = $false; Verify = $false; RepairKeytab = $true; RepairCertificate = $true; Discover = $false }
     $modeParam = @($oast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Mode' })[0]
@@ -1086,19 +1104,163 @@ Invoke-TestCase 'helper: the policy that puts command lines in process creation 
     foreach ($c in $cases) { $script:auditValue = $c[0]; Assert-Equal (Test-CommandLineAuditing) $c[1] "value '$($c[0])'" }
     Assert-Equal ((@($script:auditRead) | Select-Object -Unique) -join ' | ') 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' 'the key read'
 }
-Invoke-TestCase 'helper (by the syntax tree): an install is refused where process command lines are recorded, before any password is read; the repairs are not' {
-    $ifs = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match 'Test-CommandLineAuditing' }, $true))
-    Assert-True ($ifs.Count -eq 1) "conditions that call Test-CommandLineAuditing: $($ifs.Count)"
-    Assert-Equal $ifs[0].Clauses[0].Item1.Extent.Text '-not ($RepairKeytab -or $RepairCertificate) -and (Test-CommandLineAuditing)' 'the condition'
-    Assert-True ($ifs[0].Clauses[0].Item2.Extent.Text -match '^\{ \$recorded \+= ''this server writes the command line of every new process to its Security event log \(the policy "Include command line in process creation events"\), and the vendor installer is given the passwords on its command line, so they would be recorded there'' \}$') "the reason: $($ifs[0].Clauses[0].Item2.Extent.Text)"
-    $stop = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$recorded.Count' }, $true))
-    Assert-True ($stop.Count -eq 1) "blocks if (`$recorded.Count): $($stop.Count)"
-    $body = $stop[0].Clauses[0].Item2.Extent.Text
-    Assert-True ($body.Contains('if ($SecretsFile) { Remove-Item -LiteralPath $SecretsFile -Force') -and $body.Contains("Status=`$(if (`$job.DryRun) { 'DryRunFailed' } else { 'Blocked' })") -and $body.Contains("Write-AuditEntry 'FAILED' 'precheck' `$msg") -and $body -match 'exit 1\s*\}$') "the refusal does not remove the secrets file, write the result and stop: $body"
-    Assert-True ($body.Contains("'those policies' } else { 'that policy' }")) 'two policies are not named as two'
-    $mod = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$takesSecrets -and (Test-ParameterLogging)' }, $true))
-    $collect = $hast.Extent.Text.IndexOf('# ---- collect secrets')
-    Assert-True ($mod.Count -eq 1 -and $mod[0].Extent.EndOffset -lt $stop[0].Extent.StartOffset -and $ifs[0].Extent.EndOffset -lt $stop[0].Extent.StartOffset -and $collect -gt $stop[0].Extent.EndOffset) 'both checks are not made before the refusal, or the refusal not before the secrets are collected'
+# The texts of the helper's event-log check (Get-PasswordLogCheck), as the operator reads them.
+$script:PwML = 'this server writes PowerShell command parameters to its event log (the module logging policy), so the passwords given to this script would be recorded there'
+$script:PwCL = 'this server writes the command line of every new process to its Security event log (the policy "Include command line in process creation events"), and the vendor installer is given the passwords on its command line, so they would be recorded there'
+$script:PwAdvice = ' Nothing was changed. Turn {0} off for this server while the upgrade runs, or run again with -AllowPasswordsInEventLog to accept that the passwords are kept there, and change them afterwards.'
+$script:PwWarnML = '-AllowPasswordsInEventLog: this server writes PowerShell command parameters to its event log (the module logging policy). The run goes on, and the passwords given to this script will be kept in its PowerShell event log. Change them after the run.'
+$script:PwWarnCL = '-AllowPasswordsInEventLog: this server writes the command line of every new process to its Security event log (the policy "Include command line in process creation events"). The run goes on, and the passwords given to the vendor installer on its command line will be kept in that log (event 4688). Change them after the run.'
+$script:PwWarnCLDry = '-AllowPasswordsInEventLog: this server writes the command line of every new process to its Security event log (the policy "Include command line in process creation events"). A dry run starts no installer, so no password is kept there now; a real run with this switch keeps them there (event 4688).'
+Invoke-TestCase 'helper: where an event log would keep the passwords, refused by default; -AllowPasswordsInEventLog goes on with a warning per policy; neither policy on, nothing either way' {
+    $c = { param($ML, $CL, $Allow, $Dry) Get-PasswordLogCheck -ParameterLogging $ML -CommandLineAuditing $CL -Allow $Allow -DryRun $Dry }
+    $show = { param($r) ($r.Refuse, $r.Reason, (@($r.Warnings) -join ' | '), (@($r.Policies) -join ','), (@($r.Logs) -join ','), $r.Note) -join ' # ' }
+    foreach ($a in $false, $true) { foreach ($d in $false, $true) { Assert-Equal (& $show (& $c $false $false $a $d)) ' #  #  #  #  # ' "neither on, allow $a, dry run $d" } }
+    foreach ($d in $false, $true) {
+        $r = & $c $true $false $false $d
+        Assert-Equal $r.Refuse ("Not started: $script:PwML." + ($script:PwAdvice -f 'that policy')) "refused, module logging, dry run $d"
+        Assert-Equal $r.Reason $script:PwML 'refused, module logging: the reason'
+        Assert-True (-not @($r.Warnings).Count -and -not @($r.Policies).Count -and -not @($r.Logs).Count -and -not $r.Note) 'refused, but also warned or noted'
+        Assert-Equal (& $c $false $true $false $d).Refuse ("Not started: $script:PwCL." + ($script:PwAdvice -f 'that policy')) "refused, command lines, dry run $d"
+        $r = & $c $true $true $false $d
+        Assert-Equal $r.Refuse ("Not started: $script:PwML; and $script:PwCL." + ($script:PwAdvice -f 'those policies')) "refused, both, dry run $d"
+        Assert-Equal $r.Reason "$script:PwML; and $script:PwCL" 'refused, both: the reason'
+    }
+    $mayML = '-AllowPasswordsInEventLog: the passwords of this run may be kept in the PowerShell event log (module logging) of this server; change them'
+    Assert-Equal (& $show (& $c $true $false $true $false)) " #  # $script:PwWarnML # moduleLogging # PowerShell event log (module logging) # $mayML" 'allowed, module logging'
+    Assert-Equal (& $show (& $c $false $true $true $false)) " #  # $script:PwWarnCL # processCommandLines # Security event log (event 4688) # -AllowPasswordsInEventLog: the passwords of this run may be kept in the Security event log (event 4688) of this server; change them" 'allowed, command lines'
+    Assert-Equal (& $show (& $c $true $true $true $false)) " #  # $script:PwWarnML | $script:PwWarnCL # moduleLogging,processCommandLines # PowerShell event log (module logging),Security event log (event 4688) # -AllowPasswordsInEventLog: the passwords of this run may be kept in the PowerShell event log (module logging) and the Security event log (event 4688) of this server; change them" 'allowed, both'
+    # a dry run starts no installer: the process command lines keep no password then; module logging does
+    Assert-Equal (& $show (& $c $false $true $true $true)) " #  # $script:PwWarnCLDry # processCommandLines #  # -AllowPasswordsInEventLog: this server keeps process command lines; a real run keeps the passwords in its Security event log (event 4688)" 'allowed, dry run, command lines'
+    Assert-Equal (& $show (& $c $true $true $true $true)) " #  # $script:PwWarnML | $script:PwWarnCLDry # moduleLogging,processCommandLines # PowerShell event log (module logging) # $mayML" 'allowed, dry run, both'
+}
+# The helper's main block from the event-log check to where the secrets are collected, run with
+# stand-ins for the two policy readers and for what it writes ('exit 1' becomes a throw).
+$i0 = $helperText.IndexOf('# ---- a server that records command parameters'); $i1 = $helperText.IndexOf('# ---- collect secrets')
+$script:PwBlock = $null
+if ($i0 -ge 0 -and $i1 -gt $i0) { $script:PwBlock = [scriptblock]::Create(($helperText.Substring($i0, $i1 - $i0) -creplace '\bexit 1\b', "throw 'EXIT 1'")) }
+function Invoke-PwBlock { param([bool]$ML, [bool]$CL, [hashtable]$Switches = @{}, $Job = $null)
+    if (-not $script:PwBlock) { throw "the event-log check was not found in the helper (from '# ---- a server that records command parameters' to '# ---- collect secrets')" }
+    $RepairKeytab = [bool]$Switches.RepairKeytab; $RepairCertificate = [bool]$Switches.RepairCertificate
+    $RunAsTask = [bool]$Switches.RunAsTask; $RunAsUser = [string]$Switches.RunAsUser
+    $AllowPasswordsInEventLog = [bool]$Switches.Allow; $SecretsFile = [string]$Switches.SecretsFile
+    $job = $Job; if ($null -eq $job) { $job = [pscustomobject]@{ DryRun = $false } }
+    $out = [ordered]@{ Asked = [System.Collections.Generic.List[string]]::new(); Said = [System.Collections.Generic.List[string]]::new(); Error = ''; Result = $null; Audit = ''; Removed = ''; Exit = $false }
+    function Test-ParameterLogging { $out.Asked.Add('ML'); $ML }
+    function Test-CommandLineAuditing { $out.Asked.Add('CL'); $CL }
+    function Say { param([string]$Message, [string]$Level) $out.Said.Add("[$Level] $Message") }
+    function Write-ErrorEntry { param([string]$Message, [string]$Stage) $out.Error = "[$Stage] $Message" }
+    function Write-Result { param($Result, [string]$LogDir) $out.Result = $Result }
+    function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail) $out.Audit = "$Outcome $Stage $Detail" }
+    function Remove-Item { param([string]$LiteralPath, [switch]$Force, $ErrorAction) $out.Removed = $LiteralPath }
+    $script:PasswordLogPolicies = @(); $script:PasswordLogs = @(); $script:PasswordLogNote = ''
+    try { . $script:PwBlock } catch { if ($_.Exception.Message -eq 'EXIT 1') { $out.Exit = $true } else { throw } }
+    $out.Policies = @($script:PasswordLogPolicies) -join ','; $out.Logs = @($script:PasswordLogs) -join ','; $out.Note = $script:PasswordLogNote
+    $script:PasswordLogPolicies = @(); $script:PasswordLogs = @(); $script:PasswordLogNote = ''
+    [pscustomobject]$out }
+Invoke-TestCase 'helper (its main block): refused before any password is read, or with -AllowPasswordsInEventLog (the switch or the job) warned, noted and gone on; which runs ask which policy' {
+    $r = Invoke-PwBlock -ML $false -CL $true -Switches @{ SecretsFile = 'C:\S\secrets-runas_1.dat' }
+    Assert-True $r.Exit 'an upgrade where the command lines are kept was not stopped'
+    Assert-Equal $r.Error ("[precheck] Not started: $script:PwCL." + ($script:PwAdvice -f 'that policy')) 'the error'
+    Assert-Equal "$($r.Result.Status) | $($r.Result.Message)" "Blocked | $script:PwCL" 'the result'
+    Assert-Equal $r.Audit "FAILED precheck $script:PwCL" 'the audit entry'
+    Assert-Equal $r.Removed 'C:\S\secrets-runas_1.dat' 'the secrets file was not removed'
+    Assert-Equal ($r.Asked -join ',') 'ML,CL' 'the policies asked'
+    Assert-Equal "$($r.Said.Count)|$($r.Policies)|$($r.Note)" '0||' 'refused, but warned or noted'
+    $r = Invoke-PwBlock -ML $true -CL $false -Job ([pscustomobject]@{ DryRun = $true })
+    Assert-True ($r.Exit -and $r.Result.Status -eq 'DryRunFailed' -and $r.Result.Message -eq $script:PwML -and $r.Removed -eq '') "a dry run: $($r.Result.Status)"
+    foreach ($how in 'switch', 'job') {
+        $sw = @{}; $j = [pscustomobject]@{ DryRun = $false }
+        if ($how -eq 'switch') { $sw.Allow = $true } else { $j = [pscustomobject]@{ DryRun = $false; AllowPasswordsInEventLog = $true } }
+        $r = Invoke-PwBlock -ML $true -CL $true -Switches $sw -Job $j
+        Assert-True (-not $r.Exit -and -not $r.Error -and $null -eq $r.Result -and -not $r.Audit) "${how}: stopped: $($r.Error)"
+        Assert-Equal ($r.Said -join ' | ') "[WARN] $script:PwWarnML | [WARN] $script:PwWarnCL" "${how}: the warnings"
+        Assert-Equal $r.Policies 'moduleLogging,processCommandLines' "${how}: the policies"
+        Assert-Equal $r.Logs 'PowerShell event log (module logging),Security event log (event 4688)' "${how}: the logs"
+        Assert-True ($r.Note -like '-AllowPasswordsInEventLog: the passwords of this run may be kept in the PowerShell event log*') "${how}: the note: $($r.Note)"
+    }
+    $r = Invoke-PwBlock -ML $false -CL $false -Switches @{ Allow = $true }
+    Assert-Equal "$($r.Exit)|$($r.Said.Count)|$($r.Policies)|$($r.Logs)|$($r.Note)" 'False|0|||' 'the switch where neither policy is on'
+    # a certificate repair asks only module logging; a keytab repair only when it reads the run-as account
+    $r = Invoke-PwBlock -ML $false -CL $true -Switches @{ RepairCertificate = $true }
+    Assert-Equal "$($r.Exit)|$($r.Asked -join ',')" 'False|ML' 'certificate repair, command lines kept'
+    $r = Invoke-PwBlock -ML $true -CL $true -Switches @{ RepairCertificate = $true }
+    Assert-True ($r.Exit -and $r.Result.Message -eq $script:PwML) 'certificate repair under module logging not refused'
+    $r = Invoke-PwBlock -ML $true -CL $true -Switches @{ RepairCertificate = $true; Allow = $true }
+    Assert-Equal "$($r.Exit)|$($r.Policies)|$($r.Said.Count)" 'False|moduleLogging|1' 'certificate repair, allowed'
+    $r = Invoke-PwBlock -ML $true -CL $true -Switches @{ RepairKeytab = $true }
+    Assert-Equal "$($r.Exit)|$($r.Asked -join ',')" 'False|' 'keytab repair in its task'
+    $r = Invoke-PwBlock -ML $true -CL $true -Switches @{ RepairKeytab = $true; RunAsTask = $true }
+    Assert-Equal "$($r.Exit)|$($r.Asked -join ',')|$($r.Result.Message)" "True|ML|$script:PwML" 'keytab repair started remotely'
+    $iCheck = $helperText.IndexOf('$pwLog = Get-PasswordLogCheck')
+    Assert-True ($iCheck -gt $helperText.IndexOf('$job = Get-Content -Raw -LiteralPath $JobFile') -and $iCheck -lt $helperText.IndexOf('# ---- collect secrets') -and $iCheck -gt $helperText.IndexOf('if (-not $isAdmin)')) 'the check is not made after the job is read and before the secrets are collected'
+}
+Invoke-TestCase 'helper: the result notes where -AllowPasswordsInEventLog let the passwords be kept (PasswordsInEventLog); without it, or with no message, the line is as before' {
+    try {
+        $script:PasswordLogNote = ''; $script:PasswordLogs = @()
+        Assert-Equal ([string](Write-Result -Result ([pscustomobject]@{ Status = 'Success'; Message = '' }) -LogDir $null 6>&1)) 'RESULT_JSON:{"Status":"Success","Message":""}' 'no note'
+        $script:PasswordLogNote = 'NOTE'; $script:PasswordLogs = @('Security event log (event 4688)')
+        Assert-Equal ([string](Write-Result -Result ([pscustomobject]@{ Status = 'Success'; Message = '' }) -LogDir $null 6>&1)) 'RESULT_JSON:{"Status":"Success","Message":"NOTE","PasswordsInEventLog":["Security event log (event 4688)"]}' 'a success'
+        Assert-Equal ([string](Write-Result -Result ([pscustomobject]@{ Status = 'Unhealthy'; Message = 'only 2 of 3 services running' }) -LogDir $null 6>&1)) 'RESULT_JSON:{"Status":"Unhealthy","Message":"only 2 of 3 services running; NOTE","PasswordsInEventLog":["Security event log (event 4688)"]}' 'a message is kept'
+        $script:PasswordLogs = @()
+        Assert-Equal ([string](Write-Result -Result ([pscustomobject]@{ Status = 'DryRunPassed'; Message = '' }) -LogDir $null 6>&1)) 'RESULT_JSON:{"Status":"DryRunPassed","Message":"NOTE","PasswordsInEventLog":[]}' 'a dry run'
+        Assert-Equal ([string](Write-Result -Result ([pscustomobject]@{ Status = 'Verified'; State = 1 }) -LogDir $null 6>&1)) 'RESULT_JSON:{"Status":"Verified","State":1}' 'Verify'
+    } finally { $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
+}
+Invoke-TestCase 'helper: the audit line names the policies -AllowPasswordsInEventLog overrode, and only then' {
+    $wa = $hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-AuditEntry' }, $true)
+    . ([scriptblock]::Create(($wa.Extent.Text -creplace '^function Write-AuditEntry', 'function Write-HelperAuditEntry')))
+    $f = Join-Path ([IO.Path]::GetTempPath()) ("acu-test-audit-$PID.log")
+    $was = @{ AuditPath = $script:AuditPath; AuditWritten = $script:AuditWritten; Name = $script:Name; Version = $script:Version; Started = $script:Started }
+    try {
+        $script:AuditPath = $f; $script:Name = 'Invoke-ConnectorUpgradeLocal.ps1'; $script:Version = '1.5.3'; $script:Started = Get-Date
+        foreach ($p in @(@(), @('processCommandLines'), @('moduleLogging', 'processCommandLines'))) {
+            $script:AuditWritten = $false; $script:PasswordLogPolicies = $p
+            Write-HelperAuditEntry 'SUCCESS' 'upgrade' 'from=1 to=2'
+        }
+        $lines = @(Get-Content -LiteralPath $f | Where-Object { $_ -notmatch '^#' })
+        Assert-True ($lines.Count -eq 3) "lines: $($lines.Count)"
+        Assert-True ($lines[0] -notmatch 'allowPasswordsInEventLog' -and $lines[0] -match ' outcome=SUCCESS stage=upgrade ') "no policy: $($lines[0])"
+        Assert-True ($lines[1] -match ' outcome=SUCCESS allowPasswordsInEventLog=processCommandLines stage=upgrade ') "one policy: $($lines[1])"
+        Assert-True ($lines[2] -match ' outcome=SUCCESS allowPasswordsInEventLog=moduleLogging,processCommandLines stage=upgrade ') "both: $($lines[2])"
+    } finally {
+        foreach ($k in $was.Keys) { Set-Variable -Scope Script -Name $k -Value $was[$k] }
+        $script:PasswordLogPolicies = @(); Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    }
+}
+Invoke-TestCase 'helper: -AllowPasswordsInEventLog goes on to the run-as task and the -Schedule task, and is ignored with -VerifyOnly' {
+    Assert-Equal (Get-TaskCommand -ScriptPath 'C:\S\h.ps1' -JobFile 'C:\S\job.json' -SecretsFile 'C:\S\secrets.dat' -AllowPasswordsInEventLog -SkipDomainCheck) 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\S\h.ps1" -JobFile "C:\S\job.json" -SecretsFile "C:\S\secrets.dat" -AllowPasswordsInEventLog -SkipDomainCheck' 'the task command'
+    $withJob = @($hast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-TaskCommand' -and $n.Extent.Text -match '-JobFile \$JobFile' }, $true))
+    Assert-True ($withJob.Count -eq 2 -and @($withJob | Where-Object { $_.Extent.Text -match ' -AllowPasswordsInEventLog:\$AllowPasswordsInEventLog ' }).Count -eq 2) "an upgrade task does not get the switch: $(@($withJob | ForEach-Object { $_.Extent.Text }) -join ' | ')"
+    Assert-True ($helperText.Contains("foreach (`$n in 'SecretsFromStdin','Prompt','SecretsFile','Schedule','JobFile','AllowPasswordsInEventLog') { if (`$PSBoundParameters.ContainsKey(`$n)) { Say `"[ignored] -`$n has no effect with -VerifyOnly.`" 'WARN' } }")) '-VerifyOnly does not name the switch as ignored'
+}
+Invoke-TestCase 'orchestrator: job.json carries -AllowPasswordsInEventLog as it carries -SkipDomainCheck; a repair gets it on the helper''s command line' {
+    $was = $script:FleetData
+    try {
+        $script:FleetData = @{ JavaPatchDir = $null }
+        $T = @{ Installer = 'Installers\a.exe'; ConfigFile = 'Configs\c.json'; Services = 'DirectorySyncService' }
+        $SkipDomainCheck = [switch]$false; $DryRun = [switch]$false; $ForceReinstall = [switch]$false; $SkipJavaPatch = [switch]$false
+        foreach ($v in $true, $false) {
+            $AllowPasswordsInEventLog = [switch]$v
+            $f = New-JobJson $T
+            try { $j = Get-Content -Raw -LiteralPath $f | ConvertFrom-Json } finally { Remove-Item -LiteralPath $f -Force }
+            Assert-True ($j.AllowPasswordsInEventLog -eq $v -and $j.SkipDomainCheck -eq $false) "switch ${v}: job.json says $($j.AllowPasswordsInEventLog)"
+        }
+    } finally { $script:FleetData = $was }
+    $s = $orchText.IndexOf("if (`$Mode -eq 'RepairCertificate') { `$extra = ' -RepairCertificate")
+    $a = $orchText.IndexOf("if (`$AllowPasswordsInEventLog -and `$Mode -in 'RepairKeytab','RepairCertificate') { `$extra += ' -AllowPasswordsInEventLog' }")
+    $u = $orchText.IndexOf('Invoke-ConnectorUpgradeLocal.ps1 -SecretsFromStdin$extra 2>&1')
+    Assert-True ($s -gt 0 -and $a -gt $s -and $u -gt $a) "a repair does not get the switch on the helper's command line ($s, $a, $u)"
+}
+Invoke-TestCase 'orchestrator: the switch is shown in the plan and before YES, recorded in the audit line, and ignored where no password is given' {
+    Assert-True ($orchText.Contains("`$script:AllowPasswordsKept = `$AllowPasswordsInEventLog.IsPresent -and (`$Mode -in @('SSH','WinRM','Stage','RepairKeytab','RepairCertificate')) -and -not `$script:Supplied.Contains('ImportFleet')")) 'the modes it applies to'
+    Assert-True ($orchText.Contains("if (`$script:AllowPasswordsKept) { & `$planLine 'Event logs' '-AllowPasswordsInEventLog: ")) 'not in the plan'
+    $gate = @($oast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '-not $DryRun -and -not $Yes' }, $true))
+    $body = $(if ($gate.Count -eq 1) { $gate[0].Clauses[0].Item2.Extent.Text } else { '' })
+    $w = $body.IndexOf("if (`$script:AllowPasswordsKept) { Write-UiWarn '-AllowPasswordsInEventLog: "); $yes = $body.IndexOf("`$a = Read-UiConfirm '  Type YES to continue'")
+    Assert-True ($w -gt 0 -and $yes -gt $w) "not shown with the YES prompt ($($gate.Count) blocks, $w, $yes)"
+    Assert-True ($orchText.Contains("if (`$script:AllowPasswordsKept) { `$f['allowPasswordsInEventLog'] = `$true }")) 'not in the audit line'
+    foreach ($m in 'Verify', 'Discover') { Assert-True ($orchText -match "if \(\`$Mode -eq '$m'\) \{ foreach \(\`$n in [^)]*'AllowPasswordsInEventLog'") "not named as ignored with -Mode $m" }
+    Assert-True ($orchText -match "foreach \(\`$n in 'Mode',[^)]*'AllowPasswordsInEventLog'[^)]*\) \{\s*if \(\`$script:Supplied.Contains\(\`$n\)\) \{ Say `"\[ignored\] -\`$n has no effect with -ImportFleet") 'not named as ignored with -ImportFleet'
 }
 Invoke-TestCase 'Verify verdict: red items named, yellow and green as the line is coloured' {
     $svc = { param([string[]]$Keys, [string]$Stopped = '') @(foreach ($k in $Keys) { [pscustomobject]@{ Key = $k; Name = "Access$k"; Status = $(if ($k -eq $Stopped) { 'Stopped' } else { 'Running' }) } }) }
@@ -1748,6 +1910,51 @@ Invoke-TestCase '-RemoteStageDir (1.5.3): a plain folder of another name is used
     $r = Invoke-Tool @('-Mode', 'Discover', '-Connector', 'connector1.example.local', '-RemoteStageDir', 'D:\Access Connector Update', '-ExportCsv', (Join-Path $base 'sheets/stagedir-discover.csv'))
     Assert-True ($r.Code -eq 0) "Discover: exit $($r.Code): $($r.Text)"
     Assert-True ($r.Text -match '\[ignored\] -RemoteStageDir has no effect with -Mode Discover\.' -and $r.Text -notmatch 'must be a full path') "Discover: $($r.Text)"
+}
+Invoke-TestCase '-AllowPasswordsInEventLog: in the plan and the audit line, staged in job.json as -SkipDomainCheck is; ignored with Verify and -ImportFleet' {
+    if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
+    foreach ($f in 'Installers/Access-Connector-Installer.exe','Configs/tenant2-es-config.json','TrustedCerts/ca.pem') { if (-not (Test-Path -LiteralPath (Join-Path $base $f))) { $null = New-Item -ItemType File -Force -Path (Join-Path $base $f) } }
+    $audit = Join-Path $base 'eventlog-audit.log'
+    $plan = 'Event logs: -AllowPasswordsInEventLog: a connector whose event log would keep the passwords (module logging, or process command lines in event 4688) is not refused; it warns, and its passwords are to be changed after the run.'
+    $jobFile = Join-Path $remote 'connector4.example.local/ProgramData/AccessConnectorUpdate/job.json'
+    foreach ($on in $true, $false) {
+        Set-FakeSsh @{}; Clear-Calls
+        $a = @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local', '-AuditLog', $audit)
+        if ($on) { $a += '-AllowPasswordsInEventLog' }
+        $r = Invoke-Tool $a
+        Assert-True ($r.Code -eq 0) "Stage, switch ${on}: exit $($r.Code): $($r.Text)"
+        Assert-True ($r.Text.Contains($plan) -eq $on) "Stage, switch ${on}: the plan: $($r.Text)"
+        $j = Get-Content -Raw -LiteralPath $jobFile | ConvertFrom-Json
+        Assert-True ($j.AllowPasswordsInEventLog -eq $on -and $j.SkipDomainCheck -eq $false) "Stage, switch ${on}: job.json says $($j.AllowPasswordsInEventLog)"
+        $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
+        Assert-True ((($line -match ' allowPasswordsInEventLog=True ') -eq $on) -and $line -match ' stage=stage ') "Stage, switch ${on}: audit line: $line"
+    }
+    # an SSH dry run: in the plan, before the sign-in check; with no terminal it then stops at the first password
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Tenant', 'TENANT2', '-DryRun', '-AllowPasswordsInEventLog', '-AuditLog', $audit) -NoInput
+    Assert-True ($r.Code -eq 1 -and $r.Text.Contains($plan) -and $r.Text -match 'no terminal to type it in') "SSH dry run: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text.IndexOf($plan) -lt $r.Text.IndexOf('Checking the SSH sign-in')) 'SSH dry run: the plan line after the sign-in check'
+    $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
+    Assert-True ($line -match ' allowPasswordsInEventLog=True ') "SSH dry run: audit line: $line"
+    # Verify gives no password: ignored, and not in the plan or the audit line
+    New-VerifyResult 'connector4.example.local' $three
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Mode', 'Verify', '-Connector', 'connector4.example.local', '-AllowPasswordsInEventLog', '-AuditLog', $audit)
+    Assert-True ($r.Code -eq 0 -and $r.Text.Contains('[ignored] -AllowPasswordsInEventLog has no effect with -Mode Verify.') -and -not $r.Text.Contains('Event logs:')) "Verify: exit $($r.Code): $($r.Text)"
+    $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
+    Assert-True ($line -match ' stage=verify ' -and $line -notmatch 'allowPasswordsInEventLog') "Verify: audit line: $line"
+    $r = Invoke-Tool @('-ImportFleet', $csv, '-DryRun', '-AllowPasswordsInEventLog')
+    Assert-True ($r.Code -eq 0 -and $r.Text.Contains('[ignored] -AllowPasswordsInEventLog has no effect with -ImportFleet.')) "-ImportFleet: exit $($r.Code): $($r.Text)"
+}
+Invoke-TestCase '-Help of both FleetDeploy scripts: -AllowPasswordsInEventLog, the NOTES on why the default refuses and where that stops a run, and a worked example' {
+    foreach ($p in $script, (Join-Path $fd 'Invoke-ConnectorUpgradeLocal.ps1')) {
+        $h = (@(& pwsh -NoLogo -NoProfile -File $p -Help 2>&1 | ForEach-Object { [string]$_ }) -join "`n") -replace '\s*\n\s*', ' '
+        $n = Split-Path -Leaf $p
+        foreach ($want in 'NOTES - PASSWORDS AND EVENT LOGS', 'only on its command line', 'Security event log (event 4688)', 'often forwarded to a central log', 'the CIS Benchmarks and DISA STIGs for Windows Server', 'PowerShell module logging', 'undone at the next policy refresh or not allowed by change control', 'the security team is alerted when it changes', 'Sysmon or endpoint security software', ' -AllowPasswordsInEventLog ') {
+            Assert-True ($h.Contains($want)) "${n}: no '$want'"
+        }
+        Assert-True ($h -match '\.\\Invoke-ConnectorUpgradeLocal\.ps1 -Prompt -AllowPasswordsInEventLog|-SshKey ~/\.ssh/connector_ed25519 -AllowPasswordsInEventLog') "${n}: no worked example"
+    }
 }
 Invoke-TestCase 'helper: -Schedule with -RunAsTask is refused before anything is asked or written' {
     $hp = Join-Path $fd 'Invoke-ConnectorUpgradeLocal.ps1'
