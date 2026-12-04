@@ -25,7 +25,7 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy')
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy')
 $helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
@@ -201,9 +201,11 @@ Invoke-TestCase 'WinRM: the refused sign-in message is the one the health gate s
     Assert-True ($orchText -match '\$badSignIn = \$badTask -or \$badWinRM' -and $orchText -match 'elseif \(\$badSignIn -or \(-not \$DryRun') 'a refused sign-in does not stop a dry run'
 }
 # The orchestrator's own start loop and health gate (its text from '# Batches:' to the summary),
-# run in WinRM mode with the real Start-ConnectorRun. Stand-ins replace remoting (New-PSSession
-# and what follows it), the result of each connector and the screen. Errors are made up in the
-# shape PowerShell remoting gives them. Two groups of two connectors.
+# run with the real Start-ConnectorRun and Wait-RunAsTaskStart. In WinRM mode stand-ins replace
+# remoting (New-PSSession and what follows it), the result of each connector and the screen.
+# Errors are made up in the shape PowerShell remoting gives them. In SSH mode a stand-in replaces
+# the ssh process (its output is the helper's, made up per connector), and the real
+# Complete-ConnectorRun reads it. Two groups of two connectors.
 $i0 = $orchText.IndexOf('# Batches:'); $i1 = $orchText.IndexOf("Write-UiSection 'SUMMARY'")
 $script:RunLoop = $null
 if ($i0 -ge 0 -and $i1 -gt $i0 -and $orchText.IndexOf('# Batches:', $i0 + 1) -lt 0) { $script:RunLoop = [scriptblock]::Create($orchText.Substring($i0, $i1 - $i0)) }
@@ -212,32 +214,77 @@ $script:WinRMError = { param([string]$HostName, [string]$Kind)
     $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server $HostName failed with the following error message : $msg For more information, see the about_Remote_Troubleshooting Help topic.")
     $e.ErrorCode = $(if ($Kind -eq 'refused') { 5 } else { 53 })
     [System.Management.Automation.ErrorRecord]::new($e, $(if ($Kind -eq 'refused') { 'AccessDenied,PSSessionOpenFailed' } else { 'WinRMOperationTimeout,PSSessionOpenFailed' }), [System.Management.Automation.ErrorCategory]::OpenError, $null) }
-function Invoke-RunLoop { param([hashtable]$Fail = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false)
+$script:TaskRefusedText = 'Could not start the task as EXAMPLE\admin: The user name or password is incorrect.'
+$script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun)
+    # the helper's output on a connector, as the start loop reads it: 'started' (the task started
+    # under the domain admin account), 'refused' (it could not be started), 'ended' (the helper
+    # ended before it got that far)
+    $ok = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' })
+    switch ($Outcome) {
+        'refused' { @("[10:00:01] [INFO ] checks on $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = 'Error'; Message = $script:TaskRefusedText })))) }
+        'ended' { @("[10:00:01] [INFO ] checks on $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Message = 'not started' })))) }
+        default { @("[10:00:01] [INFO ] checks on $HostName", '[10:00:02] [INFO ] The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.', "[10:09:00] [OK   ] upgraded $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $ok; Message = '' })))) }
+    } }
+function Invoke-RunLoop { param([hashtable]$Fail = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '')
     # $Fail: host -> 'refused' or 'unreachable', the error New-PSSession gives for it
+    # $Task: host -> 'started' (default), 'refused' or 'ended', what the helper does there with the
+    # domain admin account ($script:HelperLines)
+    # $RunAsKind: '' no domain admin account (no Kerberos Auth), 'tenant' one per tenant (typed at the
+    # SSH prompt), 'shared' one for both (-RunAsCredential), 'signin' the WinRM sign-in reused
     if (-not $script:RunLoop) { throw "the start loop was not found in the orchestrator (between '# Batches:' and the summary)" }
-    $Mode = 'WinRM'; $Authentication = 'Negotiate'; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'
+    $Mode = $LoopMode; $Authentication = 'Negotiate'; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'; $Reapply = $false
     $t1 = @{ Name = 'TENANT1' }; $t2 = @{ Name = 'TENANT2' }
     $plan = [System.Collections.Generic.List[object]]::new()
     foreach ($p in @(@($t1, 'connector1.example.local'), @($t1, 'connector2.example.local'), @($t2, 'connector3.example.local'), @($t2, 'connector4.example.local'))) { $plan.Add([pscustomobject]@{ Tenant = $p[0]; Host = $p[1]; SshUser = 'administrator' }) }
     $planTenants = [System.Collections.Generic.List[object]]::new(); $planTenants.Add($t1); $planTenants.Add($t2)
     $acct = [pscustomobject]@{ UserName = 'EXAMPLE\admin' }   # Start-ConnectorRun reads only the name
     $secrets = @{ TENANT1 = @{}; TENANT2 = @{} }; $creds = @{ TENANT1 = $acct; TENANT2 = $acct }; $runAs = @{}
+    if ($RunAsKind) { foreach ($tn in 'TENANT1', 'TENANT2') { $runAs[$tn] = @{ User = 'EXAMPLE\admin'; Password = $null; Key = $(switch ($RunAsKind) { 'tenant' { "tenant:$tn" } 'shared' { 'RunAsCredential' } default { '' } }) } } }
     $results = [System.Collections.Generic.List[object]]::new(); $haltedTenants = @{}; $haltAll = $false
-    $tried = [System.Collections.Generic.List[string]]::new(); $said = [System.Collections.Generic.List[string]]::new()
+    $tried = [System.Collections.Generic.List[string]]::new(); $said = [System.Collections.Generic.List[string]]::new(); $shown = [System.Collections.Generic.List[string]]::new()
+    $events = [System.Collections.Generic.List[string]]::new()   # SSH: 'start:<host>' when its helper is started, 'task:<host>' when its line saying the task started is read
+    $centralLog = [IO.Path]::GetTempPath(); $stamp = 'test'   # Complete-ConnectorRun: the folder exists, and nothing is copied into it
     function New-PSSession { param($ComputerName, $Credential, $Authentication)
         $tried.Add([string]$ComputerName)
         if ($Fail.ContainsKey([string]$ComputerName)) { throw (& $script:WinRMError ([string]$ComputerName) $Fail[[string]$ComputerName]) }
         [pscustomobject]@{ ComputerName = $ComputerName } }
     function Send-PayloadWinRM { param($Session, $T, $X) }
-    function Invoke-Command { param($Session, [switch]$AsJob, $ArgumentList, $ScriptBlock) 'job' }
+    function Invoke-Command { param($Session, [switch]$AsJob, $ArgumentList, $ScriptBlock)
+        $o = [string]$Task[[string]$Session.ComputerName]
+        [pscustomobject]@{ ComputerName = [string]$Session.ComputerName; State = $(if ($o -eq 'ended') { 'Completed' } else { 'Running' }) } }
+    function Receive-Job { param($Job, [switch]$Keep, [switch]$Wait, [switch]$AutoRemoveJob)
+        if (-not $Keep) { throw 'Receive-Job without -Keep while waiting for the task' }
+        & $script:HelperLines $Job.ComputerName ([string]$Task[$Job.ComputerName]) $DryRun }
     function Remove-PSSession { param($Session) }
-    function Complete-ConnectorRun { param($H) [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' }); Before = $null; After = $null; InstallerExit = 0; PatchExit = 0; Message = '' } }
+    if ($LoopMode -eq 'WinRM') {
+        function Complete-ConnectorRun { param($H)
+            if ([string]$Task[[string]$H.X.Host] -eq 'refused') { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = $script:TaskRefusedText } }
+            [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' }); Before = $null; After = $null; InstallerExit = 0; PatchExit = 0; Message = '' } }
+    }
+    # SSH: the ssh process, its output the helper's
+    function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, $Also) }
+    function ConvertTo-PlainText { param($Secure) '' }
+    function Start-SshHelperProcess { param($Conn, [string]$Command)
+        $tried.Add([string]$Conn.Host)
+        $events.Add('start:' + [string]$Conn.Host)
+        $out = (& $script:HelperLines ([string]$Conn.Host) ([string]$Task[[string]$Conn.Host]) $DryRun) -join "`r`n"
+        # the helper's output, read line by line (logged when the task-started line is read) or to the end
+        $rd = [pscustomobject]@{ R = [IO.StringReader]::new($out + "`r`n"); Ev = $events; H = [string]$Conn.Host }
+        $rd | Add-Member -MemberType ScriptMethod -Name ReadLine -Value { $l = $this.R.ReadLine(); if ($null -ne $l -and $l.Contains('The work is running on this server as a scheduled task under ')) { $this.Ev.Add('task:' + $this.H) }; return $l }
+        $rd | Add-Member -MemberType ScriptMethod -Name ReadToEndAsync -Value { $this.R.ReadToEndAsync() }
+        $pr = [pscustomobject]@{ StandardInput = [IO.StringWriter]::new(); StandardOutput = $rd; StandardError = [IO.StringReader]::new('') }
+        $pr | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { }
+        $pr }
+    function Show-SshErrors { param($Task, $HostName) }
+    function Copy-ScpFrom { param($Conn, $RemoteDir, $LocalDir) $false }
+    function Write-RemoteLine { param([string]$Line) $shown.Add($Line) }
     function Format-State { param($S) 'state' }
     function Write-UiSection { param([string]$Text) }
     function Say { param([string]$Message, [string]$Level) $said.Add([string]$Message) }
     function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) }
     . $script:RunLoop
-    [pscustomobject]@{ Tried = (@($tried) -join ','); Status = (@($results | ForEach-Object { $_.Status }) -join ','); Rows = @($results); Stops = (@($said | Where-Object { $_ -like 'Stopping:*' }) -join ' | ') } }
+    [pscustomobject]@{ Tried = (@($tried) -join ','); Status = (@($results | ForEach-Object { $_.Status }) -join ','); Rows = @($results); Stops = (@($said | Where-Object { $_ -like 'Stopping:*' }) -join ' | ')
+        Waited = (@($said | Where-Object { $_ -like 'Waiting until *' } | ForEach-Object { ($_ -split ' ')[2] }) -join ','); Shown = @($shown); Events = (@($events) -join ',') } }
 $script:All4 = 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local'
 $script:Stop1 = 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other connectors.'
 Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops the tenant and the run, in a dry run too; a connector not reached stops only a real run' {
@@ -699,6 +746,134 @@ Invoke-TestCase 'staging folder (1.5.3): one function for every path; it is ASCI
         try { $null = Get-StageFolderScript } catch { $e = $_.Exception.Message }
         Assert-Equal $e "Protect-StageFolder was not found in $(Join-Path $tmp 'Invoke-ConnectorUpgradeLocal.ps1'): use the two FleetDeploy scripts of one release together" 'a helper without the function'
     } finally { $script:Here = $keep; $script:StageFolderText = $keepText; Remove-Item -LiteralPath $tmp -Recurse -Force }
+}
+$script:StopTask = 'Stopping: the task could not be started on connector1.example.local with the account given, so it is not tried on the other connectors.'
+Invoke-TestCase 'domain admin account with -Parallel over SSH: the first connector under it is waited for until its task has started; a refused one leaves the others alone, in a dry run too' {
+    # the account typed per tenant: the first connector of each tenant is waited for
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true
+    Assert-Equal $r.Tried $script:All4 'all started: connectors tried'
+    Assert-Equal $r.Waited 'connector1.example.local,connector3.example.local' 'all started: connectors waited for'
+    Assert-Equal $r.Status 'DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed' 'all started: statuses'
+    Assert-Equal $r.Stops '' 'all started: a stop'
+    # a wrong password: the task is not started on connector1, and nothing else is started
+    foreach ($dry in $true, $false) {
+        $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -DryRun $dry -Task @{ 'connector1.example.local' = 'refused'; 'connector2.example.local' = 'refused' }
+        Assert-Equal $r.Tried 'connector1.example.local' "refused (dry run $dry): connectors tried"
+        Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' "refused (dry run $dry): statuses"
+        Assert-Equal $r.Rows[0].Message $script:TaskRefusedText "refused (dry run $dry): the row"
+        Assert-Equal $r.Rows[2].Message 'not attempted - an earlier connector failed' "refused (dry run $dry): a connector not started"
+        Assert-Equal $r.Stops $script:StopTask "refused (dry run $dry): the stop is said once"
+    }
+    # -Parallel ignores -ContinueOtherTenants, as for a refused WinRM sign-in
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -ContinueOtherTenants $true -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal $r.Tried 'connector1.example.local' 'refused with -ContinueOtherTenants: connectors tried'
+    # refused on the second connector of the first tenant: the first proved nothing about it only if it ended early
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -Task @{ 'connector1.example.local' = 'ended'; 'connector2.example.local' = 'refused' }
+    Assert-Equal $r.Tried 'connector1.example.local,connector2.example.local' 'ended, then refused: connectors tried'
+    Assert-Equal $r.Waited 'connector1.example.local,connector2.example.local' 'ended, then refused: connectors waited for'
+    Assert-Equal $r.Status 'DryRunFailed,Error,Skipped,Skipped' 'ended, then refused: statuses'
+}
+Invoke-TestCase 'domain admin account with -Parallel over SSH: a helper that ends before its task proves nothing, so the next connector under the account is waited for too' {
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -Task @{ 'connector1.example.local' = 'ended' }
+    Assert-Equal $r.Tried $script:All4 'connectors tried'
+    Assert-Equal $r.Waited 'connector1.example.local,connector2.example.local,connector3.example.local' 'connectors waited for'
+    Assert-Equal $r.Status 'DryRunFailed,DryRunPassed,DryRunPassed,DryRunPassed' 'statuses'
+}
+Invoke-TestCase 'domain admin account shared by the tenants (-RunAsCredential): waited for once; refused, it is tried on one connector, or one per group with -ParallelTenants -ContinueOtherTenants' {
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -Parallel $true
+    Assert-Equal $r.Tried $script:All4 '-Parallel, all started: connectors tried'
+    Assert-Equal $r.Waited 'connector1.example.local' '-Parallel, all started: connectors waited for'
+    $all = @{ 'connector1.example.local' = 'refused'; 'connector2.example.local' = 'refused'; 'connector3.example.local' = 'refused'; 'connector4.example.local' = 'refused' }
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -Parallel $true -Task $all
+    Assert-Equal $r.Tried 'connector1.example.local' '-Parallel, refused: connectors tried'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -ParallelTenants $true -Task $all
+    Assert-Equal $r.Tried 'connector1.example.local' '-ParallelTenants, refused: connectors tried'
+    Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' '-ParallelTenants, refused: statuses'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -ParallelTenants $true -ContinueOtherTenants $true -Task $all
+    Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local' '-ParallelTenants -ContinueOtherTenants, refused: one per group'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -ParallelTenants $true
+    Assert-Equal $r.Waited 'connector1.example.local' '-ParallelTenants, all started: connectors waited for'
+    Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector2.example.local,connector4.example.local' '-ParallelTenants, all started: connectors tried'
+}
+Invoke-TestCase 'domain admin account: nothing is waited for one connector at a time, or without the account' {
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant
+    Assert-Equal $r.Waited '' 'one at a time: connectors waited for'
+    Assert-Equal $r.Tried $script:All4 'one at a time: connectors tried'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal $r.Tried 'connector1.example.local' 'one at a time, refused: connectors tried'
+    Assert-Equal $r.Stops $script:StopTask 'one at a time, refused: the stop'
+    $r = Invoke-RunLoop -LoopMode SSH -Parallel $true
+    Assert-Equal $r.Waited '' 'no account: connectors waited for'
+    Assert-Equal $r.Tried $script:All4 'no account: connectors tried'
+}
+Invoke-TestCase 'domain admin account with -Parallel over SSH: the helper''s output is shown whole and in order, the lines read while waiting first' {
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true
+    $want = @(foreach ($n in 1..4) { $h = "connector$n.example.local"; @(& $script:HelperLines $h 'started' $true) | Where-Object { -not $_.StartsWith('RESULT_JSON:') } })
+    Assert-Equal (@($r.Shown | Where-Object { $_ }) -join ' / ') ($want -join ' / ') 'the lines shown'
+}
+Invoke-TestCase 'domain admin account over WinRM: -RunAsCredential is waited for in the job''s output and a refused one leaves the others alone; the sign-in reused is not waited for' {
+    $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal $r.Tried 'connector1.example.local' 'refused: connectors tried'
+    Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' 'refused: statuses'
+    Assert-Equal $r.Stops $script:StopTask 'refused: the stop'
+    $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'ended' }
+    Assert-Equal $r.Waited 'connector1.example.local,connector2.example.local' 'ended, then started: connectors waited for'
+    $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind signin -Parallel $true
+    Assert-Equal $r.Waited '' 'the sign-in reused: connectors waited for'
+    Assert-Equal $r.Tried $script:All4 'the sign-in reused: connectors tried'
+}
+Invoke-TestCase 'domain admin account: the line waited for is the helper''s, said only once its task has started; the account key is set per run (static)' {
+    $i = $helperText.IndexOf('Start-ScheduledTask -TaskName $taskName -ErrorAction Stop'); $j = $helperText.IndexOf('Say "The work is running on this server as a scheduled task under $RunAsUser. Its output follows."')
+    Assert-True ($i -gt 0 -and $j -gt $i) 'the helper does not say the line after Start-ScheduledTask'
+    Assert-True ($helperText.Contains('$msg = Protect-Text ("Could not start the task as $RunAsUser" + '': '' +')) 'the helper''s task error is not the one waited for'
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'started' $true) -join "`n")) } }) 'started' 'the helper''s line'
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'refused' $true) -join "`n")) } }) 'refused' 'the helper''s error'
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new("only a line`n") } }) 'ended' 'no result'
+    Assert-True ($orchText.Contains('$key = if ($RunAsCredential) { ''RunAsCredential'' } elseif ($Mode -eq ''WinRM'') { '''' } else { "tenant:$($t.Name)" }')) 'the account key'
+    Assert-True ($orchText.Contains('$runAs[$t.Name] = @{ User = $rc.UserName; Password = $rc.Password; Key = $key }')) 'the key is not kept with the account'
+}
+Invoke-TestCase 'domain admin account with -Parallel over SSH: the others under an account start only after its first connector has said its task started' {
+    $c = { param([string]$List) ($List -split ',' | ForEach-Object { $_ -replace '\.example\.local$', '' }) -join ',' }
+    # one account per tenant: connector1, then connector2 once connector1's task has started; the same for TENANT2
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true
+    Assert-Equal (& $c $r.Events) 'start:connector1,task:connector1,start:connector2,start:connector3,task:connector3,start:connector4' 'one account per tenant: the order'
+    # one account for both tenants (-RunAsCredential): the rest start once connector1's task has started
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -Parallel $true
+    Assert-Equal (& $c $r.Events) 'start:connector1,task:connector1,start:connector2,start:connector3,start:connector4' 'one account for both: the order'
+    # the first ends before its task: the next under the account is started alone and waited for
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'ended' }
+    Assert-Equal (& $c $r.Events) 'start:connector1,start:connector2,task:connector2,start:connector3,start:connector4' 'the first ended early: the order'
+    # refused: nothing else is started
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal (& $c $r.Events) 'start:connector1' 'refused: the order'
+}
+Invoke-TestCase 'domain admin account typed per tenant with -ParallelTenants over SSH: the first connector of each tenant is waited for, the next set is not; a refused one stops the run, or its tenant with -ContinueOtherTenants' {
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true
+    Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector2.example.local,connector4.example.local' 'all started: connectors tried'
+    Assert-Equal $r.Waited 'connector1.example.local,connector3.example.local' 'all started: connectors waited for'
+    Assert-Equal $r.Status 'DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed' 'all started: statuses'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true -Task @{ 'connector3.example.local' = 'refused' }
+    Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local' 'TENANT2 refused: connectors tried'
+    Assert-Equal $r.Status 'DryRunPassed,Error,Skipped,Skipped' 'TENANT2 refused: statuses'
+    Assert-Equal $r.Stops 'Stopping: the task could not be started on connector3.example.local with the account given, so it is not tried on the other connectors.' 'TENANT2 refused: the stop'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true -ContinueOtherTenants $true -Task @{ 'connector3.example.local' = 'refused' }
+    Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector2.example.local' 'TENANT2 refused, -ContinueOtherTenants: connectors tried'
+    Assert-Equal $r.Waited 'connector1.example.local,connector3.example.local' 'TENANT2 refused, -ContinueOtherTenants: connectors waited for'
+}
+Invoke-TestCase 'domain admin account with -Parallel and -ParallelTenants: the help and the YES warning say the first connector starts on its own, and why (static)' {
+    $param = { param([string]$Flag)
+        $call = @($oast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Write-UiParam' -and $n.CommandElements.Count -ge 3 -and $n.CommandElements[1].Extent.Text -eq "'$Flag'" }, $true))
+        if ($call.Count -ne 1) { throw "the help has $($call.Count) lines for $Flag" }
+        [string]$call[0].CommandElements[2].SafeGetValue() }
+    $p = & $param '-Parallel'
+    foreach ($w in 'the first Kerberos connector under each domain admin account starts on its own, a few seconds before the others', 'which start only once its task has started there', 'Why: a mistyped password tried on many connectors at once counts as many failed sign-ins and can lock the account out', 'tried once first, it costs one failed sign-in', 'the next one is tried on its own too') {
+        Assert-True ($p.Contains($w)) "the -Parallel help does not say: $w" }
+    $pt = & $param '-ParallelTenants'
+    foreach ($w in 'As with -Parallel, the first Kerberos connector under each domain admin account (typed for a tenant, or -RunAsCredential) starts on its own, a few seconds before the others', 'could lock the account out') {
+        Assert-True ($pt.Contains($w)) "the -ParallelTenants help does not say: $w" }
+    Assert-True ((& $param '-ContinueOtherTenants').Contains('A -RunAsCredential that cannot start the task is then tried once in each tenant.')) 'the -ContinueOtherTenants help does not say that a shared account is tried once per tenant'
+    Assert-True ($orchText.Contains('The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped password is tried once.')) 'the -Parallel YES warning does not say it'
+    Assert-True ($orchText.Contains('one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task.')) 'the -Parallel YES warning does not name the two exceptions'
 }
 Invoke-TestCase 'SSH sign-in check: made by an upgrade or dry run over SSH and the two repair modes, and by no other mode' {
     $want = [ordered]@{ SSH = $true; WinRM = $false; Stage = $false; Verify = $false; RepairKeytab = $true; RepairCertificate = $true; Discover = $false }
