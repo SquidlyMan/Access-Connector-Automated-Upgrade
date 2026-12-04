@@ -489,7 +489,7 @@ Check 'first start fails, no valid key, no sshd_config before the run: nothing p
 # an sshd_config of the server's own, there before the run: put back and started, as at a restart
 $null = Run-Seed -Own; $global:Starts.Clear(); $global:StartResults = @($false, $true)
 try { Start-SshService *> $null } catch { }
-Check 'start fails with the new sshd_config: the previous one put back, started, a problem' (($global:Starts -join ',') -eq 'True,False' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'did not start with the new sshd_config' -and $script:R.PasswordSignIn -match 'put back' -and -not $script:ConfigChanged) (($global:Starts -join ',') + ' | ' + ($script:Problems -join '|') + ' | ' + $script:R.PasswordSignIn)
+Check 'start fails with the new sshd_config: the previous one (there before the run, password on) put back, started, a problem' (($global:Starts -join ',') -eq 'True,False' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'did not start with the new sshd_config' -and $script:R.PasswordSignIn -eq 'on (the previous sshd_config was put back)' -and ((Get-Content $script:ConfigFile) -contains '#PasswordAuthentication yes') -and -not $script:ConfigChanged) (($global:Starts -join ',') + ' | ' + ($script:Problems -join '|') + ' | ' + $script:R.PasswordSignIn)
 $null = Run-Seed -Own; $global:Starts.Clear(); $global:StartResults = @($false, $false)
 $stopped = $false; try { Start-SshService *> $null } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } }
 Check 'start fails with either sshd_config: the run stops' ($stopped -and ($global:Starts.Count -eq 2) -and $script:R.Service -eq 'not running, automatic') (($script:Problems -join '|') + ' | ' + $script:R.Service)
@@ -558,6 +558,22 @@ $fnTest = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Langua
 function Get-HostKeyFiles { @() }
 $t = Test-SshdConfigReal 'x'
 Check 'sshd -t with no host keys yet: skipped, says why' ($t.State -eq 'skipped' -and $t.Text -match 'no host keys yet') $t.Text
+# a first install end to end with the real sshd -t check (1.0.3 help, step 5): no host keys, so
+# sshd -t is skipped with a warning and the start is the only check; the first start, ssh-keygen -A
+# and a second start fail, nothing is put back, sshd is not started a third time and the run stops
+$savedTest = ${function:Test-SshdConfig}; $savedNative = ${function:Invoke-Native}; $savedRepair = ${function:Repair-HostKeyAccess}; $savedKeygen = $script:KeygenExe
+Set-Item -Path function:Test-SshdConfig -Value ${function:Test-SshdConfigReal}
+$global:HostKeys = @()
+function Get-HostKeyFiles { @($global:HostKeys) }
+$global:Native = New-Object System.Collections.Generic.List[string]
+function Invoke-Native { param([string]$FilePath, [string[]]$Arguments) $global:Native.Add((Split-Path -Leaf $FilePath) + ' ' + ($Arguments -join ' ')); if ($FilePath -like '*ssh-keygen*') { $global:HostKeys = @([pscustomobject]@{ Name = 'ssh_host_ed25519_key'; FullName = 'x' }) }; [pscustomobject]@{ ExitCode = 0; Output = @() } }
+function Repair-HostKeyAccess { param([switch]$Quiet) $global:Native.Add('repair') }
+$script:KeygenExe = 'C:\Windows\System32\OpenSSH\ssh-keygen.exe'
+$out = Run-Seed; $global:Starts.Clear(); $global:StartResults = @($false, $false, $true)
+$stopped = $false; try { Start-SshService *> $null } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } }
+$cfg = @(Get-Content $script:ConfigFile)
+Check 'first install, real sshd -t check: skipped with a warning, the first start, ssh-keygen -A and a second start fail, nothing put back, the run stops' ($stopped -and $out -match 'sshd -t could not test the new file' -and $out -match 'no host keys yet' -and ($global:Starts -join ',') -eq 'True,True' -and ($global:Native -join ',') -eq 'ssh-keygen.exe -A,repair' -and -not $script:ConfigBackup -and @(Get-ChildItem -LiteralPath $work -Filter 'sshd_config.bak-*').Count -eq 0 -and ($cfg -contains 'PasswordAuthentication no') -and -not ($cfg -contains '#PasswordAuthentication yes') -and $script:R.PasswordSignIn -eq 'off (key sign-in only)' -and $script:Problems.Count -eq 1 -and $script:Problems[0] -match 'sshd does not start' -and $script:R.Service -eq 'not running, automatic') (($global:Starts -join ',') + ' | ' + ($global:Native -join ',') + ' | ' + ($script:Problems -join '|') + ' | ' + $script:R.PasswordSignIn + ' | ' + $script:R.Service + ' | ' + $out)
+Set-Item -Path function:Test-SshdConfig -Value $savedTest; Set-Item -Path function:Invoke-Native -Value $savedNative; Set-Item -Path function:Repair-HostKeyAccess -Value $savedRepair; $script:KeygenExe = $savedKeygen
 Set-Item -Path function:Find-OpenSshTool -Value $savedFind; Set-Item -Path function:Start-SshdOnce -Value $savedStart; Set-Item -Path function:Get-HostKeyFiles -Value $savedHk
 Set-Item -Path function:Show-SshdEvents -Value $savedEv; Set-Item -Path function:Stop-Run -Value $savedStopRun
 Remove-Item function:Get-Service, function:Get-CimInstance
