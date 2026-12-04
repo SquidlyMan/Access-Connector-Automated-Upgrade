@@ -191,10 +191,10 @@ function Show-Help {
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log: one key=value line per run, appended, never truncated. Error log: detail of each failure. Neither contains passwords.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
-    Write-UiText 'With -AllowPasswordsInEventLog, on a server where a policy below is on, the audit line has allowPasswordsInEventLog= with the policies, and the result says where the passwords may be kept.'
+    Write-UiText 'With -AllowPasswordsInEventLog, on a server where a policy below is on, the audit line has allowPasswordsInEventLog= with the policies, and the result says where the passwords may be kept. When the work runs in the run-as task (-RunAsTask, -RunAsUser), the result relayed from the task also names the logs this script found before starting it: the task runs under another account, and a keytab repair checks no policy there.'
     Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
     Write-UiText 'The vendor installer takes the configuration file, PFX, service account and proxy passwords only on its command line. Two Windows policies keep them after the run: "Include command line in process creation events", which writes the command line of every new process to the Security event log (event 4688), and PowerShell module logging, which writes the parameters of the commands this script uses to the PowerShell event log. Those logs are kept, are often forwarded to a central log, and nothing removes the passwords from them.'
-    Write-UiText 'So by default this script refuses an install or upgrade, a dry run too, before any password is read, where either policy is on: Blocked, or DryRunFailed in a dry run. Module logging also stops the repairs (they read a password too); the process command lines do not, because a repair gives the installer nothing on a command line.'
+    Write-UiText 'So by default this script refuses an install or upgrade, a dry run too, before any password is read, where either policy is on: Blocked, or DryRunFailed in a dry run. Module logging also stops a repair that reads a password (a certificate repair, and a keytab repair started with -RunAsTask or -RunAsUser); the process command lines do not, because a repair gives none of the passwords typed for the run to a command line.'
     Write-UiText 'That stops a run on servers hardened to a baseline that turns on command lines in process creation events (for example the CIS Benchmarks and DISA STIGs for Windows Server) or PowerShell module logging; where a domain Group Policy sets it, so turning it off here is undone at the next policy refresh or not allowed by change control; and where the security team is alerted when it changes. There, have the policy lifted for this server during the run, or accept the record with -AllowPasswordsInEventLog and change the passwords afterwards.'
     Write-UiText 'This script cannot see Sysmon or endpoint security software, which can record the same command line whatever this switch says.'
     Write-UiSection 'REQUIREMENTS'
@@ -1176,6 +1176,10 @@ function Test-CommandLineAuditing {
     # there, and that log is kept and often forwarded. Only a machine policy sets this.
     $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'
     try { return ([int](Get-ItemProperty -LiteralPath $k -ErrorAction Stop).ProcessCreationIncludeCmdLine_Enabled -eq 1) } catch { return $false } }
+function Get-PasswordLogNote { param([string[]]$Logs)
+    # The note a result carries where -AllowPasswordsInEventLog let the run go on and $Logs (the
+    # event logs, as Get-PasswordLogCheck names them) may keep the passwords.
+    return ('-AllowPasswordsInEventLog: the passwords of this run may be kept in the ' + (@($Logs) -join ' and the ') + ' of this server; change them') }
 function Get-PasswordLogCheck { param([bool]$ParameterLogging, [bool]$CommandLineAuditing, [bool]$Allow, [bool]$DryRun)
     # What a run does where an event log would keep the passwords (Test-ParameterLogging,
     # Test-CommandLineAuditing). By default it is refused: Refuse is the message, Reason its short
@@ -1203,7 +1207,7 @@ function Get-PasswordLogCheck { param([bool]$ParameterLogging, [bool]$CommandLin
         $that = 'that policy'; if ($why.Count -gt 1) { $that = 'those policies' }
         return [pscustomobject]@{ Refuse = "Not started: $reason. Nothing was changed. Turn $that off for this server while the upgrade runs, or run again with -AllowPasswordsInEventLog to accept that the passwords are kept there, and change them afterwards."; Reason = $reason; Warnings = @(); Policies = @(); Logs = @(); Note = '' }
     }
-    if ($logs.Count) { $note = '-AllowPasswordsInEventLog: the passwords of this run may be kept in the ' + ($logs -join ' and the ') + ' of this server; change them' }
+    if ($logs.Count) { $note = Get-PasswordLogNote $logs }
     elseif ($pol.Count) { $note = '-AllowPasswordsInEventLog: this server keeps process command lines; a real run keeps the passwords in its Security event log (event 4688)' }
     return [pscustomobject]@{ Refuse = ''; Reason = ''; Warnings = @($warn); Policies = @($pol); Logs = @($logs); Note = $note }
 }
@@ -1298,6 +1302,28 @@ function Write-Result { param($Result, [string]$LogDir)
     if ($LogDir) { try { Set-Content -LiteralPath (Join-Path $LogDir 'result.json') -Value $json -Encoding utf8 } catch { } }
     Write-Host ('RESULT_JSON:' + $json)
 }
+function Add-TaskPasswordLog { param([string]$Json)
+    # The result of the run-as task, as this process relays it. Where -AllowPasswordsInEventLog let
+    # this process go on where an event log keeps what it was given (its note is set), the task may
+    # not know: a keytab repair checks no policy in the task, though this process was given the
+    # run-as password, and module logging set for the signed-in user only does not reach the
+    # task's account. So this process's logs are added to the result's PasswordsInEventLog, and
+    # the note in its message names them all, once. A result that names them all already, and
+    # anything that is not a result with a message, is relayed as it is.
+    if (-not $script:PasswordLogNote) { return $Json }
+    try { $r = $Json | ConvertFrom-Json } catch { return $Json }
+    if ($null -eq $r -or -not $r.PSObject.Properties['Message']) { return $Json }
+    $had = @(); if ($r.PSObject.Properties['PasswordsInEventLog']) { $had = @(@($r.PasswordsInEventLog) | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
+    $logs = @($had) + @(@($script:PasswordLogs) | Where-Object { $_ -and ($had -notcontains $_) })
+    $msg = [string]$r.Message
+    $at = -1
+    if ($msg.StartsWith('-AllowPasswordsInEventLog: ')) { $at = 0 } else { $at = $msg.LastIndexOf('; -AllowPasswordsInEventLog: ') }
+    if ($at -ge 0 -and $logs.Count -eq $had.Count) { return $Json }
+    if ($at -ge 0) { $msg = $msg.Substring(0, $at) }
+    $note = $script:PasswordLogNote; if ($logs.Count) { $note = Get-PasswordLogNote $logs }
+    $r.Message = (@($msg, $note) | Where-Object { $_ }) -join '; '
+    $r | Add-Member -NotePropertyName 'PasswordsInEventLog' -NotePropertyValue @($logs) -Force
+    return ($r | ConvertTo-Json -Depth 6 -Compress) }
 function Get-TaskCommand { param([string]$ScriptPath, [string]$JobFile, [string]$SecretsFile, [string]$Extra, [switch]$AllowPasswordsInEventLog, [switch]$SkipDomainCheck, [string]$AuditLog, [string]$ErrorLog)
     # The command a one-time task runs (the run-as task, -Schedule): this script again under
     # Windows PowerShell, -NonInteractive (anything that would ask a question fails at once instead
@@ -1594,8 +1620,9 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         if ($line -match 'UNSUPPORTED - provided|Omnissa nor the author is liable') { return }
         if ($line.StartsWith('RESULT_JSON:')) {
             $script:RunAsSawResult = $true
-            try { $script:RunAsStatus = [string]($line.Substring(12) | ConvertFrom-Json).Status } catch { }
-            Write-Host ('RESULT_JSON:' + (Protect-JsonText $line.Substring(12)))
+            $rj = Add-TaskPasswordLog $line.Substring(12)
+            try { $script:RunAsStatus = [string]($rj | ConvertFrom-Json).Status } catch { }
+            Write-Host ('RESULT_JSON:' + (Protect-JsonText $rj))
         } else { Write-Host (Protect-Text $line) } }
     $enc = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
     $offset = [long]0; $carry = ''; $seenRunning = $false; $timedOut = $false; $idleSamples = 0

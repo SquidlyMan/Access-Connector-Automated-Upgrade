@@ -26,7 +26,7 @@ $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
 $unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogCheck','Write-Result')   # from the helper (pwsh parses it)
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Write-Result','Add-TaskPasswordLog')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
@@ -1206,6 +1206,49 @@ Invoke-TestCase 'helper: the result notes where -AllowPasswordsInEventLog let th
         Assert-Equal ([string](Write-Result -Result ([pscustomobject]@{ Status = 'Verified'; State = 1 }) -LogDir $null 6>&1)) 'RESULT_JSON:{"Status":"Verified","State":1}' 'Verify'
     } finally { $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
 }
+Invoke-TestCase 'helper: the run-as task''s result, relayed, gets the logs and the note of the process that started it (a keytab repair checks nothing in its task); one that names them already is relayed as it is' {
+    $ml = 'PowerShell event log (module logging)'; $cl = 'Security event log (event 4688)'
+    $noteML = Get-PasswordLogNote @($ml)
+    Assert-Equal $noteML '-AllowPasswordsInEventLog: the passwords of this run may be kept in the PowerShell event log (module logging) of this server; change them' 'the note'
+    $task = '{"Status":"Success","Computer":"C1","Before":{"InstalledVersion":"1"},"Message":"keytab rebuilt"}'
+    try {
+        # no note in this process (no switch, or neither policy on): every line as it is
+        $script:PasswordLogNote = ''; $script:PasswordLogs = @()
+        Assert-Equal (Add-TaskPasswordLog $task) $task 'no note'
+        # a keytab repair: this process was given the run-as password under module logging; the task checked nothing
+        $script:PasswordLogNote = $noteML; $script:PasswordLogs = @($ml)
+        Assert-Equal (Add-TaskPasswordLog $task) ('{"Status":"Success","Computer":"C1","Before":{"InstalledVersion":"1"},"Message":"keytab rebuilt; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}') 'keytab repair'
+        Assert-Equal (Add-TaskPasswordLog '{"Status":"DryRunPassed","Message":""}') ('{"Status":"DryRunPassed","Message":"' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}') 'an empty message'
+        # the task saw the same policy: as it is, with one note
+        foreach ($same in @(('{"Status":"Success","Message":"done; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}'), ('{"Status":"Success","Message":"' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}'))) {
+            Assert-Equal (Add-TaskPasswordLog $same) $same 'already noted' }
+        # the task saw the command lines only, this process module logging too (set for the signed-in user only): one note naming both
+        $script:PasswordLogNote = Get-PasswordLogNote @($ml, $cl); $script:PasswordLogs = @($ml, $cl)
+        $both = Add-TaskPasswordLog ('{"Status":"Unhealthy","Message":"only 2 of 3 services running; ' + (Get-PasswordLogNote @($cl)) + '","PasswordsInEventLog":["' + $cl + '"]}')
+        Assert-Equal $both ('{"Status":"Unhealthy","Message":"only 2 of 3 services running; -AllowPasswordsInEventLog: the passwords of this run may be kept in the Security event log (event 4688) and the PowerShell event log (module logging) of this server; change them","PasswordsInEventLog":["' + $cl + '","' + $ml + '"]}') 'one note naming both'
+        # a dry run where this process saw only the command lines: no log, its note added once
+        $script:PasswordLogNote = '-AllowPasswordsInEventLog: this server keeps process command lines; a real run keeps the passwords in its Security event log (event 4688)'; $script:PasswordLogs = @()
+        Assert-Equal (Add-TaskPasswordLog '{"Status":"DryRunPassed","Message":""}') ('{"Status":"DryRunPassed","Message":"' + $script:PasswordLogNote + '","PasswordsInEventLog":[]}') 'a dry run, command lines'
+        $dry = '{"Status":"DryRunPassed","Message":"' + $script:PasswordLogNote + '","PasswordsInEventLog":[]}'
+        Assert-Equal (Add-TaskPasswordLog $dry) $dry 'a dry run, noted by the task'
+        Assert-Equal (Add-TaskPasswordLog '{"Status":"Verified","State":1}') '{"Status":"Verified","State":1}' 'no message'
+        Assert-Equal (Add-TaskPasswordLog 'not a result') 'not a result' 'not JSON'
+        # the relay itself (from the helper): the line the orchestrator reads, its status, and the advice at the end
+        $ra = $hast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$relay' }, $true)
+        Assert-True ($null -ne $ra) 'the relay was not found in the helper'
+        $relay = & ([scriptblock]::Create($ra.Right.Extent.Text))
+        $script:relayed = [System.Collections.Generic.List[string]]::new()
+        function Write-Host { param($Object) $script:relayed.Add([string]$Object) }
+        $script:PasswordLogNote = $noteML; $script:PasswordLogs = @($ml); $script:RunAsSawResult = $false; $script:RunAsStatus = ''
+        & $relay 'Keytab rebuilt.'
+        & $relay ('RESULT_JSON:' + $task)
+        Assert-Equal ($script:relayed -join ' | ') ('Keytab rebuilt. | RESULT_JSON:{"Status":"Success","Computer":"C1","Before":{"InstalledVersion":"1"},"Message":"keytab rebuilt; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}') 'the relayed lines'
+        Assert-Equal "$($script:RunAsSawResult)|$($script:RunAsStatus)" 'True|Success' 'the status read'
+        $r = $script:relayed[1].Substring(12) | ConvertFrom-Json
+        $kept = @($r.PasswordsInEventLog | Where-Object { $_ })
+        Assert-True ((Get-PasswordChangeAdvice @([pscustomobject]@{ Host = 'connector1.example.local'; Logs = $kept })).EndsWith('which the PowerShell event log keeps too.')) 'the advice does not name the run-as account'
+    } finally { $script:PasswordLogNote = ''; $script:PasswordLogs = @(); $script:RunAsSawResult = $false; $script:RunAsStatus = '' }
+}
 Invoke-TestCase 'helper: the audit line names the policies -AllowPasswordsInEventLog overrode, and only then' {
     $wa = $hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-AuditEntry' }, $true)
     . ([scriptblock]::Create(($wa.Extent.Text -creplace '^function Write-AuditEntry', 'function Write-HelperAuditEntry')))
@@ -1350,7 +1393,7 @@ Invoke-TestCase 'masking: the helper carries the same three functions, and both 
     Assert-True ($orchText.Contains('Protect-InstallerLog -Path $lf.FullName -Known @($script:SecretValues)')) 'the orchestrator does not clean its copies with every password registered'
     Assert-True ($helperText.Contains('$known = @($script:SecretValues)') -and $helperText.Contains('Protect-InstallerLog -Path $f.FullName -Known $known')) 'the helper does not clean its logs with every password registered'
     Assert-True ([regex]::IsMatch($helperText, 'Register-Secret \(ConvertTo-PlainText \$s\) \} \}\r?\n(#[^\n]*\n)*Protect-LogFolder \$logDir')) 'the helper does not clean its logs again once the passwords are registered'
-    Assert-True ($helperText.Contains('$json = Protect-JsonText $json') -and $helperText.Contains("Write-Host ('RESULT_JSON:' + (Protect-JsonText `$line.Substring(12)))")) 'the helper does not mask its result line as JSON'
+    Assert-True ($helperText.Contains('$json = Protect-JsonText $json') -and $helperText.Contains("`$rj = Add-TaskPasswordLog `$line.Substring(12)") -and $helperText.Contains("Write-Host ('RESULT_JSON:' + (Protect-JsonText `$rj))")) 'the helper does not mask its result line as JSON'
 }
 Invoke-TestCase 'log folder: a password of 1 to 3 characters is cleaned from the vendor installer logs only; the audit, error and wrapper logs stay as written' {
     $d = Join-Path ([IO.Path]::GetTempPath()) ('acu-test-logdir-' + $PID)
