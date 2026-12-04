@@ -65,7 +65,7 @@ A worked example is in Getting Started, section 11.
 | `Services` | Yes | Comma-separated list of services to install: `DirectorySyncService`, `UserAuthService`, `KerberosAuthService`, `VirtualAppService`. |
 | `ServiceAccount` | With Kerberos Auth or Virtual App | The domain account those services run as, `DOMAIN\name`. Its password is asked at run time and must not contain a double quote. |
 | `Pfx` | With Kerberos Auth | The PFX the Kerberos Auth service presents. One file for all connectors in the entry, so its certificate must name each of them. Without it the installer makes a self-signed certificate. Its password is asked at run time and must not contain a double quote. |
-| `TrustStore` | No | Folder of CA certificates. Only `.pem`, `.cer` and `.crt` files are copied. |
+| `TrustStore` | No | Folder of CA certificates. Only `.pem`, `.cer` and `.crt` files are copied, to `TrustedCerts` in the connector's staging folder, which is emptied first: the installer loads every file there, so a certificate you delete from this folder is not trusted again by the next fresh install or `-ForceReinstall`. A folder with no such file empties it too (the plan warns); if no extra CA is wanted, leave `TrustStore` out. |
 | `Syslog` | No | Syslog target as `host:port`. |
 | `ForceReinstall` | No | `$true` makes every run of this entry uninstall and reinstall a connector already on the installer's version. Usually left `$false` and given on the command line when wanted. |
 | `Connectors` | Yes | The servers, in the order they are done. |
