@@ -71,6 +71,7 @@ These scripts are built and tested offline. They have run in the lab in part: `I
 - The lock is applied only to a folder with that name, never to an arbitrary folder someone copied the scripts into. A `-RemoteStageDir` with another last name is not locked; the run says so in a `[note]` before it starts.
 - The staged files remain after the run: the installer, the tenant configuration file, and the PFX for Kerberos Auth connectors. The PFX is protected by its own password and by the folder's permissions. Remove the files afterwards if your policy requires it.
 - Keytab copies and configuration copies taken before changes are kept in `KeytabBackup` and `CertBackup` under the same folder.
+- `TrustedCerts` under the same folder is emptied before each copy of a group's certificates, because the installer trusts every file in it. A CA certificate removed from the group's `TrustStore` folder, or one from a group the connector belonged to before, is not loaded again. A group without `TrustStore` leaves the folder as it is; it is not passed to the installer.
 
 ## The staging folder on the admin side
 

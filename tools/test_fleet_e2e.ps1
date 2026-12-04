@@ -25,7 +25,7 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem')
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM')
 $helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
@@ -606,6 +606,44 @@ Invoke-TestCase 'result line: passwords masked inside string values only, so key
         Assert-Equal (Protect-JsonText '') '' 'empty'
     } finally { $script:SecretValues.Clear() }
 }
+Invoke-TestCase 'WinRM payload: TrustedCerts on the connector is emptied before the copy, for a group with a TrustStore only; a file left there stops it before the copy' {
+    # The real Get-Payload and Send-PayloadWinRM; stand-ins run the remote blocks here (the
+    # connector is a temporary folder) and copy with the file system's own Copy-Item.
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acu-test-payload-' + $PID)
+    try {
+        $script:StagingRoot = Join-Path $w 'share'; $script:Here = Join-Path $script:StagingRoot 'FleetDeploy'
+        $script:FleetData = @{ InstallScript = 'Silent Install/Install-AccessConnector.ps1'; JavaPatchDir = $null }; $script:HashCache = @{}
+        foreach ($f in 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1','Silent Install/Install-AccessConnector.ps1','Installers/inst.exe','Configs/t1.json','TrustedCerts/B/new-ca.pem','TrustedCerts/B/issuing.crt','TrustedCerts/B/notes.txt') { $null = New-Item -ItemType File -Force -Path (Join-Path $script:StagingRoot $f) }
+        $RemoteStageDir = Join-Path $w 'connector'; $SkipJavaPatch = $false
+        $tc = Join-Path $RemoteStageDir 'TrustedCerts'; $null = New-Item -ItemType Directory -Force -Path $tc
+        foreach ($f in 'retired-ca.pem','group-a.cer','new-ca.pem','old.txt') { Set-Content -LiteralPath (Join-Path $tc $f) -Value 'old' }
+        function Invoke-Command { param($Session, $ArgumentList, $ScriptBlock) $a = @($ArgumentList); & $ScriptBlock @a }
+        function Copy-Item { param([switch]$Force, $ToSession, $LiteralPath, $Destination) Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force }
+        function New-JobJson { param($T) $j = Join-Path $w 'job-local.json'; Set-Content -LiteralPath $j -Value '{}'; $j }
+        function Say { param([string]$Message, [string]$Level) }
+        $names = { @(Get-ChildItem -LiteralPath $tc -File | ForEach-Object { $_.Name } | Sort-Object) -join ',' }
+        $t = @{ Name = 'TENANT1'; Installer = 'Installers/inst.exe'; ConfigFile = 'Configs/t1.json'; TrustStore = 'TrustedCerts/B' }
+        Send-PayloadWinRM -Session 's' -T $t -X @{ Host = 'connector1.example.local' }
+        Assert-Equal (& $names) 'issuing.crt,new-ca.pem' 'TrustedCerts after a run with a TrustStore'
+        Assert-Equal (Get-Content -Raw -LiteralPath (Join-Path $tc 'new-ca.pem')) '' 'new-ca.pem is the staging folder''s copy'
+        Assert-True (Test-Path -LiteralPath (Join-Path $RemoteStageDir 'job.json')) 'job.json not copied'
+        Set-Content -LiteralPath (Join-Path $tc 'kept.pem') -Value 'old'
+        $t.TrustStore = $null
+        Send-PayloadWinRM -Session 's' -T $t -X @{ Host = 'connector1.example.local' }
+        Assert-Equal (& $names) 'issuing.crt,kept.pem,new-ca.pem' 'TrustedCerts after a run without a TrustStore (not passed to the installer, left alone)'
+        # A file that cannot be removed (the stand-in for Remove-Item leaves locked.pem): the block
+        # reports one file left, and Send-PayloadWinRM stops before anything is copied.
+        Remove-Item -LiteralPath (Join-Path $RemoteStageDir 'job.json') -Force
+        Set-Content -LiteralPath (Join-Path $tc 'locked.pem') -Value 'old'
+        function Remove-Item { param([switch]$Force, [Parameter(ValueFromPipeline)]$InputObject)
+            process { if ($InputObject.Name -ne 'locked.pem') { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $InputObject.FullName -Force } } }
+        $t.TrustStore = 'TrustedCerts/B'; $msg = $null
+        try { Send-PayloadWinRM -Session 's' -T $t -X @{ Host = 'connector1.example.local' } } catch { $msg = $_.Exception.Message }
+        Assert-Equal $msg "could not empty $RemoteStageDir\TrustedCerts on connector1.example.local: 1 file(s) left there" 'error when a file is left'
+        Assert-Equal (& $names) 'locked.pem' 'TrustedCerts after the emptying failed (no certificate copied)'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $RemoteStageDir 'job.json'))) 'job.json was copied after the emptying failed'
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 # ================================================================ the real script (not on Windows)
 if ($IsWindows) {
@@ -867,6 +905,83 @@ Invoke-TestCase 'Stage: the first SSH step names ssh''s reason and the hint; the
     $stage4 = Join-Path $remote 'connector4.example.local/ProgramData/AccessConnectorUpdate'
     foreach ($f in 'Invoke-ConnectorUpgradeLocal.ps1','Access-Connector-Installer.exe','job.json','Run-Upgrade.cmd','Logs','TrustedCerts/ca.pem') { Assert-True (Test-Path -LiteralPath (Join-Path $stage4 $f)) "not on connector4: $f" }
 }
+Invoke-TestCase 'Stage: TrustedCerts on the connector is emptied before the copy: a certificate gone from the staging folder is not left there' {
+    if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
+    foreach ($f in 'Installers/Access-Connector-Installer.exe','Configs/tenant2-es-config.json','TrustedCerts/ca.pem') { $null = New-Item -ItemType File -Force -Path (Join-Path $base $f) }
+    $tc = Join-Path $remote 'connector4.example.local/ProgramData/AccessConnectorUpdate/TrustedCerts'
+    $null = New-Item -ItemType Directory -Force -Path $tc
+    foreach ($f in 'retired-ca.pem','other-group.cer','notes.txt') { Set-Content -LiteralPath (Join-Path $tc $f) -Value 'old' }
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local')
+    Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
+    Assert-Equal (@(Get-ChildItem -LiteralPath $tc -File | ForEach-Object { $_.Name }) -join ',') 'ca.pem' 'TrustedCerts on connector4'
+    $empty = @(Get-Calls $sshLog | Where-Object { (Get-SentScript $_) -like "*AccessConnectorUpdate\TrustedCerts'; Get-ChildItem*" })
+    Assert-True ($empty.Count -eq 1) "TrustedCerts emptied $($empty.Count) time(s)"
+    Assert-True ($r.Text -notmatch 'holds no \.pem') 'warned about a TrustStore folder that holds a certificate'
+    # The emptying fails (a folder whose files cannot be removed): the connector's error is named
+    # and no certificate is copied. Not as root, who may remove them anyway.
+    if ((& id -u) -ne '0') {
+        Set-Content -LiteralPath (Join-Path $tc 'retired-ca.pem') -Value 'old'
+        & chmod 555 $tc
+        try {
+            Clear-Calls
+            $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local')
+        } finally { & chmod 755 $tc }
+        Assert-True ($r.Code -eq 1) "exit $($r.Code): $($r.Text)"
+        Assert-True ($r.Text -match 'signed in to connector4\.example\.local over SSH, but could not empty C:\\ProgramData\\AccessConnectorUpdate\\TrustedCerts: ') "message: $($r.Text)"
+        Assert-True (-not (@(Get-Calls $scpLog) -match 'ca\.pem')) 'a certificate was copied'
+    }
+    # A TrustStore folder with no .pem, .cer or .crt file in it (here only a .der): the plan warns,
+    # and the connector's folder is still emptied, with nothing copied there.
+    Set-Content -LiteralPath (Join-Path $tc 'retired-ca.pem') -Value 'old'
+    Rename-Item -LiteralPath (Join-Path $base 'TrustedCerts/ca.pem') -NewName 'ca.der'
+    try {
+        Clear-Calls
+        $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local')
+    } finally { Rename-Item -LiteralPath (Join-Path $base 'TrustedCerts/ca.der') -NewName 'ca.pem' }
+    Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match '\[note\] TENANT2: its TrustStore folder TrustedCerts holds no \.pem, \.cer or \.crt file, so TrustedCerts on its connectors is emptied') "no warning: $($r.Text)"
+    Assert-Equal (@(Get-ChildItem -LiteralPath $tc -File | ForEach-Object { $_.Name }) -join ',') '' 'TrustedCerts on connector4 when the staging folder holds no certificate'
+    # A TrustStore folder this account cannot list: no warning and no raw error before the plan;
+    # Get-Payload names the error for the connector, which stops before its folder is emptied.
+    # Not as root, who may list it anyway.
+    if ((& id -u) -ne '0') {
+        Set-Content -LiteralPath (Join-Path $tc 'retired-ca.pem') -Value 'old'
+        & chmod 000 (Join-Path $base 'TrustedCerts')
+        try {
+            Clear-Calls
+            $r = Invoke-Tool @('-Mode', 'Stage', '-Tenant', 'TENANT2', '-Connector', 'connector4.example.local')
+        } finally { & chmod 755 (Join-Path $base 'TrustedCerts') }
+        Assert-True ($r.Code -eq 1) "unreadable TrustStore folder: exit $($r.Code): $($r.Text)"
+        Assert-True ($r.Text -notmatch 'holds no \.pem') "unreadable TrustStore folder: warned: $($r.Text)"
+        Assert-True ($r.Text -match 'connector4\.example\.local: .*denied') "unreadable TrustStore folder: connector's error: $($r.Text)"
+        $empty = @(Get-Calls $sshLog | Where-Object { (Get-SentScript $_) -like "*AccessConnectorUpdate\TrustedCerts'; Get-ChildItem*" })
+        Assert-True ($empty.Count -eq 0) "unreadable TrustStore folder: TrustedCerts emptied $($empty.Count) time(s)"
+        Assert-Equal (@(Get-ChildItem -LiteralPath $tc -File | ForEach-Object { $_.Name }) -join ',') 'retired-ca.pem' 'TrustedCerts on connector4 when the TrustStore folder cannot be listed'
+        Remove-Item -LiteralPath (Join-Path $tc 'retired-ca.pem') -Force
+    }
+    # A group without TrustStore (a hand-written fleet file whose TENANT2 has none): the folder is
+    # not passed to the installer, so it is left as it is and the emptying script is never sent.
+    $noTs = Join-Path $fd 'fleet.notruststore.psd1'
+    [IO.File]::WriteAllText($noTs, @"
+@{
+    InstallScript = 'Silent Install\Install-AccessConnector.ps1'
+    Tenants = @(
+        @{ Name = 'TENANT2'; Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant2-es-config.json'; Services = 'DirectorySyncService,UserAuthService,VirtualAppService'; ServiceAccount = 'EXAMPLE\svc-access'
+           Connectors = @( @{ Host = 'connector4.example.local' } ) }
+    )
+}
+"@)
+    Set-Content -LiteralPath (Join-Path $tc 'kept.pem') -Value 'old'
+    try {
+        Clear-Calls
+        $r = Invoke-Tool @('-Fleet', 'notruststore', '-Mode', 'Stage', '-Connector', 'connector4.example.local')
+    } finally { Remove-Item -LiteralPath $noTs -Force -ErrorAction SilentlyContinue }
+    Assert-True ($r.Code -eq 0 -and $r.Text -match 'connector4\.example\.local: staged in ') "without TrustStore: exit $($r.Code): $($r.Text)"
+    $empty = @(Get-Calls $sshLog | Where-Object { (Get-SentScript $_) -like "*AccessConnectorUpdate\TrustedCerts'; Get-ChildItem*" })
+    Assert-True ($empty.Count -eq 0) "without TrustStore: TrustedCerts emptied $($empty.Count) time(s)"
+    Assert-Equal (@(Get-ChildItem -LiteralPath $tc -File | ForEach-Object { $_.Name }) -join ',') 'kept.pem' 'TrustedCerts on connector4 for a group without TrustStore'
+}
 Invoke-TestCase 'Stage: signed in, but the folder could not be made: the connector''s own error is named' {
     if (-not (Test-Path -LiteralPath (Join-Path $fd 'fleet.psd1'))) { $null = Invoke-Tool @('-ImportFleet', $csv) }
     Set-FakeSsh @{ FAKE_SSH_PS_ERROR = "New-Item : Access to the path 'C:\ProgramData\AccessConnectorUpdate' is denied." }; Clear-Calls
@@ -997,6 +1112,11 @@ Invoke-TestCase 'Verify: a red line gives exit 1 and one error-log entry naming 
     $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
     Assert-True ($line -match ' outcome=FAILED ' -and $line -match ' stage=verify ' -and $line -match 'detail="notRead=0 red=1"') "audit line: $line"
     Assert-True ($r.Text -notmatch 'SSH sign-in checked') 'Verify ran the sign-in check'
+    # Verify copies the helper only: TrustedCerts on the connectors is left alone, also for a
+    # group with TrustStore (connector4, TENANT2), and its emptying script is never sent.
+    Assert-True (@(Get-Calls $sshLog | Where-Object { $_ -match 'connector4\.example\.local' }).Count -gt 0) 'Verify did not reach connector4'
+    $empty = @(Get-Calls $sshLog | Where-Object { (Get-SentScript $_) -like "*AccessConnectorUpdate\TrustedCerts'; Get-ChildItem*" })
+    Assert-True ($empty.Count -eq 0) "Verify emptied TrustedCerts $($empty.Count) time(s)"
 }
 Invoke-TestCase 'Verify: green and yellow lines only: exit 0, nothing in the error log' {
     $err = Join-Path $base 'verify-errors-2.log'

@@ -34,7 +34,7 @@ Copied to `C:\ProgramData\AccessConnectorUpdate` on the connector (changeable wi
 | The installer `.exe` | Skipped when a copy with the same SHA-256 hash is already there; verified by hash after copying |
 | The tenant's `es-config.json` | |
 | The Kerberos PFX | Only when the tenant has a `Pfx` |
-| `TrustedCerts\` | `.pem`, `.cer`, `.crt` files only |
+| `TrustedCerts\` | Only when the group has `TrustStore`: its `.pem`, `.cer` and `.crt` files only. The folder on the connector is emptied first, in every mode that copies these files (a run, a dry run and `-Mode Stage`), because the installer loads every file in it: it holds the group's current certificates and nothing left from an earlier run or another group. When a file there cannot be removed, nothing is copied and that connector stops. A group without `TrustStore` leaves the folder as it is |
 | `Java4shellPatch\` | Only when `JavaPatchDir` is set and `-SkipJavaPatch` is not |
 | `job.json` | What to install: file names, services, service account name, syslog, install folder, FIPS mode, ports, proxy host, port, user and direct hosts, flags. No passwords. |
 | `Run-Upgrade.cmd` | Lets you run the same job by hand on the connector |

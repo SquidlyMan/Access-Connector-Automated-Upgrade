@@ -784,6 +784,14 @@ function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also
     if ($r.ExitCode -ne 0 -or ($r.Lines -notcontains 'ok')) { throw (Get-SshStepError -Conn $Conn -Result $r -What "create $RemoteStageDir" -KeyFile $SshKey) }
     if ($RunnerOnly) { Copy-ScpTo $Conn (@((Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1')) + @($Also)) $RemoteStageDir; return }
     $payload = Get-Payload $T
+    # The installer loads every file in TrustedCerts, so the folder must hold the group's current
+    # certificates only: one removed from the staging folder, or left by another group, would be
+    # trusted again. Emptied here, before the copy; 'ok' only when no file is left.
+    if ($T.TrustStore) {
+        $clr = "`$ErrorActionPreference='Stop'; `$d='$RemoteStageDir\TrustedCerts'; Get-ChildItem -LiteralPath `$d -File -Force | Remove-Item -Force; `$left=@(Get-ChildItem -LiteralPath `$d -File -Force); if(`$left.Count){'not removed: ' + ((`$left | ForEach-Object { `$_.Name }) -join ', ')}else{'ok'}"
+        $r = Invoke-SshPs $Conn $clr
+        if ($r.ExitCode -ne 0 -or ($r.Lines -notcontains 'ok')) { throw (Get-SshStepError -Conn $Conn -Result $r -What "empty $RemoteStageDir\TrustedCerts" -KeyFile $SshKey) }
+    }
     foreach ($sub in $payload.Keys) {
         if ($payload[$sub].Count -eq 0) { continue }
         $dir = if ($sub) { "$RemoteStageDir\$sub" } else { $RemoteStageDir }
@@ -2709,6 +2717,20 @@ if ($Mode -notin 'Verify','RepairKeytab') {
         if ($gaps.Count) { $short.Add($t); foreach ($g in $gaps) { $missing.Add($g) } }
         if (-not $certOnly -and (-not $t.Installer -or -not $t.ConfigFile -or -not $t.Services)) { $missing.Add("$($t.Name): Installer, ConfigFile and Services are required") }
         if (($t.Services -match 'KerberosAuthService') -and -not $t.Pfx) { Say "[note] $($t.Name) installs KerberosAuthService without a Pfx; the installer will use a self-signed certificate." 'WARN' }
+        # TrustedCerts on the connector is emptied before the group's certificates are copied, so a
+        # TrustStore folder holding none (by mistake, or only .der or .p7b files) leaves it empty.
+        # A folder this account cannot list gets no warning: Get-Payload names that error for each
+        # of the group's connectors, before their folder is emptied.
+        if (($Mode -in 'SSH','WinRM','Stage') -and $t.TrustStore) {
+            $tsDir = Join-Path $script:StagingRoot $t.TrustStore
+            $tsCerts = $null
+            if (Test-Path -LiteralPath $tsDir -PathType Container) {
+                try { $tsCerts = @(Get-ChildItem -LiteralPath $tsDir -File -ErrorAction Stop | Where-Object { $_.Extension -match '(?i)^\.(pem|cer|crt)$' }) } catch { $tsCerts = $null }
+            }
+            if ($null -ne $tsCerts -and -not $tsCerts.Count) {
+                Say "[note] $($t.Name): its TrustStore folder $($t.TrustStore) holds no .pem, .cer or .crt file, so TrustedCerts on its connectors is emptied and nothing is copied there; the next fresh install or -ForceReinstall then trusts no extra CA certificate. Add the certificates to that folder, or remove TrustStore from the entry if none are wanted." 'WARN'
+            }
+        }
     }
     if ($missing.Count) {
         $msg = "Files this run needs are missing under $($script:StagingRoot):`n" + (($missing | ForEach-Object { "  $_" }) -join "`n")
@@ -2893,9 +2915,14 @@ $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $haltedTenants = @{}; $haltAll = $false
 
 function Send-PayloadWinRM { param($Session, $T, $X)
-    Invoke-Command -Session $Session -ArgumentList $RemoteStageDir -ScriptBlock { param($d)
-        foreach ($p in $d, "$d\Logs", "$d\TrustedCerts", "$d\Java4shellPatch") { if (-not (Test-Path $p)) { $null = New-Item -ItemType Directory -Path $p -Force } } }
     $payload = Get-Payload $T
+    # As over SSH: TrustedCerts is emptied before the copy (the installer loads every file in it),
+    # for a group with a TrustStore. The block returns the number of files left there.
+    $clear = [bool]$T.TrustStore
+    $left = Invoke-Command -Session $Session -ArgumentList $RemoteStageDir, $clear -ScriptBlock { param($d, $c)
+        foreach ($p in $d, "$d\Logs", "$d\TrustedCerts", "$d\Java4shellPatch") { if (-not (Test-Path $p)) { $null = New-Item -ItemType Directory -Path $p -Force } }
+        if ($c) { Get-ChildItem -LiteralPath "$d\TrustedCerts" -File -Force | Remove-Item -Force; @(Get-ChildItem -LiteralPath "$d\TrustedCerts" -File -Force).Count } else { 0 } }
+    if (@($left)[-1] -ne 0) { throw "could not empty $RemoteStageDir\TrustedCerts on $($X.Host): $(@($left)[-1]) file(s) left there" }
     foreach ($sub in $payload.Keys) { foreach ($f in $payload[$sub]) {
         $d = if ($sub) { Join-Path $RemoteStageDir $sub } else { $RemoteStageDir }
         Copy-Item -ToSession $Session -Force -LiteralPath $f -Destination (Join-Path $d (Split-Path $f -Leaf)) } }
