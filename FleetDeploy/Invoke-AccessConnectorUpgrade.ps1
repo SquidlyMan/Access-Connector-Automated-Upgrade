@@ -21,6 +21,7 @@ param(
     [switch]$Reapply,
     [switch]$SkipJavaPatch,
     [switch]$SkipDomainCheck,
+    [switch]$AllowPasswordsInEventLog,
     [string]$SshUser,
     [string]$SshKey,
     [string]$RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate',
@@ -57,6 +58,8 @@ $script:StageFolderText = $null
 # where Get-StageRunAs must not find one left in the caller's session).
 $runAs = @{}
 $script:Supplied = [System.Collections.Generic.HashSet[string]]::new([string[]]$PSBoundParameters.Keys)
+# -AllowPasswordsInEventLog has an effect only in the modes where the helper is given passwords
+$script:AllowPasswordsKept = $AllowPasswordsInEventLog.IsPresent -and ($Mode -in @('SSH','WinRM','Stage','RepairKeytab','RepairCertificate')) -and -not $script:Supplied.Contains('ImportFleet')
 # Screen spacing: what the last relayed line was, so blank lines go in once and only where wanted.
 $script:Rm = @{ Prev = ''; Blank = $false; InBlock = $false; AtGap = $false }
 
@@ -144,6 +147,8 @@ function Write-UiParam { param([string]$Flag, [string]$Desc)
     $col = 26
     $lines = @(Get-WrappedLines -Text $Desc -Width ($script:UiWidth - $col))
     $pad = "  $Flag".PadRight($col); $first = $true
+    # a flag too long for its column goes on a line of its own, the text under it
+    if (("  $Flag").Length -ge $col) { Write-Host ($script:ui.Flag + "  $Flag" + $script:ui.Reset); $first = $false }
     foreach ($l in $lines) {
         if ($first) { Write-Host ($script:ui.Flag + $pad + $script:ui.Reset + $script:ui.Text + $l + $script:ui.Reset); $first = $false }
         else { Write-Host ($script:ui.Text + (' ' * $col) + $l + $script:ui.Reset) }
@@ -251,7 +256,7 @@ function Show-Help {
     Write-UiText 'On connectors with the Kerberos Auth service and a PFX, an upgrade ends by putting the PFX certificate back on that service and checking that it is the one served. (The vendor installer does not carry it through an upgrade; it makes a certificate of its own.)'
     Write-UiSection 'DESCRIPTION'
     Write-UiText 'Reads a fleet file (.psd1) listing tenants and their connectors. For each connector it copies the installer, the tenant config file, the trust certificates, the Kerberos PFX and the patch to local disk on the connector, then runs Invoke-ConnectorUpgradeLocal.ps1 there. That helper runs Install-AccessConnector.ps1, the vendor patch script and a health check.'
-    Write-UiText 'Passwords are asked once per tenant at hidden prompts. In SSH mode they travel inside the SSH session on standard input; they are never placed on a command line by this script, in the fleet file or in a log. (The vendor installer itself receives them on its own command line on the connector and records them, base64-encoded, in its own log; that is an installer limitation. This tool replaces them with asterisks in that log after every install.)'
+    Write-UiText 'Passwords are asked once per tenant at hidden prompts. In SSH mode they travel inside the SSH session on standard input; they are never placed on a command line by this script, in the fleet file or in a log. (The vendor installer itself receives them on its own command line on the connector and records them, base64-encoded, in its own log; that is an installer limitation. This tool replaces them with asterisks in that log after every install. A connector whose event log would keep them is refused: see NOTES.)'
     Write-UiText 'Before anything is asked, an upgrade or dry run over SSH and the two repair modes check the SSH sign-in on every selected connector. When one fails, the run stops there with exit code 1: each failing connector is named with SSH''s own reason and, when that reason suggests one, a hint; nothing is changed and no password is asked.'
     Write-UiSection 'INSTALLER SETTINGS FROM THE FLEET FILE'
     Write-UiText 'Besides the services, certificates, service account and syslog target, a fleet entry can set the install folder (InstallDir), FIPS mode (EnableFips), the four service ports (DirectorySyncPort, UserAuthPort, KerberosAuthPort, VirtualAppPort) and an outbound proxy (ProxyHost, ProxyPort, ProxyUser, NonProxyHosts). They are checked before any connector is contacted and shown in the plan. When ProxyUser is set, the proxy password is asked at run time with the others. A misspelt setting is named in a note.'
@@ -281,6 +286,7 @@ function Show-Help {
     Write-UiParam '-Reapply' 'RepairCertificate only: install the PFX certificate even when the connector already serves it, or when the certificate does not name the connector.'
     Write-UiParam '-SkipJavaPatch' 'Do not run the Java4Shell patch after the upgrade, even when the fleet file names its folder.'
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when the sign-in used on the connector cannot query Active Directory. The upgrade then leaves an empty keytab, and Kerberos sign-in stays broken until setupKerberos.ps1 is run there by a domain admin.'
+    Write-UiParam '-AllowPasswordsInEventLog' 'Do not refuse a connector whose event log would keep the passwords (see NOTES): one where the module logging policy records PowerShell command parameters, or the policy "Include command line in process creation events" records the vendor installer''s command line (event 4688). Off by default. Each such connector prints a WARN naming the policy, its result and both audit logs say the switch was used, and the run ends by naming those connectors: change the passwords afterwards. No effect on a connector where neither policy is on. SSH, WinRM, Stage and the repair modes.'
     Write-UiParam '-SshUser <name>' 'SSH account. Default: per connector in the fleet file, else administrator.'
     Write-UiParam '-SshKey <path>' 'SSH private key file. Default: your ssh configuration or agent.'
     Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate. A full path whose folder names hold only letters, digits, dot, dash and underscore (no spaces). A folder that is or holds a link (junction or symbolic link) is refused, whatever its name. Only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, over SSH and WinRM alike, and refused when another account owns anything in it, or any account but Administrators and SYSTEM has an entry of its own there. Give a folder whose parent only administrators can change, as C:\ProgramData.'
@@ -337,12 +343,24 @@ function Show-Help {
     Write-UiCaption '# Put the PFX certificate back on the Kerberos service after an upgrade'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Mode RepairCertificate `'
     Write-UiCmd '    -Tenant TENANT1 -SshKey ~/.ssh/connector_ed25519'
+    Write-Host ''
+    Write-UiCaption '# Upgrade where the connectors keep process command lines (event 4688)'
+    Write-UiCaption '# and the policy cannot be lifted: accept that the Security log keeps'
+    Write-UiCaption '# the passwords, then change them (see NOTES)'
+    Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 `'
+    Write-UiCmd '    -SshKey ~/.ssh/connector_ed25519 -AllowPasswordsInEventLog'
     Write-UiSection 'OUTPUT'
     Write-UiText 'A per-connector line on screen, a summary grouped by tenant, a CSV, and each connector''s logs copied to the central log folder named in the fleet file. Screen output is wrapped to the divider width; the logs keep the original unwrapped lines. Exit code 0 when every selected connector succeeded, otherwise 1.'
     Write-UiText '-ImportFleet writes the fleet file (and keeps a replaced one as <file>.bak-<date>); exit code 0 when it was written, or with -DryRun when the spreadsheet is usable, otherwise 1. -Mode Discover writes the draft spreadsheet; exit code 1 when any host could not be read.'
     Write-UiText '-Mode Verify: exit code 1 when a connector could not be read or its line is red (a service not running, the Kerberos keytab empty or missing, or, for a group with a Pfx, a certificate that is not a proper one), with an error-log entry for each red connector naming what is red. Yellow lines (nothing installed, a Java process without the patch flag) keep exit code 0.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome. Error log (-ErrorLog): the detail of each failure. Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector; a password shorter than 4 characters only in those installer logs, because anywhere else it cannot be told from ordinary text.'
+    Write-UiText 'With -AllowPasswordsInEventLog the audit line has allowPasswordsInEventLog=True, and its detail names each connector where a policy below was on (passwordsInEventLog=); the helper''s audit line on such a connector names the policies.'
+    Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
+    Write-UiText 'The vendor installer takes the configuration file, PFX, service account and proxy passwords only on its command line. Two Windows policies on a connector keep them after the run: "Include command line in process creation events", which writes the command line of every new process to the Security event log (event 4688), and PowerShell module logging, which writes the parameters of the commands the helper uses to the PowerShell event log. Those logs are kept, are often forwarded to a central log, and nothing removes the passwords from them.'
+    Write-UiText 'So by default the helper refuses an install or upgrade, a dry run too, before any password is read, on a connector where either policy is on: Blocked, or DryRunFailed in a dry run. Module logging also stops the repair modes, which give the helper a password too.'
+    Write-UiText 'That stops a run on connectors hardened to a baseline that turns on command lines in process creation events (for example the CIS Benchmarks and DISA STIGs for Windows Server) or PowerShell module logging; where a domain Group Policy sets it, so turning it off on the server is undone at the next policy refresh or not allowed by change control; and where the security team is alerted when it changes. There, have the policy lifted for the connectors during the run, or accept the record with -AllowPasswordsInEventLog and change the passwords afterwards (EXAMPLES).'
+    Write-UiText '-Yes does not accept it: an unattended run with -Yes is still refused. Nor does -SkipDomainCheck, which is about the Kerberos keytab. The tool cannot see Sysmon or endpoint security software, which can record the same command line whatever this switch says.'
     Write-UiSection 'REQUIREMENTS'
     Write-UiText 'PowerShell 7 or later (pwsh) on the machine running this script; it refuses to start under Windows PowerShell 5.1. The connectors need only the Windows PowerShell 5.1 that Windows Server has. SSH, Stage, Verify and the repair modes need ssh and scp on the PATH and key sign-in to each connector; Discover needs ssh only. -ImportFleet needs neither. WinRM mode needs Windows and PowerShell remoting enabled on the connectors. The staging share must be readable from the machine running this script.'
     Write-UiSection 'ABOUT'
@@ -381,6 +399,16 @@ function Get-QuotedSecretProblem { param([System.Collections.IDictionary]$Secret
     if ($bad.Count -eq 0) { return '' }
     $what = if ($bad.Count -eq 1) { "$($bad[0]) password for $Tenant contains" } else { (@($bad[0..($bad.Count - 2)]) -join ', ') + " and $($bad[-1]) passwords for $Tenant each contain" }
     return "The $what a double quote, which the installer's command line cannot carry. Nothing was changed." }
+# The end of a run that -AllowPasswordsInEventLog let go on where an event log keeps the passwords:
+# which connectors and logs, and which passwords to change. $Kept: objects with Host and Logs, as
+# the helper's PasswordsInEventLog names them. Module logging also keeps the Windows password of
+# the account a scheduled task ran as (Register-ScheduledTask -Password).
+function Get-PasswordChangeAdvice { param([object[]]$Kept)
+    $lines = @(foreach ($k in $Kept) { '  ' + $k.Host + ': ' + (@($k.Logs) -join ', ') })
+    $task = [bool](@($Kept | ForEach-Object { @($_.Logs) } | Where-Object { $_ -like 'PowerShell event log*' }).Count)
+    return ("-AllowPasswordsInEventLog: the passwords given to this run may be kept in an event log on $(@($Kept).Count) connector(s):`n" + ($lines -join "`n") + "`n" +
+        'Change the passwords this run used, so that what those logs keep is of no use: the configuration file, PFX, service account and proxy passwords, as this run used them' +
+        $(if ($task) { ', and the Windows password of the account a scheduled task ran as (-RunAsCredential, its prompt, or the WinRM sign-in), which the PowerShell event log keeps too.' } else { '.' })) }
 function Resolve-LogPath { param([string]$Value, [string]$DefaultName)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
     $v = $Value.Trim()
@@ -423,6 +451,7 @@ function Write-AuditEntry { param([ValidateSet('SUCCESS','FAILED')][string]$Outc
     if (-not $script:AuditPath -or $script:AuditWritten) { return }
     $f = [ordered]@{ time=(Get-Date).ToString('o'); user=[Environment]::UserName; host=[Environment]::MachineName
         script=$script:Name; version=$script:Version; mode=$(if ($script:Supplied.Contains('ImportFleet')) { 'ImportFleet' } else { $Mode }); dryRun=[bool]$DryRun; outcome=$Outcome }
+    if ($script:AllowPasswordsKept) { $f['allowPasswordsInEventLog'] = $true }
     if ($Stage) { $f['stage'] = $Stage }
     if ($Rows -ge 0) { $f['connectors'] = $Rows }
     $f['durationSec'] = [math]::Round(((Get-Date) - $script:Started).TotalSeconds, 1)
@@ -778,6 +807,7 @@ function New-JobJson { param($T)
         ForceReinstall = [bool]($ForceReinstall -or $T.ForceReinstall)
         DryRun = [bool]$DryRun; ApplyJavaPatch = [bool](-not $SkipJavaPatch -and $script:FleetData.JavaPatchDir)
         SkipDomainCheck = [bool]$SkipDomainCheck
+        AllowPasswordsInEventLog = [bool]$AllowPasswordsInEventLog
         # installer settings passed through to Install-AccessConnector.ps1 (null = installer default)
         InstallDir = $(if ($T.InstallDir) { ([string]$T.InstallDir).TrimEnd('\') } else { $null })
         EnableFips = [bool]$T.EnableFips
@@ -2374,7 +2404,7 @@ function Export-DiscoveredCsv { param($Rows, [string]$Path)
 function Invoke-FleetImport {
     # -ImportFleet: spreadsheet (csv, txt, tsv, xlsx) -> checked -> fleet file. Contacts no connector.
     $src = $ImportFleet
-    foreach ($n in 'Mode','Tenant','Connector','ForceReinstall','Reapply','SkipJavaPatch','SkipDomainCheck','SshUser','SshKey','RemoteStageDir','Credential','RunAsCredential','Authentication','Parallel','ParallelTenants','ContinueOtherTenants','ExportCsv') {
+    foreach ($n in 'Mode','Tenant','Connector','ForceReinstall','Reapply','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','SshUser','SshKey','RemoteStageDir','Credential','RunAsCredential','Authentication','Parallel','ParallelTenants','ContinueOtherTenants','ExportCsv') {
         if ($script:Supplied.Contains($n)) { Say "[ignored] -$n has no effect with -ImportFleet." 'WARN' } }
     if ($Fleet -and $script:Supplied.Contains('FleetConfig')) { Say '[ignored] -Fleet: -FleetConfig names the file directly.' 'WARN' }
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Stop-Run "Spreadsheet not found: $src" 'import' }
@@ -2673,7 +2703,7 @@ if ($Mode -eq 'RepairKeytab') { foreach ($n in 'ForceReinstall','SkipJavaPatch',
 if ($Mode -eq 'WinRM')  { foreach ($n in 'SshUser','SshKey') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n applies only to SSH, Stage and Verify modes.") } } }
 if ($Mode -in 'Verify','Stage') { if ($script:Supplied.Contains('RunAsCredential')) { $warn.Add("[ignored] -RunAsCredential has no effect with -Mode $Mode.") } }
 if ($SkipDomainCheck -and $script:Supplied.Contains('RunAsCredential')) { $warn.Add('[ignored] -RunAsCredential: -SkipDomainCheck upgrades from the remote sign-in directly.') }
-if ($Mode -eq 'Verify') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','Yes','ContinueOtherTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Verify.") } } }
+if ($Mode -eq 'Verify') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','Yes','ContinueOtherTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Verify.") } } }
 if ($Mode -eq 'Stage')  { foreach ($n in 'Yes','ContinueOtherTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Stage.") } }
     if ($DryRun) { $warn.Add('[note] -DryRun with -Mode Stage writes a dry-run job; Run-Upgrade.cmd will then only pre-flight.') } }
 if ($Mode -in 'Verify','Stage') { foreach ($n in 'Parallel','ParallelTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode $Mode.") } } }
@@ -2681,7 +2711,7 @@ if ($Fleet -and $script:Supplied.Contains('FleetConfig')) { $warn.Add('[ignored]
 if ($Parallel -and $ParallelTenants) { $warn.Add('[ignored] -ParallelTenants: -Parallel already runs every selected connector at once.') }
 if ($Parallel -and $ContinueOtherTenants) { $warn.Add('[ignored] -ContinueOtherTenants: with -Parallel everything starts together, so there is nothing left to stop; a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task, stops every connector not yet started.') }
 if ($DryRun -and $ForceReinstall) { $warn.Add('[note] -ForceReinstall with -DryRun only changes the planned action shown; nothing is uninstalled.') }
-if ($Mode -eq 'Discover') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','Yes','ContinueOtherTenants','Parallel','ParallelTenants','RunAsCredential','RemoteStageDir') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Discover.") } } }
+if ($Mode -eq 'Discover') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','Yes','ContinueOtherTenants','Parallel','ParallelTenants','RunAsCredential','RemoteStageDir') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Discover.") } } }
 if ($Mode -ne 'Discover' -and $script:Supplied.Contains('ExportCsv')) { $warn.Add('[ignored] -ExportCsv applies only to -Mode Discover.') }
 if ($Mode -ne 'Discover' -and ($RemoteStageDir -split '\\')[-1] -ne 'AccessConnectorUpdate') { $warn.Add("[note] -RemoteStageDir: only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, so $RemoteStageDir keeps the permissions it inherits. Make sure only administrators can read or change it.") }
 if ($SkipJavaPatch -and -not $DryRun -and $Mode -notin 'Verify','Discover') { $warn.Add('[note] -SkipJavaPatch: an upgrade may reset the service XML files, leaving the connector without the Java4Shell patch.') }
@@ -2870,6 +2900,7 @@ if ($same.Count -eq 1 -and $same[0]) { & $planLine $(if ($Mode -in 'RepairKeytab
 if ($Mode -in 'SSH','WinRM','Stage') {
     foreach ($t in $planTenants) { $o = Format-TenantOptions $t; if ($o) { & $planLine 'Settings' "$($t.Name): $o" } }
 }
+if ($script:AllowPasswordsKept) { & $planLine 'Event logs' '-AllowPasswordsInEventLog: a connector whose event log would keep the passwords (module logging, or process command lines in event 4688) is not refused; it warns, and its passwords are to be changed after the run.' }
 Write-Host ''
 for ($i = 0; $i -lt $plan.Count; $i++) {
     $x = $plan[$i]
@@ -2943,6 +2974,7 @@ if (-not $DryRun -and -not $Yes) {
     elseif ($Mode -eq 'RepairCertificate') { Write-UiWarn 'On each connector the Kerberos Auth service is stopped, given the certificate from the PFX and started again. Kerberos sign-in through that connector stops for a few minutes. The other services keep running.' }
     else { Write-UiWarn 'Each connector''s services stop for roughly 10 minutes while it upgrades.' }
     if ($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate') { Write-UiWarn '-Parallel: ALL selected connectors upgrade at the same time. Each tenant is fully offline until its connectors finish, and one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task. The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped domain admin password is tried once.' }
+    if ($script:AllowPasswordsKept) { Write-UiWarn '-AllowPasswordsInEventLog: a connector whose event log would keep the passwords (module logging, or process command lines in event 4688) is not refused. The passwords then stay in that log, and are often forwarded to a central log: change them after the run.' }
     $a = Read-UiConfirm '  Type YES to continue'
     if ($a -cne 'YES') { Stop-Run 'Not confirmed. Nothing was changed.' 'confirm' }
 }
@@ -3107,6 +3139,8 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
         }
         if ($Mode -eq 'RepairKeytab') { $extra = ' -RepairKeytab' + $(if ($DryRun) { ' -CheckOnly' } else { '' }) + $extra }
         if ($Mode -eq 'RepairCertificate') { $extra = ' -RepairCertificate -CertFile ' + (Split-Path ([string]$t.Pfx) -Leaf) + $(if ($DryRun) { ' -CheckOnly' } else { '' }) + $(if ($Reapply) { ' -Reapply' } else { '' }) }
+        # An upgrade has the switch in job.json; a repair sends no job file, so it goes here.
+        if ($AllowPasswordsInEventLog -and $Mode -in 'RepairKeytab','RepairCertificate') { $extra += ' -AllowPasswordsInEventLog' }
         $p = Start-SshHelperProcess -Conn $X -Command "powershell -NoProfile -ExecutionPolicy Bypass -File $RemoteStageDir\Invoke-ConnectorUpgradeLocal.ps1 -SecretsFromStdin$extra 2>&1"
         $errTask = $p.StandardError.ReadToEndAsync()
         foreach ($l in $b64) { $p.StandardInput.WriteLine($l) }
@@ -3190,6 +3224,8 @@ function Complete-ConnectorRun { param($H)
 
 # Batches: connectors in one batch run together; batches run one after another.
 $batches = [System.Collections.Generic.List[object]]::new()
+# connectors that -AllowPasswordsInEventLog let go on where an event log keeps the passwords
+$passwordsKept = [System.Collections.Generic.List[object]]::new()
 if ($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate') { $batches.Add(@($plan)) }
 elseif ($ParallelTenants -and $Mode -notin 'RepairKeytab','RepairCertificate') {
     $groups = @(foreach ($pt in $planTenants) { ,@($plan | Where-Object { $_.Tenant.Name -eq $pt.Name }) })
@@ -3241,6 +3277,8 @@ foreach ($batch in $batches) {
             $r = Complete-ConnectorRun -H $e.H
             if (-not $r) { throw 'the connector returned no result (see the output above)' }
             $row.Status = $r.Status; $row.InstallerExit = $r.InstallerExit; $row.PatchExit = $r.PatchExit; $row.Message = $r.Message
+            $keptLogs = @($r.PasswordsInEventLog | Where-Object { $_ })
+            if ($keptLogs.Count) { $passwordsKept.Add([pscustomobject]@{ Host = $x.Host; Logs = $keptLogs }) }
             if ($r.Before) { $row.From = $r.Before.InstalledVersion }; if ($r.After) { $row.To = $r.After.InstalledVersion }
             if ($r.Status -in 'Success','DryRunPassed') {
                 Say ("$($x.Host): $($r.Status). " + (Format-State $r.After)) 'OK'
@@ -3300,6 +3338,7 @@ try {
     Write-UiText 'Summary CSV and connector logs:'
     foreach ($l in (Get-HangingLines -Text ('    ' + $centralLog) -Hang 4)) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) }
 } catch { Say ("Could not write the summary CSV: " + $_.Exception.Message) 'WARN' }
+if ($passwordsKept.Count) { Write-UiBlank; Say (Get-PasswordChangeAdvice $passwordsKept) 'WARN' }
 $failed = @($results | Where-Object { $_.Status -notin 'Success','DryRunPassed' }).Count
-Write-AuditEntry -Outcome $(if ($failed) { 'FAILED' } else { 'SUCCESS' }) -Stage $(if ($DryRun) { 'dryrun' } elseif ($Mode -eq 'RepairKeytab') { 'repairkeytab' } elseif ($Mode -eq 'RepairCertificate') { 'repaircertificate' } else { 'upgrade' }) -Rows $results.Count -Detail ("failed=$failed tenants=" + (($plan.Tenant.Name | Select-Object -Unique) -join ','))
+Write-AuditEntry -Outcome $(if ($failed) { 'FAILED' } else { 'SUCCESS' }) -Stage $(if ($DryRun) { 'dryrun' } elseif ($Mode -eq 'RepairKeytab') { 'repairkeytab' } elseif ($Mode -eq 'RepairCertificate') { 'repaircertificate' } else { 'upgrade' }) -Rows $results.Count -Detail ("failed=$failed tenants=" + (($plan.Tenant.Name | Select-Object -Unique) -join ',') + $(if ($passwordsKept.Count) { ' passwordsInEventLog=' + (@($passwordsKept | ForEach-Object { $_.Host }) -join ',') } else { '' }))
 exit ([int]($failed -gt 0))

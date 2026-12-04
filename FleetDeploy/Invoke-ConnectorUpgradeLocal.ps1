@@ -21,6 +21,7 @@ param(
     [string]$Schedule,
     [switch]$VerifyOnly,
     [switch]$SkipDomainCheck,
+    [switch]$AllowPasswordsInEventLog,
     [switch]$RunAsTask,
     [string]$RunAsUser,
     [securestring]$RunAsPassword,
@@ -42,6 +43,9 @@ $script:AuditPath = $null
 $script:ErrorPath = $null
 $script:AuditWritten = $false
 $script:SecretValues = New-Object System.Collections.Generic.List[string]
+# Set when -AllowPasswordsInEventLog lets a run go on where an event log keeps the passwords: the
+# policies it overrode (audit log), where the passwords may be kept and the note (the result).
+$script:PasswordLogPolicies = @(); $script:PasswordLogs = @(); $script:PasswordLogNote = ''
 
 # ---------------------------------------------------------------- UI helpers
 function Initialize-UiStyle {
@@ -89,6 +93,8 @@ function Write-UiParam { param([string]$Flag, [string]$Desc)
     $col = 24
     $lines = @(Get-WrappedLines -Text $Desc -Width ($script:UiWidth - $col))
     $pad = "  $Flag".PadRight($col); $first = $true
+    # a flag too long for its column goes on a line of its own, the text under it
+    if (("  $Flag").Length -ge $col) { Write-Host ($script:ui.Flag + "  $Flag" + $script:ui.Reset); $first = $false }
     foreach ($l in $lines) {
         if ($first) { Write-Host ($script:ui.Flag + $pad + $script:ui.Reset + $script:ui.Text + $l + $script:ui.Reset); $first = $false }
         else { Write-Host ($script:ui.Text + (' ' * $col) + $l + $script:ui.Reset) }
@@ -143,6 +149,7 @@ function Show-Help {
     Write-UiParam '-...Password <s>' 'Four SecureString parameters, -ConfigFilePassword, -SslCertPassword, -ServiceAccountPassword and -ProxyPassword, carry the passwords when another script calls this one (WinRM mode).'
     Write-UiParam '-VerifyOnly' 'Change nothing; report version, services and patch state.'
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when this sign-in cannot query Active Directory. The keytab is then left empty until setupKerberos.ps1 is run by a domain admin. It does not relax the account rule of -Schedule: a job with the Kerberos Auth service is still scheduled under a domain account only.'
+    Write-UiParam '-AllowPasswordsInEventLog' 'Go on where this server would keep the passwords in an event log, instead of refusing (see NOTES). A yellow WARN names each such policy, the result and the audit log say the switch was used, and the passwords stay in that log: change them after the run. Off by default; no effect where neither policy is on. The orchestrator''s switch of the same name sets it in the job file.'
     Write-UiParam '-RunAsUser <acct>' 'Do the work in a one-time scheduled task under this account (a domain admin) and show its output here. Used by the SSH and WinRM modes for Kerberos connectors, because only a full sign-in can rebuild the keytab. With -RunAsPassword, or -RunAsTask to read both from standard input after the four secrets. With -Schedule: the account the scheduled job runs as (its password is asked unless -RunAsPassword is given). Before the task is registered, the staging folder (AccessConnectorUpdate only) is checked and locked again, as when it was staged; a refused folder starts nothing.'
     Write-UiParam '-RunAsPassword <s>' 'SecureString password for -RunAsUser. It is stored by Task Scheduler only while the task exists; the task removes itself when the work ends.'
     Write-UiParam '-RunAsTask' 'With -SecretsFromStdin: read the -RunAsUser account and its password as two more base64 lines, after the four secrets.'
@@ -165,6 +172,10 @@ function Show-Help {
     Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -Prompt -Schedule "2026-11-21 22:30" `'
     Write-UiCmd '    -RunAsUser EXAMPLE\admin'
     Write-Host ''
+    Write-Host ($script:ui.Text + '  # Upgrade where the Security log keeps command lines (event 4688),' + $script:ui.Reset)
+    Write-Host ($script:ui.Text + '  # accepting that it keeps the passwords; change them afterwards' + $script:ui.Reset)
+    Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -Prompt -AllowPasswordsInEventLog'
+    Write-Host ''
     Write-Host ($script:ui.Text + '  # Report state only' + $script:ui.Reset)
     Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -VerifyOnly'
     Write-Host ''
@@ -180,6 +191,12 @@ function Show-Help {
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log: one key=value line per run, appended, never truncated. Error log: detail of each failure. Neither contains passwords.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
+    Write-UiText 'With -AllowPasswordsInEventLog, on a server where a policy below is on, the audit line has allowPasswordsInEventLog= with the policies, and the result says where the passwords may be kept.'
+    Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
+    Write-UiText 'The vendor installer takes the configuration file, PFX, service account and proxy passwords only on its command line. Two Windows policies keep them after the run: "Include command line in process creation events", which writes the command line of every new process to the Security event log (event 4688), and PowerShell module logging, which writes the parameters of the commands this script uses to the PowerShell event log. Those logs are kept, are often forwarded to a central log, and nothing removes the passwords from them.'
+    Write-UiText 'So by default this script refuses an install or upgrade, a dry run too, before any password is read, where either policy is on: Blocked, or DryRunFailed in a dry run. Module logging also stops the repairs (they read a password too); the process command lines do not, because a repair gives the installer nothing on a command line.'
+    Write-UiText 'That stops a run on servers hardened to a baseline that turns on command lines in process creation events (for example the CIS Benchmarks and DISA STIGs for Windows Server) or PowerShell module logging; where a domain Group Policy sets it, so turning it off here is undone at the next policy refresh or not allowed by change control; and where the security team is alerted when it changes. There, have the policy lifted for this server during the run, or accept the record with -AllowPasswordsInEventLog and change the passwords afterwards.'
+    Write-UiText 'This script cannot see Sysmon or endpoint security software, which can record the same command line whatever this switch says.'
     Write-UiSection 'REQUIREMENTS'
     Write-UiText 'Windows PowerShell 5.1, an elevated session, and the staged payload in this folder. A domain admin sign-in is needed only if the Kerberos keytab must be rebuilt.'
     Write-UiSection 'ABOUT'
@@ -238,6 +255,8 @@ function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Det
     if (-not $script:AuditPath -or $script:AuditWritten) { return }
     $f = [ordered]@{ time=(Get-Date).ToString('o'); user=[Environment]::UserName; host=[Environment]::MachineName
         script=$script:Name; version=$script:Version; outcome=$Outcome }
+    # -AllowPasswordsInEventLog let this run go on where these policies keep the passwords
+    if (@($script:PasswordLogPolicies).Count) { $f['allowPasswordsInEventLog'] = (@($script:PasswordLogPolicies) -join ',') }
     if ($Stage) { $f['stage'] = $Stage }
     $f['durationSec'] = [math]::Round(((Get-Date) - $script:Started).TotalSeconds, 1)
     if ($Detail) { $f['detail'] = (Protect-Text ($Detail -replace '\s+', ' ')).Trim() }
@@ -1157,6 +1176,37 @@ function Test-CommandLineAuditing {
     # there, and that log is kept and often forwarded. Only a machine policy sets this.
     $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'
     try { return ([int](Get-ItemProperty -LiteralPath $k -ErrorAction Stop).ProcessCreationIncludeCmdLine_Enabled -eq 1) } catch { return $false } }
+function Get-PasswordLogCheck { param([bool]$ParameterLogging, [bool]$CommandLineAuditing, [bool]$Allow, [bool]$DryRun)
+    # What a run does where an event log would keep the passwords (Test-ParameterLogging,
+    # Test-CommandLineAuditing). By default it is refused: Refuse is the message, Reason its short
+    # form for the result and the audit log. With -AllowPasswordsInEventLog ($Allow) it goes on:
+    # Warnings name each policy that is on, Policies name them for the audit log, Logs say where
+    # the passwords may be kept and Note says so in the result. A dry run starts no installer, so
+    # the process command lines keep no password then. Neither policy on: all empty.
+    $why = @(); $warn = @(); $pol = @(); $logs = @(); $note = ''
+    if ($ParameterLogging) {
+        $why += 'this server writes PowerShell command parameters to its event log (the module logging policy), so the passwords given to this script would be recorded there'
+        $warn += '-AllowPasswordsInEventLog: this server writes PowerShell command parameters to its event log (the module logging policy). The run goes on, and the passwords given to this script will be kept in its PowerShell event log. Change them after the run.'
+        $pol += 'moduleLogging'; $logs += 'PowerShell event log (module logging)'
+    }
+    if ($CommandLineAuditing) {
+        $why += 'this server writes the command line of every new process to its Security event log (the policy "Include command line in process creation events"), and the vendor installer is given the passwords on its command line, so they would be recorded there'
+        if ($DryRun) { $warn += '-AllowPasswordsInEventLog: this server writes the command line of every new process to its Security event log (the policy "Include command line in process creation events"). A dry run starts no installer, so no password is kept there now; a real run with this switch keeps them there (event 4688).' }
+        else {
+            $warn += '-AllowPasswordsInEventLog: this server writes the command line of every new process to its Security event log (the policy "Include command line in process creation events"). The run goes on, and the passwords given to the vendor installer on its command line will be kept in that log (event 4688). Change them after the run.'
+            $logs += 'Security event log (event 4688)'
+        }
+        $pol += 'processCommandLines'
+    }
+    if ($why.Count -and -not $Allow) {
+        $reason = $why -join '; and '
+        $that = 'that policy'; if ($why.Count -gt 1) { $that = 'those policies' }
+        return [pscustomobject]@{ Refuse = "Not started: $reason. Nothing was changed. Turn $that off for this server while the upgrade runs, or run again with -AllowPasswordsInEventLog to accept that the passwords are kept there, and change them afterwards."; Reason = $reason; Warnings = @(); Policies = @(); Logs = @(); Note = '' }
+    }
+    if ($logs.Count) { $note = '-AllowPasswordsInEventLog: the passwords of this run may be kept in the ' + ($logs -join ' and the ') + ' of this server; change them' }
+    elseif ($pol.Count) { $note = '-AllowPasswordsInEventLog: this server keeps process command lines; a real run keeps the passwords in its Security event log (event 4688)' }
+    return [pscustomobject]@{ Refuse = ''; Reason = ''; Warnings = @($warn); Policies = @($pol); Logs = @($logs); Note = $note }
+}
 function Restore-AfterFailedInstall { param($Before, [string]$KeytabCopy, [datetime]$Since)
     # Install-AccessConnector.ps1 stops the connector services before the installer runs and
     # starts them again only after a successful install. After a failed one, put back what was
@@ -1237,12 +1287,18 @@ function Protect-JsonText { param([string]$Json)
     return $sb.ToString()
 }
 function Write-Result { param($Result, [string]$LogDir)
+    # A run that -AllowPasswordsInEventLog let go on where an event log keeps the passwords says so
+    # in its result: a note in its message, and where (PasswordsInEventLog, for the orchestrator).
+    if ($script:PasswordLogNote -and $Result.PSObject.Properties['Message']) {
+        $Result.Message = (@([string]$Result.Message, $script:PasswordLogNote) | Where-Object { $_ }) -join '; '
+        $Result | Add-Member -NotePropertyName 'PasswordsInEventLog' -NotePropertyValue @($script:PasswordLogs) -Force
+    }
     $json = $Result | ConvertTo-Json -Depth 6 -Compress
     $json = Protect-JsonText $json
     if ($LogDir) { try { Set-Content -LiteralPath (Join-Path $LogDir 'result.json') -Value $json -Encoding utf8 } catch { } }
     Write-Host ('RESULT_JSON:' + $json)
 }
-function Get-TaskCommand { param([string]$ScriptPath, [string]$JobFile, [string]$SecretsFile, [string]$Extra, [switch]$SkipDomainCheck, [string]$AuditLog, [string]$ErrorLog)
+function Get-TaskCommand { param([string]$ScriptPath, [string]$JobFile, [string]$SecretsFile, [string]$Extra, [switch]$AllowPasswordsInEventLog, [switch]$SkipDomainCheck, [string]$AuditLog, [string]$ErrorLog)
     # The command a one-time task runs (the run-as task, -Schedule): this script again under
     # Windows PowerShell, -NonInteractive (anything that would ask a question fails at once instead
     # of waiting where nobody can answer), the job and secrets files when given, $Extra (such as
@@ -1252,6 +1308,7 @@ function Get-TaskCommand { param([string]$ScriptPath, [string]$JobFile, [string]
     if ($JobFile) { $c += ' -JobFile "' + $JobFile + '"' }
     if ($SecretsFile) { $c += ' -SecretsFile "' + $SecretsFile + '"' }
     if ($Extra) { $c += $Extra }
+    if ($AllowPasswordsInEventLog) { $c += ' -AllowPasswordsInEventLog' }
     if ($SkipDomainCheck) { $c += ' -SkipDomainCheck' }
     if ($AuditLog) { $c += ' -AuditLog "' + $AuditLog + '"' }
     if ($ErrorLog) { $c += ' -ErrorLog "' + $ErrorLog + '"' }
@@ -1317,7 +1374,7 @@ try {
 # switch conflicts
 $modes = @($SecretsFromStdin.IsPresent, $Prompt.IsPresent, [bool]$SecretsFile, [bool]$ConfigFilePassword) | Where-Object { $_ }
 if ($VerifyOnly) {
-    foreach ($n in 'SecretsFromStdin','Prompt','SecretsFile','Schedule','JobFile') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -VerifyOnly." 'WARN' } }
+    foreach ($n in 'SecretsFromStdin','Prompt','SecretsFile','Schedule','JobFile','AllowPasswordsInEventLog') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -VerifyOnly." 'WARN' } }
 } elseif ($RepairCertificate) {
     # only the PFX password is needed, and the work runs in this sign-in (no Active Directory access is needed)
     foreach ($n in 'SecretsFile','Schedule','JobFile','RunAsTask','RunAsUser','RunAsPassword') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -RepairCertificate." 'WARN' } }
@@ -1367,20 +1424,20 @@ $needProxy = [bool]($job.ProxyHost -and $job.ProxyUser)
 if ($job.InstallDir) { $script:JobInstallDir = [string]$job.InstallDir }
 
 # ---- a server that records command parameters, or the command lines of new processes, would
-# record the passwords. Only an install gives them to the vendor installer on its command line
+# keep the passwords. Refused (Get-PasswordLogCheck), unless -AllowPasswordsInEventLog, here or in
+# the job, accepts that. Only an install gives them to the vendor installer on its command line
 # (a certificate repair types the PFX password to a command prompt; a keytab repair takes none).
 $takesSecrets = (-not $RepairKeytab) -or $RunAsTask -or $RunAsUser
-$recorded = @()
-if ($takesSecrets -and (Test-ParameterLogging)) { $recorded += 'this server writes PowerShell command parameters to its event log (the module logging policy), so the passwords given to this script would be recorded there' }
-if (-not ($RepairKeytab -or $RepairCertificate) -and (Test-CommandLineAuditing)) { $recorded += 'this server writes the command line of every new process to its Security event log (the policy "Include command line in process creation events"), and the vendor installer is given the passwords on its command line, so they would be recorded there' }
-if ($recorded.Count) {
-    $msg = $recorded -join '; and '
+$pwLog = Get-PasswordLogCheck -ParameterLogging ($takesSecrets -and (Test-ParameterLogging)) -CommandLineAuditing ((-not ($RepairKeytab -or $RepairCertificate)) -and (Test-CommandLineAuditing)) -Allow ([bool]$AllowPasswordsInEventLog -or [bool]$job.AllowPasswordsInEventLog) -DryRun ([bool]$job.DryRun)
+if ($pwLog.Refuse) {
     if ($SecretsFile) { Remove-Item -LiteralPath $SecretsFile -Force -ErrorAction SilentlyContinue }
-    Write-ErrorEntry ("Not started: $msg. Nothing was changed. Turn $(if ($recorded.Count -gt 1) { 'those policies' } else { 'that policy' }) off for this server while the upgrade runs.") 'precheck'
-    Write-Result -Result ([pscustomobject]@{ Status=$(if ($job.DryRun) { 'DryRunFailed' } else { 'Blocked' }); Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$msg }) -LogDir $null
-    Write-AuditEntry 'FAILED' 'precheck' $msg
+    Write-ErrorEntry $pwLog.Refuse 'precheck'
+    Write-Result -Result ([pscustomobject]@{ Status=$(if ($job.DryRun) { 'DryRunFailed' } else { 'Blocked' }); Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$pwLog.Reason }) -LogDir $null
+    Write-AuditEntry 'FAILED' 'precheck' $pwLog.Reason
     exit 1
 }
+foreach ($w in $pwLog.Warnings) { Say $w 'WARN' }
+$script:PasswordLogPolicies = @($pwLog.Policies); $script:PasswordLogs = @($pwLog.Logs); $script:PasswordLogNote = $pwLog.Note
 
 # ---- collect secrets
 try {
@@ -1504,7 +1561,7 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
             if ($ServiceAccountPassword) { $o.Svc = Protect-MachineText (ConvertTo-PlainText $ServiceAccountPassword) }
             if ($ProxyPassword)          { $o.Proxy = Protect-MachineText (ConvertTo-PlainText $ProxyPassword) }
             Set-Content -LiteralPath $sfPath -Value ($o | ConvertTo-Json) -Encoding ascii -ErrorAction Stop
-            $inner = Get-TaskCommand -ScriptPath $MyInvocation.MyCommand.Path -JobFile $JobFile -SecretsFile $sfPath -SkipDomainCheck:$SkipDomainCheck -AuditLog $script:TaskAuditLog -ErrorLog $script:TaskErrorLog
+            $inner = Get-TaskCommand -ScriptPath $MyInvocation.MyCommand.Path -JobFile $JobFile -SecretsFile $sfPath -AllowPasswordsInEventLog:$AllowPasswordsInEventLog -SkipDomainCheck:$SkipDomainCheck -AuditLog $script:TaskAuditLog -ErrorLog $script:TaskErrorLog
         }
         # The task removes itself, and with it the stored password, as soon as the work ends. That
         # way cleanup does not depend on this process surviving a dropped connection or Ctrl+C.
@@ -1685,8 +1742,8 @@ if ($Schedule) {
         # As the run-as task does: the task deletes itself, and with it the stored Windows password,
         # as soon as the run ends. -NonInteractive and an empty standard input make anything that
         # would ask a question fail at once, so the run always ends and the delete always comes.
-        # -SkipDomainCheck and the log switches given here are passed on to the run.
-        $inner = Get-TaskCommand -ScriptPath $MyInvocation.MyCommand.Path -JobFile $JobFile -SecretsFile $sfPath -SkipDomainCheck:$SkipDomainCheck -AuditLog $script:TaskAuditLog -ErrorLog $script:TaskErrorLog
+        # -AllowPasswordsInEventLog, -SkipDomainCheck and the log switches given here are passed on to the run.
+        $inner = Get-TaskCommand -ScriptPath $MyInvocation.MyCommand.Path -JobFile $JobFile -SecretsFile $sfPath -AllowPasswordsInEventLog:$AllowPasswordsInEventLog -SkipDomainCheck:$SkipDomainCheck -AuditLog $script:TaskAuditLog -ErrorLog $script:TaskErrorLog
         $action  = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument (Get-SelfDeletingTaskArgument -Inner $inner -ConsoleLog $conLog -TaskName $taskName)
         $trigger = New-ScheduledTaskTrigger -Once -At $when
         # And if it never runs (the server is off at that time, say), Task Scheduler deletes it

@@ -836,8 +836,8 @@ The exit code is 0 when every selected connector succeeded and 1 otherwise, so a
 | "cannot query Active Directory" | A Kerberos connector was run without a domain admin account. Run it again and give the account at the prompt. |
 | `keytab EMPTY` in Verify | Run `-Mode RepairKeytab`. |
 | Certificate shown as `SELF-SIGNED by the installer` | Run `-Mode RepairCertificate`. |
-| "writes PowerShell command parameters to its event log" | The server's module logging policy would record the passwords. Turn it off for that server while the run happens. |
-| "writes the command line of every new process to its Security event log" | The server's policy `Include command line in process creation events` would record the passwords, which the vendor installer gets on its command line. Turn it off for that server while the run happens. |
+| "writes PowerShell command parameters to its event log" | The server's module logging policy would record the passwords. Turn it off for that server while the run happens. Where it cannot be turned off, see 14.32. |
+| "writes the command line of every new process to its Security event log" | The server's policy `Include command line in process creation events` would record the passwords, which the vendor installer gets on its command line. Turn it off for that server while the run happens. Where it cannot be turned off, see 14.32. |
 | An SSH session ended while PowerShell 7 was being upgraded, or `Install-PowerShell7.ps1` says "This run is inside an SSH session" | Upgrading PowerShell 7 over SSH ends the session when the OpenSSH default shell is pwsh, and can stop the install half-way. So the script refuses to install over SSH; `-CheckOnly` still works there. Run it at the console, by Remote Desktop or over WinRM. The tool itself is not affected: it starts Windows PowerShell by name. |
 | Installing OpenSSH Server (`Add-WindowsCapability`) seems to hang | On Windows 10 and 11 it can take more than an hour; on a server it is usually quick. Let it finish, and do not restart meanwhile: a restart stops the install. With no internet access, use `-Source` (14.6). |
 | sshd does not start, or stops at once; `sshd -T` or `sshd.exe -ddd` says "no hostkeys available", and the event logs show nothing | The host key files have permissions that sshd refuses. After an `ssh-keygen -A` typed in an elevated window, they can hold an entry for that admin account which `icacls /inheritance:r` does not remove. (Not elevated, `ssh-keygen -A` fails without a message.) For each `C:\ProgramData\ssh\ssh_host_*_key` file: `icacls <file> /setowner "NT AUTHORITY\SYSTEM"`, then `icacls <file> /remove "<that account>"`, then `icacls <file> /inheritance:r /grant SYSTEM:F /grant Administrators:F`; then `Restart-Service sshd`. `Install-OpenSSHServer.ps1` makes the same repair. |
@@ -902,6 +902,7 @@ Find the cases closest to yours in the tables below. Several can apply at once: 
 | A Kerberos Auth connector upgraded by hand, and Kerberos sign-in broken | It working again without a reinstall | 14.29 |
 | A Kerberos certificate that is about to expire | The renewed one on every connector | 14.30 |
 | Several admins and one staging folder | Nobody in another's way, and the tool updated for everyone | 14.31 |
+| Connectors hardened to a security baseline that records process command lines | The upgrade, with the passwords kept out of the event logs, or knowingly in them | 14.32 |
 
 ### 14.1 Choosing the admin machine
 
@@ -1875,6 +1876,43 @@ pwsh ./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify -AuditLog ./logs/ `
 - When an admin or an admin machine leaves, delete its key's line from `C:\ProgramData\ssh\administrators_authorized_keys` on every connector. Neither script removes a key, and a key taken out of the GPO stays trusted on the connectors that already ran it. `Deploy-OpenSSH-GPO.ps1 -Help` (UNDOING IT) has a command to run on each connector.
 
 **Tested:** the fleet file chosen with `-Fleet` and by default, and Verify from both staging copies after an update. Not yet: SSH modes from a Windows machine, several admins at once, and updating by `git pull`.
+
+### 14.32 Connectors hardened to a security baseline
+
+**You have:** connector servers hardened to a baseline (the CIS Benchmarks or a DISA STIG for Windows Server, say) that turns on *Include command line in process creation events*, or PowerShell module logging, often through a domain Group Policy. Every run stops on the first connector with `Not started: this server writes the command line of every new process to its Security event log ...` and `Blocked` (`DryRunFailed` in a dry run).
+
+**You want:** the upgrade, with the passwords kept out of the event logs where the site allows it, or knowingly in them where it does not.
+
+Why the tool stops: the vendor installer takes the configuration file, PFX, service account and proxy passwords only on its command line. With the first policy on, Windows writes that command line to the Security event log (event 4688), which is kept and often forwarded to a central log; with module logging, the passwords the helper is given go to the PowerShell event log. Nothing removes them afterwards, so by default the tool changes nothing on such a server.
+
+1. Find out which policy is on, and where it comes from. On one connector, elevated (1 means on; `gpresult` names the Group Policy objects that apply):
+
+```
+reg query HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit `
+    /v ProcessCreationIncludeCmdLine_Enabled
+gpresult /r /scope computer
+```
+
+2. Best: have the policy lifted for the connectors during the window. Ask whoever owns the baseline for an exception (a GPO that turns it off, linked to the connectors' OU, or the baseline filtered so that it does not reach them), run `gpupdate /force` on each connector, check again as in step 1, and run the upgrade as usual. Put the policy back afterwards.
+3. Where it cannot be lifted (Group Policy puts it back at the next refresh, change control does not allow the change, or the security team is alerted when it changes), accept the record for this run. Rehearse first; the dry run says which connectors have a policy on:
+
+```
+./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 -DryRun `
+    -AllowPasswordsInEventLog
+./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 -AllowPasswordsInEventLog
+```
+
+The plan shows `Event logs: -AllowPasswordsInEventLog: ...` and the YES prompt repeats it. Each connector with a policy on prints a yellow `WARN` naming the policy, its result in the summary says where the passwords may be kept, and the run ends by naming those connectors and the passwords to change.
+4. After the run, change the passwords it used, so that what the logs keep is of no use: the configuration file password (a new configuration file with a new password, the old one deleted), the PFX password (the PFX exported again with a new one), the service account and proxy passwords (then set on the connector as when your site rotates them) and, where module logging was on, the Windows password of the domain admin account the scheduled task ran as.
+
+**Watch out:**
+
+- `-Yes` does not accept the record: a run with `-Yes` and without `-AllowPasswordsInEventLog` is still refused, so an unattended job (14.8) never puts passwords in a log without saying so.
+- With the switch, a dry run keeps no password in the Security event log, because it starts no installer; under module logging the helper still reads the passwords, so they are kept there.
+- Sysmon or endpoint security software that records process command lines keeps the passwords whatever the switch says, and the tool cannot see it. Where the connectors run any, change the passwords after every run.
+- Both audit logs record the switch (`allowPasswordsInEventLog=`), with the connectors and policies, for change control (14.28).
+
+**Tested:** offline only: the check, the warnings and the result note with stand-ins for the policy readers, and the switch through `job.json` in a Stage run with stand-ins for SSH. Not yet run on a server with either policy on, or with the switch.
 
 ## 15. What the tool does not do
 

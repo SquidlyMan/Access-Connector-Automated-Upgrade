@@ -93,8 +93,9 @@
     after the run: the Security event log when the policy "Include command
     line in process creation events" is on (event 4688), Sysmon, or endpoint
     security software. Run on a trusted host where nothing records them. The
-    fleet helper refuses to start an install where that policy is on; this
-    script on its own does not check.
+    fleet helper refuses to start an install where that policy is on, unless
+    it is given -AllowPasswordsInEventLog; this script on its own does not
+    check.
 
     Run with -Help for a per-item usage summary.
 
@@ -416,9 +417,11 @@ PRE-FLIGHT (runs in -DryRun and real installs)
 NOTES
   * Version selection = point -InstallerPath at a different exe.
   * -ServiceAccount and -SslCertPath apply only when Kerberos Auth or Virtual App is selected.
-  * The installer gets the passwords on its command line. Anything that records process
-      command lines (event 4688 with command lines, Sysmon, endpoint security software)
-      keeps them after the run. Run where nothing records them.
+  * The installer gets the passwords on its command line. Anything that
+    records process command lines (event 4688 with command lines, Sysmon,
+    endpoint security software) keeps them after the run. Run where nothing
+    records them. The fleet helper refuses where event 4688 keeps command
+    lines, unless given -AllowPasswordsInEventLog; this script does not.
   * More detail:  Get-Help .\Install-AccessConnector.ps1 -Detailed
 
 "@ | Write-Host
