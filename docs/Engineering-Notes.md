@@ -180,7 +180,7 @@ What has been read so far: workbooks made by LibreOffice and by the template bui
 
 ## Running things on a connector remotely
 
-- **Long scripts cannot be sent with `-EncodedCommand`.** The Windows command line limit (8191 characters under cmd.exe) is reached quickly. Short commands use `-EncodedCommand`; anything longer is copied as a file and run with `-File`, or piped to `powershell -Command -` on standard input.
+- **Long scripts cannot be sent with `-EncodedCommand`.** The Windows command line limit (8191 characters under cmd.exe) is reached quickly. Short commands use `-EncodedCommand`; anything longer is copied as a file and run with `-File`, or piped to `powershell -Command -` on standard input. Since 1.5.3 the staging folder step (the helper's `Protect-StageFolder`, several thousand characters) goes on standard input over SSH for this reason, as one `& { ... }` block without its blank and comment lines; Discover's read script has run that way on the connectors, this step not yet.
 - **Scripts fed on standard input run statement by statement,** as if typed. End the input with blank lines so the last block is executed.
 - **A PowerShell 5.1 child started from a PowerShell 7 window inherits PowerShell 7's module path** and then fails to load built-in modules. `Run-Upgrade.cmd` clears `PSModulePath` first.
 - **`pwsh -File` passes `"A,B"` as one string.** The main script splits comma lists itself.

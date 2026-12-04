@@ -51,6 +51,8 @@ $script:AuditPath = $null
 $script:ErrorPath = $null
 $script:AuditWritten = $false
 $script:SecretValues = [System.Collections.Generic.List[string]]::new()
+# The helper's Protect-StageFolder as sent to the connector (Get-StageFolderScript reads it once).
+$script:StageFolderText = $null
 $script:Supplied = [System.Collections.Generic.HashSet[string]]::new([string[]]$PSBoundParameters.Keys)
 # Screen spacing: what the last relayed line was, so blank lines go in once and only where wanted.
 $script:Rm = @{ Prev = ''; Blank = $false; InBlock = $false; AtGap = $false }
@@ -261,7 +263,7 @@ function Show-Help {
     Write-UiParam 'SSH (default)' 'Runs from macOS, Linux or Windows using ssh and scp with key sign-in. Connectors without the Kerberos service: the installer runs as the SSH account. Kerberos connectors: it runs on the connector as a one-time scheduled task under a domain admin account you are asked for (see -RunAsCredential), because only a full sign-in can rebuild the keytab.'
     Write-UiParam 'WinRM' 'Runs from Windows over PowerShell remoting with a domain credential per tenant. Kerberos connectors use the same scheduled task with that sign-in, or run directly with -Authentication CredSSP. A sign-in that a connector refuses (a wrong user name or password, say) stops that tenant, and the run unless -ContinueOtherTenants, in a dry run too.'
     Write-UiParam 'Stage' 'Copies everything and writes Run-Upgrade.cmd on each connector. You then sign in to the connector as a domain admin and run it, or schedule it with -Schedule on the helper. No passwords are asked here.'
-    Write-UiParam 'Verify' 'Changes nothing. Reports version, services and patch state for each connector over SSH.'
+    Write-UiParam 'Verify' 'Reports version, services and patch state for each connector over SSH. It copies only the helper script, after the same staging folder step as Stage (which checks and locks the folder, and can refuse it), and changes nothing else.'
     Write-UiParam 'RepairKeytab' 'Installs nothing. On each Kerberos connector, over SSH, runs the vendor setupKerberos.ps1 as a one-time scheduled task under a domain admin account, then restarts the Kerberos service. Use it when Verify shows keytab EMPTY. With -DryRun it only tests the sign-in.'
     Write-UiParam 'Discover' 'Changes nothing and copies nothing to the connectors. Over SSH, reads each connector''s version, services, service account, syslog target, ports, proxy, install folder, FIPS mode, tenant and served Kerberos certificate, and writes a draft spreadsheet (CSV) for -ImportFleet. Only allow-listed settings leave the connector; the value of any other line, the secrets included, is never kept or sent. Hosts: -Connector (then -Tenant has no effect), else the fleet file (-Tenant filters).'
     Write-UiParam 'RepairCertificate' 'Installs nothing. On each Kerberos connector that has a PFX in the fleet file, over SSH, puts the PFX certificate on the Kerberos Auth service with the vendor installKerberosAuthService.bat -updateConfiguration, restarts that service and confirms it serves the certificate. Use it when Verify shows a certificate made by the installer: the vendor installer does not carry a PFX certificate through an upgrade. Asks for the PFX password only. With -DryRun it tests the PFX and its password and changes nothing.'
@@ -278,7 +280,7 @@ function Show-Help {
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when the sign-in used on the connector cannot query Active Directory. The upgrade then leaves an empty keytab, and Kerberos sign-in stays broken until setupKerberos.ps1 is run there by a domain admin.'
     Write-UiParam '-SshUser <name>' 'SSH account. Default: per connector in the fleet file, else administrator.'
     Write-UiParam '-SshKey <path>' 'SSH private key file. Default: your ssh configuration or agent.'
-    Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate. A full path whose folder names hold only letters, digits, dot, dash and underscore (no spaces). Only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM.'
+    Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate. A full path whose folder names hold only letters, digits, dot, dash and underscore (no spaces). A folder that is or holds a link (junction or symbolic link) is refused, whatever its name. Only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, over SSH and WinRM alike, and refused when another account owns anything in it or has an entry of its own there.'
     Write-UiParam '-Credential <cred>' 'WinRM only: one credential for every tenant. Default: asked per tenant.'
     Write-UiParam '-RunAsCredential <c>' 'Kerberos connectors: the domain admin account the upgrade runs under on each connector, as a one-time scheduled task, so the Kerberos keytab can be rebuilt. Default: asked per tenant in SSH mode; WinRM mode reuses its sign-in.'
     Write-UiParam '-Authentication <a>' 'WinRM only: Negotiate (default), Kerberos, CredSSP or Default.'
@@ -541,24 +543,31 @@ function ConvertFrom-RemoteErrorText { param([string]$Text)
         }
     }
     return $out.ToArray() }
-function Invoke-SshPs { param($Conn, [string]$ScriptText, [int]$TimeoutSec = 0)
-    # Runs a short Windows PowerShell script on the connector; nothing is sent on standard input.
+function Invoke-SshPs { param($Conn, [string]$ScriptText, [int]$TimeoutSec = 0, [switch]$ViaInput)
+    # Runs a short Windows PowerShell script on the connector, on its command line
+    # (-EncodedCommand); nothing is sent on standard input. With -ViaInput the script goes on
+    # standard input instead ('powershell -NoProfile -NonInteractive -Command -', as -Mode
+    # Discover's does), for a script too long for a command line (cmd.exe takes 8191 characters):
+    # it then runs as if typed, so it must be one block with no blank line inside it.
     # Returns ExitCode (ssh's own: 255 when ssh could not connect or sign in, otherwise the remote
     # one; $null when ssh could not be run or was stopped), Lines (standard output, CLIXML records
     # dropped, as before), Errors (standard error through ConvertFrom-RemoteErrorText: ssh's own
     # reason, or the remote error) and TimedOut. With -TimeoutSec, ssh is stopped after that long.
-    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference='SilentlyContinue';" + $ScriptText))
+    $enc = $null; $stdinText = $null
+    if ($ViaInput) { $stdinText = "`$ProgressPreference='SilentlyContinue'`n" + ($ScriptText -replace "`r`n", "`n").TrimEnd() + "`n`n`n" }
+    else { $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference='SilentlyContinue';" + $ScriptText)) }
     $res = [pscustomobject]@{ ExitCode = $null; Lines = @(); Errors = @(); TimedOut = $false }
     $p = $null
     try {
         $psi = [System.Diagnostics.ProcessStartInfo]::new('ssh')
         foreach ($x in (Get-SshBaseArgs)) { $psi.ArgumentList.Add($x) }
         $psi.ArgumentList.Add((Get-SshTarget $Conn))
-        $psi.ArgumentList.Add("powershell -NoProfile -EncodedCommand $enc")
+        if ($ViaInput) { $psi.ArgumentList.Add('powershell -NoProfile -NonInteractive -Command -'); $psi.StandardInputEncoding = [System.Text.UTF8Encoding]::new($false) }
+        else { $psi.ArgumentList.Add("powershell -NoProfile -EncodedCommand $enc") }
         $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
         $p = [System.Diagnostics.Process]::Start($psi)
         $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
-        try { $p.StandardInput.Close() } catch { }
+        try { if ($ViaInput) { $p.StandardInput.Write($stdinText); $p.StandardInput.Flush() }; $p.StandardInput.Close() } catch { }
         if ($TimeoutSec -gt 0) {
             if (-not $p.WaitForExit($TimeoutSec * 1000)) { $res.TimedOut = $true; try { $p.Kill($true) } catch { }; try { $null = $p.WaitForExit(5000) } catch { } }
         } else { $p.WaitForExit() }
@@ -776,13 +785,57 @@ function New-JobJson { param($T)
     $f = Join-Path ([IO.Path]::GetTempPath()) ("acjob_" + [guid]::NewGuid().ToString('N') + '.json')
     Set-Content -LiteralPath $f -Value ($job | ConvertTo-Json) -Encoding utf8
     return $f }
+function Get-StageFolderScript {
+    # The text of the helper's Protect-StageFolder, which makes the staging folder on the connector
+    # and, for a folder named AccessConnectorUpdate, checks it and locks it to Administrators and
+    # SYSTEM (Windows PowerShell 5.1). Both folder steps run it before anything is copied, over
+    # SSH (Send-PayloadSsh) and over WinRM (Send-PayloadWinRM), and the helper runs it before a
+    # run-as task or -Schedule. Read once per run from the helper beside this script, so that the
+    # two cannot differ. Its blank and comment lines are left out: over SSH it goes on standard
+    # input, where a blank line would end the block early.
+    if (-not $script:StageFolderText) {
+        $hp = Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1'
+        $tk = $null; $pe = $null; $fd = @()
+        if (Test-Path -LiteralPath $hp) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($hp, [ref]$tk, [ref]$pe)
+            $fd = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Protect-StageFolder' }, $true))
+        }
+        if (@($pe).Count -or $fd.Count -ne 1) { throw "Protect-StageFolder was not found in ${hp}: use the two FleetDeploy scripts of one release together" }
+        $script:StageFolderText = (@($fd[0].Extent.Text -split "`r?`n" | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') }) -join "`n")
+    }
+    return $script:StageFolderText }
+function Get-StageRunAs { param($T)
+    # The group's run-as account, if this run has one: the staging folder step accepts what it owns.
+    if ($T -and $T.Name -and $runAs -and $runAs[$T.Name]) { return [string]$runAs[$T.Name].User }
+    return '' }
+function Reset-StagedCopy { param($Conn)
+    # scp may give a file it makes on the connector entries of its own, which the folder's lock
+    # does not replace (Windows OpenSSH can set them from the file's mode on this machine; not yet
+    # seen on a connector). So, in the tool's own folder, everything below it is reset to take
+    # only the folder's lock once the copies are made, and the next run's check finds nothing of
+    # the kind. Before that reset, nobody but Administrators and SYSTEM can add to the folder.
+    if ((Split-Path -Leaf $RemoteStageDir) -ne 'AccessConnectorUpdate') { return }
+    $r = Invoke-SshPs $Conn "`$null = & icacls.exe '$RemoteStageDir\*' /reset /T /C /L /Q 2>&1; if (`$LASTEXITCODE -eq 0) { 'ok' } else { 'icacls exit ' + `$LASTEXITCODE }"
+    if ($r.ExitCode -ne 0 -or ($r.Lines -notcontains 'ok')) { throw (Get-SshStepError -Conn $Conn -Result $r -What "reset what was copied to $RemoteStageDir to the folder's lock" -KeyFile $SshKey) } }
 function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also = @())
-    # The folder holds scripts that run with high privilege, so only Administrators and SYSTEM may use it.
-    # 'ok' only when the folders are there: New-Item failing (access denied, say) does not stop the script.
-    $mk = "`$dirs='$RemoteStageDir','$RemoteStageDir\Logs','$RemoteStageDir\TrustedCerts','$RemoteStageDir\Java4shellPatch'; foreach(`$d in `$dirs){if(-not(Test-Path `$d)){`$null=New-Item -ItemType Directory -Path `$d -Force}}; if((Split-Path -Leaf '$RemoteStageDir') -eq 'AccessConnectorUpdate'){`$null = & icacls.exe '$RemoteStageDir' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q 2>&1}; `$miss=@(`$dirs | Where-Object { -not (Test-Path -LiteralPath `$_ -PathType Container) }); if(`$miss.Count){'not made: ' + (`$miss -join ', ')}else{'ok'}"
-    $r = Invoke-SshPs $Conn $mk
-    if ($r.ExitCode -ne 0 -or ($r.Lines -notcontains 'ok')) { throw (Get-SshStepError -Conn $Conn -Result $r -What "create $RemoteStageDir" -KeyFile $SshKey) }
-    if ($RunnerOnly) { Copy-ScpTo $Conn (@((Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1')) + @($Also)) $RemoteStageDir; return }
+    # First the staging folder, made and, for the tool's own folder, checked and locked by the
+    # helper's Protect-StageFolder, as over WinRM. Its script goes to Windows PowerShell on standard
+    # input (it is far too long for a command line) and answers on a line of its own. Nothing is
+    # copied unless it answers 'ok'.
+    $q = { param([string]$s) "'" + $s.Replace("'", "''") + "'" }
+    $mark = 'STAGE_FOLDER: '
+    $mk = "& {`n" + (Get-StageFolderScript) + "`n'$mark' + (Protect-StageFolder -Path " + (& $q $RemoteStageDir) + ' -RunAs ' + (& $q (Get-StageRunAs $T)) + ")`n}"
+    $r = Invoke-SshPs $Conn $mk -ViaInput
+    $ans = [string](@($r.Lines | ForEach-Object { [string]$_ } | Where-Object { $_.StartsWith($mark) }) | Select-Object -Last 1)
+    if ($ans) { $ans = $ans.Substring($mark.Length).Trim() }
+    if ($ans -and $ans -ne 'ok') { throw (Protect-Text "signed in to $($Conn.Host) over SSH, but could not prepare ${RemoteStageDir}: $ans. Nothing was copied.") }
+    if ($r.ExitCode -ne 0 -or $ans -ne 'ok') {
+        $r.Lines = @($r.Lines | ForEach-Object { $l = [string]$_; if ($l.StartsWith($mark)) { $l.Substring($mark.Length).Trim() } else { $l } })
+        $m = Get-SshStepError -Conn $Conn -Result $r -What "prepare $RemoteStageDir" -KeyFile $SshKey
+        if ($m -like "signed in to * over SSH, but could not prepare *") { $m = $m.TrimEnd(); if ($m -notmatch '[.!?]$') { $m += '.' }; $m += ' Nothing was copied.' }
+        throw $m
+    }
+    if ($RunnerOnly) { Copy-ScpTo $Conn (@((Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1')) + @($Also)) $RemoteStageDir; Reset-StagedCopy $Conn; return }
     $payload = Get-Payload $T
     # The installer loads every file in TrustedCerts, so the folder must hold the group's current
     # certificates only: one removed from the staging folder, or left by another group, would be
@@ -826,7 +879,8 @@ function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also
     # Started from a PowerShell 7 window the 5.1 child would inherit PowerShell 7's module path, so clear it.
     $cmd = "Set-Content -LiteralPath '$RemoteStageDir\Run-Upgrade.cmd' -Encoding ascii -Value '@echo off','setlocal','set ""PSModulePath=""','""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""%~dp0Invoke-ConnectorUpgradeLocal.ps1"" -Prompt %*','pause'; 'ok'"
     $r = Invoke-SshPs $Conn $cmd
-    if ($r.ExitCode -ne 0 -or ($r.Lines -notcontains 'ok')) { throw "could not write Run-Upgrade.cmd on $($Conn.Host)" } }
+    if ($r.ExitCode -ne 0 -or ($r.Lines -notcontains 'ok')) { throw "could not write Run-Upgrade.cmd on $($Conn.Host)" }
+    Reset-StagedCopy $Conn }
 function Format-State { param($S)
     if (-not $S) { return 'no state returned' }
     # All running: a count is enough. Otherwise name the ones that are not.
@@ -2626,7 +2680,7 @@ if ($Parallel -and $ContinueOtherTenants) { $warn.Add('[ignored] -ContinueOtherT
 if ($DryRun -and $ForceReinstall) { $warn.Add('[note] -ForceReinstall with -DryRun only changes the planned action shown; nothing is uninstalled.') }
 if ($Mode -eq 'Discover') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','Yes','ContinueOtherTenants','Parallel','ParallelTenants','RunAsCredential','RemoteStageDir') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Discover.") } } }
 if ($Mode -ne 'Discover' -and $script:Supplied.Contains('ExportCsv')) { $warn.Add('[ignored] -ExportCsv applies only to -Mode Discover.') }
-if ($Mode -notin 'Discover','WinRM' -and ($RemoteStageDir -split '\\')[-1] -ne 'AccessConnectorUpdate') { $warn.Add("[note] -RemoteStageDir: only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, so $RemoteStageDir keeps the permissions it inherits. Make sure only administrators can read or change it.") }
+if ($Mode -ne 'Discover' -and ($RemoteStageDir -split '\\')[-1] -ne 'AccessConnectorUpdate') { $warn.Add("[note] -RemoteStageDir: only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, so $RemoteStageDir keeps the permissions it inherits. Make sure only administrators can read or change it.") }
 if ($SkipJavaPatch -and -not $DryRun -and $Mode -notin 'Verify','Discover') { $warn.Add('[note] -SkipJavaPatch: an upgrade may reset the service XML files, leaving the connector without the Java4Shell patch.') }
 foreach ($w in $warn) { Say $w 'WARN' }
 
@@ -2941,11 +2995,19 @@ $haltedTenants = @{}; $haltAll = $false
 
 function Send-PayloadWinRM { param($Session, $T, $X)
     $payload = Get-Payload $T
+    # Then the staging folder, made and, for the tool's own folder, checked and locked by the
+    # helper's Protect-StageFolder, as over SSH (Get-StageFolderScript). Nothing is copied unless it
+    # answers 'ok'. Up to 1.5.2 WinRM did not lock the folder at all.
+    $ru = Get-StageRunAs $T
+    $sb = [scriptblock]::Create("param(`$d, `$ru)`n" + (Get-StageFolderScript) + "`nProtect-StageFolder -Path `$d -RunAs `$ru")
+    $made = Invoke-Command -Session $Session -ArgumentList $RemoteStageDir, $ru -ScriptBlock $sb
+    $made = [string](@($made) | Select-Object -Last 1)
+    if (-not $made) { $made = 'the connector gave no answer' }
+    if ($made -ne 'ok') { throw "could not prepare $RemoteStageDir on $($X.Host): $made. Nothing was copied." }
     # As over SSH: TrustedCerts is emptied before the copy (the installer loads every file in it),
     # for a group with a TrustStore. The block returns the number of files left there.
     $clear = [bool]$T.TrustStore
     $left = Invoke-Command -Session $Session -ArgumentList $RemoteStageDir, $clear -ScriptBlock { param($d, $c)
-        foreach ($p in $d, "$d\Logs", "$d\TrustedCerts", "$d\Java4shellPatch") { if (-not (Test-Path $p)) { $null = New-Item -ItemType Directory -Path $p -Force } }
         if ($c) { Get-ChildItem -LiteralPath "$d\TrustedCerts" -File -Force | Remove-Item -Force; @(Get-ChildItem -LiteralPath "$d\TrustedCerts" -File -Force).Count } else { 0 } }
     if (@($left)[-1] -ne 0) { throw "could not empty $RemoteStageDir\TrustedCerts on $($X.Host): $(@($left)[-1]) file(s) left there" }
     foreach ($sub in $payload.Keys) { foreach ($f in $payload[$sub]) {
