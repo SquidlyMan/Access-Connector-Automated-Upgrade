@@ -871,8 +871,8 @@ Invoke-TestCase 'domain admin account with -Parallel and -ParallelTenants: the h
     $pt = & $param '-ParallelTenants'
     foreach ($w in 'As with -Parallel, the first Kerberos connector under each domain admin account (typed for a tenant, or -RunAsCredential) starts on its own, a few seconds before the others', 'could lock the account out') {
         Assert-True ($pt.Contains($w)) "the -ParallelTenants help does not say: $w" }
-    Assert-True ((& $param '-ContinueOtherTenants').Contains('A -RunAsCredential that cannot start the task is then tried once in each tenant.')) 'the -ContinueOtherTenants help does not say that a shared account is tried once per tenant'
-    Assert-True ($orchText.Contains('The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped password is tried once.')) 'the -Parallel YES warning does not say it'
+    Assert-True ((& $param '-ContinueOtherTenants').Contains('Ignored with -Parallel. Otherwise (one at a time or with -ParallelTenants), a -RunAsCredential that cannot start the task is tried once in each tenant.')) 'the -ContinueOtherTenants help does not say that a shared account is tried once per tenant'
+    Assert-True ($orchText.Contains('The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped domain admin password is tried once.')) 'the -Parallel YES warning does not say it'
     Assert-True ($orchText.Contains('one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task.')) 'the -Parallel YES warning does not name the two exceptions'
 }
 Invoke-TestCase 'SSH sign-in check: made by an upgrade or dry run over SSH and the two repair modes, and by no other mode' {
