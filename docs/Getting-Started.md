@@ -602,7 +602,7 @@ Discover sends back only the settings it needs. It never keeps or sends back the
 
 Open a terminal on the admin machine, go to the `FleetDeploy` folder and start PowerShell 7 by typing `pwsh`. On Windows, start it as `pwsh -ExecutionPolicy Bypass` if your policy blocks scripts run from a share. Type the commands below at its prompt, in order. A backtick at the end of a line means the command continues on the next line.
 
-### 8.1 Verify: look, change nothing
+### 8.1 Verify: look, change no setting
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify
@@ -1440,7 +1440,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 - Hand edits to the connector's service files, such as Java memory settings, are not carried through an upgrade. Note them first.
 - A connector that Discover could not reach gets a row with no `Group`, which the import refuses. Fix the connection and run Discover again, or fill the row in by hand.
 
-**Tested:** Discover on ten connectors, and its drafts imported back, matching the hand-written fleet files. Upgrades one connector at a time, over SSH and over WinRM. The template saved by Microsoft Excel for Mac as a new workbook imported with the same result as the template itself (14.27). With 1.5.1 on 2026-11-24: Verify on all ten through the new SSH transport, and dry runs with and without Kerberos Auth; no upgrade yet with 1.5.1 or 1.5.2. Not yet: a Discover draft saved as a workbook by Excel, an upgrade from a fleet file written by `-ImportFleet`, the certificate step inside a real upgrade, and Discover filling `Installer` with no fleet file (offline tests only).
+**Tested:** Discover on ten connectors, and its drafts imported back, matching the hand-written fleet files. Upgrades one connector at a time, over SSH and over WinRM. The template saved by Microsoft Excel for Mac as a new workbook imported with the same result as the template itself (14.27). With 1.5.1 on 2026-11-24: Verify on all ten through the new SSH transport, and dry runs with and without Kerberos Auth; no upgrade yet with 1.5.1, 1.5.2 or 1.5.3. Not yet: a Discover draft saved as a workbook by Excel, an upgrade from a fleet file written by `-ImportFleet`, the certificate step inside a real upgrade, and Discover filling `Installer` with no fleet file (offline tests only).
 
 ### 14.17 A new tenant and new servers, nothing installed yet
 

@@ -18,7 +18,7 @@ Install folder, FIPS mode, service ports and outbound proxy are fleet-file setti
 
 From the Validation Record, which says what each real run has proven. Still to run (the main paths; the record lists every one, with what of it is proven):
 
-**First:** an upgrade, install or real repair with 1.5.0, 1.5.1 or 1.5.2 (so far only Verify, Discover, dry runs, `-Mode Stage -DryRun` and runs stopped at a refused sign-in have run with them), and a WinRM run that is not a dry run.
+**First:** an upgrade, install or real repair with 1.5.0, 1.5.1, 1.5.2 or 1.5.3 (so far only Verify, Discover, dry runs, `-Mode Stage -DryRun` and runs stopped at a refused sign-in have run with them), and a WinRM run that is not a dry run.
 
 **The tool:** the certificate step inside a real upgrade (needs the next connector release: a forced reinstall is a fresh install, where the installer keeps the PFX), WinRM with Kerberos Auth connectors, `-Parallel`, `-ParallelTenants`, SSH modes from Windows and Linux admin machines, cmd.exe as the SSH default shell, the fleet file picked by computer or domain name, the restore after a failed vendor install, connector versions other than those run so far, the 1.4.0 installer settings and the 1.4.0 wrapper checks, the orchestrator's refusal of Windows PowerShell 5.1 (1.4.0), the 1.4.1 refusal of a connector whose installed version is newer than the installer, and the 1.5.3 staging folder step (over SSH on standard input and over WinRM, its refusals, and the helper's repeat of it before a run-as task or `-Schedule`).
 
