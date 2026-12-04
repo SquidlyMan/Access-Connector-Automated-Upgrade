@@ -850,6 +850,94 @@ $asserts = @($calls | Where-Object { $_.GetCommandName() -eq 'Assert-SshFolder' 
 $iHk = First-Call 'Test-HostKeys'
 Check 'main: the folder checked before the install, and again after it before the host keys and the key file' ($asserts.Count -eq 2 -and $asserts[0].Extent.StartOffset -lt $iInst -and $asserts[0].Extent.Text -match "'precheck'" -and $asserts[1].Extent.StartOffset -gt $iInst -and $asserts[1].Extent.StartOffset -lt $iHk -and $iHk -lt $iKeys) (($asserts | ForEach-Object { $_.Extent.StartLineNumber }) -join ',')
 
+# 1.0.3, from the evaluation of the owner-decision build: on a first install the folder is
+# usually not there at the check after the install step, so another account could make it after
+# that check and put its own key file or sshd_config in it. The folder is now made right after
+# that check (New-SshFolder), and checked again right before each write into it and before sshd
+# is started or restarted (Initialize-SshFolder).
+$iNew = First-Call 'New-SshFolder'
+Check 'main: the folder made, when it is not there, right after the check that follows the install, before the host keys' ($asserts.Count -eq 2 -and $iNew -gt $asserts[1].Extent.StartOffset -and $iNew -lt $iHk) "assert=$($asserts[1].Extent.StartOffset) new=$iNew hostkeys=$iHk"
+# Each write into the folder in these steps, and each start or restart of sshd, comes after an
+# Initialize-SshFolder in a block that holds it, so that check runs first on every way to it.
+$writeCmds = @('Set-AdminOnlyAcl', 'Write-TextLines', 'Copy-Item', 'Remove-Item', 'Invoke-Native', 'Start-SshdOnce', 'Restart-Service')
+function Get-UncheckedWrite { param([string]$Fn)
+    $f = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Fn }, $true))[0]
+    $inits = @($f.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Initialize-SshFolder' }, $true))
+    $writes = @($f.FindAll({ param($n) ($n -is [System.Management.Automation.Language.CommandAst] -and $writeCmds -contains $n.GetCommandName()) -or ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and "$($n.Member)" -eq 'WriteAllText') }, $true))
+    $left = @()
+    foreach ($w in $writes) {
+        $ok = $false
+        foreach ($c in $inits) {
+            $stmt = $c.Parent
+            while ($stmt -and -not ($stmt.Parent -is [System.Management.Automation.Language.NamedBlockAst] -or $stmt.Parent -is [System.Management.Automation.Language.StatementBlockAst])) { $stmt = $stmt.Parent }
+            if (-not $stmt) { continue }
+            $blk = $stmt.Parent
+            if ($stmt.Extent.EndOffset -le $w.Extent.StartOffset -and $blk.Extent.StartOffset -le $w.Extent.StartOffset -and $blk.Extent.EndOffset -ge $w.Extent.EndOffset) { $ok = $true; break } }
+        if (-not $ok) { $left += (($w.Extent.Text -replace '\s+', ' ') + ' (line ' + $w.Extent.StartLineNumber + ')') } }
+    return @{ Writes = $writes.Count; Left = $left } }
+foreach ($case in @(
+        @('Repair-HostKeyAccess', 'a host key limited'),
+        @('Add-AdminKeys', 'the key file written or limited'),
+        @('Update-SshdConfig', 'sshd_config made, its candidate, backup and new text written, banner.txt written'),
+        @('Start-SshService', 'sshd started, ssh-keygen -A run, sshd_config put back'),
+        @('Restart-SshServer', 'sshd restarted, sshd_config put back'))) {
+    $u = Get-UncheckedWrite $case[0]
+    Check ($case[0] + ': ' + $case[1] + ' only after the folder is checked') ($u.Writes -gt 0 -and $u.Left.Count -eq 0) ("writes=$($u.Writes) unchecked: " + ($u.Left -join ' | ')) }
+# New-SshFolder: made when it is not there, checked again when it is; nothing made under -WhatIf,
+# before OpenSSH Server is installed, or when declined at -Confirm
+$newDir = Join-Path $work 'ProgramData-ssh-early'; $savedSshDir = $script:SshDir; $script:SshDir = $newDir
+$global:InitSeen = New-Object System.Collections.Generic.List[string]
+function Invoke-NewSshFolder { param([switch]$WhatIf, [switch]$Pending, [string]$Decline)
+    Reset-Run; $script:IsWhatIf = [bool]$WhatIf; $script:Pending = [bool]$Pending; $global:Decline = $Decline; $global:InitSeen.Clear()
+    $o = & {
+        function Initialize-SshFolder { param([switch]$NoStop) $global:InitSeen.Add([string](Test-Path -LiteralPath $script:SshDir)); $null = [System.IO.Directory]::CreateDirectory($script:SshDir) }
+        New-SshFolder 6>&1 | Out-String }
+    Reset-Run
+    return ($o -replace '\s+', ' ') }
+$o = Invoke-NewSshFolder
+Check 'New-SshFolder, no folder after the install step: made at once (Initialize-SshFolder), and said' (($global:InitSeen -join ',') -eq 'False' -and (Test-Path -LiteralPath $newDir) -and $o -match ('Made ' + [regex]::Escape($newDir) + ' as sshd makes it')) ($o + ' | ' + ($global:InitSeen -join ','))
+$o = Invoke-NewSshFolder
+Check 'New-SshFolder, folder there: checked again (it may have appeared since the check), nothing said' (($global:InitSeen -join ',') -eq 'True' -and $o -notmatch 'Made ') ($o + ' | ' + ($global:InitSeen -join ','))
+[System.IO.Directory]::Delete($newDir, $true)
+$seen = @()
+foreach ($how in @(@{ WhatIf = $true }, @{ Pending = $true }, @{ Decline = 'Make it as sshd makes it*' })) { $null = Invoke-NewSshFolder @how; $seen += ([string]$global:InitSeen.Count + '/' + [string](Test-Path -LiteralPath $newDir)) }
+Check 'New-SshFolder: nothing made under -WhatIf, before OpenSSH Server is installed, or when declined at -Confirm' (($seen -join ',') -eq '0/False,0/False,0/False') ($seen -join ',')
+$script:SshDir = $savedSshDir
+# The two ways the evaluation showed, with the real Initialize-SshFolder and a folder another
+# account made after the check that follows the install step (a stand-in for Get-Acl reads its
+# owner): the run stops before the key file is limited, before sshd_config is rewritten, and
+# before sshd is started.
+$global:Limited = New-Object System.Collections.Generic.List[string]
+function Invoke-InOpenFolder { param([scriptblock]$Step)
+    $global:Stop = $null; $global:Limited.Clear()
+    $global:FakeAcl = New-FakeAcl $u1 (@((Rule $u1 $F)) + $fromProgramData)
+    return (& {
+        function Get-Acl { param($LiteralPath) return $global:FakeAcl }
+        function Stop-Run { param($Message, $Stage) $global:Stop = @{ Message = $Message; Stage = $Stage }; throw 'STOPPED' }
+        function Initialize-SshFolder { param([switch]$NoStop) Initialize-SshFolderReal -NoStop:$NoStop }
+        function Set-AdminOnlyAcl { param($Path) $global:Limited.Add($Path); return $null }
+        function Get-AclProblem { param($Path) return 'owned by another account' }
+        function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) [pscustomobject]@{ StartMode = 'Auto'; PathName = 'C:\Windows\System32\OpenSSH\sshd.exe' } }
+        function Get-Service { param($Name, $ErrorAction) [pscustomobject]@{ Name = 'sshd'; Status = 'Stopped' } }
+        function Start-SshdOnce { $global:Limited.Add('sshd started'); return $true }
+        $stopped = $false
+        try { & $Step *> $null } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } else { throw } }
+        $stopped }) }
+Reset-Run; $PublicKey = @($k1); $PublicKeyFile = @(); $script:InputKeys = @((Get-InputKeys).Keys); $script:KeyFileOk = $false
+[System.IO.File]::WriteAllText($script:KeysFile, "$k1`r`n$k2`r`n")
+$stopped = Invoke-InOpenFolder { Add-AdminKeys }
+Check 'a key file with the admin''s key and one more, in a folder made by another account after the check: the run stops before the file is limited, so its keys are not trusted' ($stopped -and $global:Limited.Count -eq 0 -and $global:Stop.Stage -eq 'folder' -and [string]$global:Stop.Message -match ' is not safe to use: owned by ' -and -not $script:KeyFileOk) ("stopped=$stopped limited=" + ($global:Limited -join ',') + ' | ' + [string]$global:Stop.Message)
+Remove-Item -LiteralPath $script:KeysFile -Force
+$planted = "StrictModes no`r`nMatch Group administrators`r`n       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n"
+[System.IO.File]::WriteAllText($script:ConfigFile, $planted)
+Reset-Run; $script:ValidKeys = 0; $script:KeyFileOk = $false; $script:KeysUnreadable = ''; $script:ConfigAfterStart = $false; $script:ConfigChanged = $false; $script:ConfigBackup = $null
+$stopped = Invoke-InOpenFolder { Update-SshdConfig }
+Check 'an sshd_config another account put in a folder it made after the check: the run stops before it is rewritten (no candidate, no backup)' ($stopped -and [System.IO.File]::ReadAllText($script:ConfigFile) -ceq $planted -and @(Get-ChildItem -LiteralPath $work | Where-Object { $_.Name -like 'sshd_config.*' }).Count -eq 0 -and -not $script:ConfigChanged) ("stopped=$stopped changed=$($script:ConfigChanged) " + ((@(Get-ChildItem -LiteralPath $work) | Where-Object { $_.Name -like 'sshd_config*' } | ForEach-Object { $_.Name }) -join ','))
+Reset-Run
+$stopped = Invoke-InOpenFolder { Start-SshService }
+Check 'sshd not started with a folder another account made after the check' ($stopped -and $global:Limited.Count -eq 0 -and $global:Stop.Stage -eq 'folder') ("stopped=$stopped " + ($global:Limited -join ','))
+Remove-Item -LiteralPath $script:ConfigFile -Force; Reset-Run; $global:Stop = $null; $script:SshDirOpen = ''
+
 try { Remove-Item -LiteralPath $work -Recurse -Force } catch { "note: could not remove $work" }
 if ($global:Fail) { 'TESTS FAILED'; exit 1 }
 'ALL TESTS PASSED'
