@@ -35,7 +35,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.5.4'
+$script:Version  = '1.5.5'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -56,12 +56,12 @@ function Initialize-UiStyle {
     if ($env:OMNISSA_UI_COLOR) { $useColor = $true }
     $e = [char]27
     $script:ui = @{}
-    $keys = 'Reset','Banner','Section','Legal','Rule','Cmd','Flag','Text','Warn','Notice','Ok','Info','Caution','Prompt'
+    $keys = 'Reset','Banner','Section','Legal','Rule','Cmd','Flag','Text','Warn','Notice','Ok','Info','Caution','Prompt','Dim'
     if ($useColor) {
         $script:ui = @{
             Reset="$e[0m"; Banner="$e[1;97;44m"; Section="$e[1;96;100m"; Legal="$e[1;97;41m"
             Rule="$e[38;5;240m"; Cmd="$e[92m"; Flag="$e[1;93m"; Text="$e[38;5;250m"
-            Warn="$e[1;91m"; Notice="$e[1;93m"; Ok="$e[92m"; Info="$e[96m"
+            Warn="$e[1;91m"; Notice="$e[1;93m"; Ok="$e[92m"; Info="$e[96m"; Dim="$e[38;5;244m"
             # Notice = bold yellow (the UNSUPPORTED notice); Caution = yellow (warnings);
             # Warn = bold red (alerts and errors); Prompt = purple (questions put to the operator).
             Caution="$e[93m"; Prompt="$e[1;38;5;141m"
@@ -89,6 +89,8 @@ function Write-UiText { param([string]$T, [string]$I = '  ')
 function Write-UiWarn { param([string]$T, [string]$I = '  ')
     foreach ($l in (Get-WrappedLines -Text $T -Width $script:UiWidth -Indent $I)) { Write-Host ($script:ui.Warn + $l + $script:ui.Reset) } }
 function Write-UiCmd { param([string]$T) Write-Host ($script:ui.Cmd + '  ' + $T + $script:ui.Reset) }
+# the comment line above an example, dim (as in the orchestrator)
+function Write-UiCaption { param([string]$T) Write-Host ($script:ui.Dim + '  ' + $T + $script:ui.Reset) }
 function Write-UiParam { param([string]$Flag, [string]$Desc)
     $col = 24
     $lines = @(Get-WrappedLines -Text $Desc -Width ($script:UiWidth - $col))
@@ -151,45 +153,55 @@ function Show-Help {
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when this sign-in cannot query Active Directory. The keytab is then left empty until setupKerberos.ps1 is run by a domain admin. It does not relax the account rule of -Schedule: a job with the Kerberos Auth service is still scheduled under a domain account only.'
     Write-UiParam '-AllowPasswordsInEventLog' 'Go on where this server would keep the passwords in an event log, instead of refusing (see NOTES). A yellow WARN names each such policy, the result and the audit log say the switch was used, and the passwords stay in that log: change them after the run. Off by default; no effect where neither policy is on. The orchestrator''s switch of the same name sets it in the job file.'
     Write-UiParam '-RunAsUser <acct>' 'Do the work in a one-time scheduled task under this account (a domain admin) and show its output here. Used by the SSH and WinRM modes for Kerberos connectors, because only a full sign-in can rebuild the keytab. With -RunAsPassword, or -RunAsTask to read both from standard input after the four secrets. With -Schedule: the account the scheduled job runs as (its password is asked unless -RunAsPassword is given). Before the task is registered, the staging folder (AccessConnectorUpdate only) is checked and locked again, as when it was staged; a refused folder starts nothing.'
-    Write-UiParam '-RunAsPassword <s>' 'SecureString password for -RunAsUser. It is stored by Task Scheduler only while the task exists; the task removes itself when the work ends.'
-    Write-UiParam '-RunAsTask' 'With -SecretsFromStdin: read the -RunAsUser account and its password as two more base64 lines, after the four secrets.'
+    Write-UiParam '-RunAsPassword <s>' 'SecureString password for -RunAsUser (ignored without it). It is stored by Task Scheduler only while the task exists; the task removes itself when the work ends.'
+    Write-UiParam '-RunAsTask' 'With -SecretsFromStdin, which it needs: read the -RunAsUser account and its password as two more base64 lines, after the four secrets. Without -SecretsFromStdin the run stops before anything is asked; by hand, use -RunAsUser.'
     Write-UiParam '-CheckOnly' 'With -RepairKeytab: test the sign-in and change nothing. With -RepairCertificate: test the PFX and its password and change nothing.'
     Write-UiParam '-RepairCertificate' 'Do not install anything. Put the certificate from the PFX named by -CertFile on the Kerberos Auth service, using the vendor installKerberosAuthService.bat -updateConfiguration, restart that service and confirm it serves the certificate. The service configuration is copied first and put back if the result is not right. Needs the PFX password (-Prompt, -SecretsFromStdin or -SslCertPassword).'
     Write-UiParam '-CertFile <name>' 'With -RepairCertificate: the PFX file, staged in this script folder.'
     Write-UiParam '-Reapply' 'With -RepairCertificate: install the PFX certificate even when the service already serves it, or when the certificate does not name this server.'
     Write-UiParam '-RepairKeytab' 'Do not install anything. Run the vendor setupKerberos.ps1 to write a new Kerberos keytab (this resets the connector AD account password), then restart the Kerberos service. Needs a domain admin sign-in, so use it with -RunAsUser from a remote session. Add -CheckOnly to test the sign-in and change nothing.'
-    Write-UiParam '-AuditLog <path>' 'Append-only audit log. File or folder. Default: Logs folder beside this script.'
-    Write-UiParam '-ErrorLog <path>' 'Error log. File or folder. Default: Logs folder beside this script.'
+    Write-UiParam '-AuditLog <path>' 'Append-only audit log (see LOGGING). File or folder: a folder gets connector-upgrade-audit.log; missing folders are made. Default: Logs\connector-upgrade-audit.log beside this script.'
+    Write-UiParam '-ErrorLog <path>' 'Error log, appended (see LOGGING). File or folder: a folder gets connector-upgrade-errors.log; missing folders are made. Default: Logs\connector-upgrade-errors.log beside this script.'
     Write-UiParam '-Help' 'Show this help.'
     Write-UiSection 'EXAMPLES'
-    Write-Host ($script:ui.Text + '  # Run now, signed in as a domain admin, typing the passwords' + $script:ui.Reset)
+    Write-UiText 'In an elevated Windows PowerShell, in the staging folder (by default C:\ProgramData\AccessConnectorUpdate) after -Mode Stage has filled it.'
+    Write-Host ''
+    Write-UiCaption '# Run now, signed in as a domain admin, typing the passwords'
     Write-UiCmd 'powershell -ep Bypass -File .\Invoke-ConnectorUpgradeLocal.ps1 -Prompt'
     Write-Host ''
-    Write-Host ($script:ui.Text + '  # Schedule for tonight; asks for the account the job runs as' + $script:ui.Reset)
-    Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -Prompt -Schedule "2026-11-21 22:30"'
+    Write-UiCaption '# Schedule it for a later local time; asks for the account the job runs as'
+    Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -Prompt -Schedule "yyyy-MM-dd HH:mm"'
     Write-Host ''
-    Write-Host ($script:ui.Text + '  # The same, over ssh -t, under a domain admin (Kerberos Auth)' + $script:ui.Reset)
-    Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -Prompt -Schedule "2026-11-21 22:30" `'
+    Write-UiCaption '# The same, over ssh -t, under a domain admin (Kerberos Auth)'
+    Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -Prompt -Schedule "yyyy-MM-dd HH:mm" `'
     Write-UiCmd '    -RunAsUser EXAMPLE\admin'
     Write-Host ''
-    Write-Host ($script:ui.Text + '  # Upgrade where the Security log keeps command lines (event 4688),' + $script:ui.Reset)
-    Write-Host ($script:ui.Text + '  # accepting that it keeps the passwords; change them afterwards' + $script:ui.Reset)
+    Write-UiCaption '# Upgrade where the Security log keeps command lines (event 4688),'
+    Write-UiCaption '# accepting that it keeps the passwords; change them afterwards'
     Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -Prompt -AllowPasswordsInEventLog'
     Write-Host ''
-    Write-Host ($script:ui.Text + '  # Report state only' + $script:ui.Reset)
+    Write-UiCaption '# Report state only (asks nothing: also unattended)'
     Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -VerifyOnly'
     Write-Host ''
-    Write-Host ($script:ui.Text + '  # Put the PFX certificate back on the Kerberos service' + $script:ui.Reset)
+    Write-UiCaption '# Put the PFX certificate back on the Kerberos service'
     Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -RepairCertificate -Prompt `'
     Write-UiCmd '    -CertFile connector.example.local.pfx'
     Write-Host ''
-    Write-Host ($script:ui.Text + '  # With explicit logs' + $script:ui.Reset)
+    Write-UiCaption '# Upgrade with the audit and error logs in a folder of your own'
     Write-UiCmd '.\Invoke-ConnectorUpgradeLocal.ps1 -Prompt -AuditLog C:\Logs\ `'
     Write-UiCmd '    -ErrorLog C:\Logs\'
+    Write-Host ''
+    Write-UiCaption '# The outcome of the last upgrade or dry run on this server'
+    Write-UiCmd 'Get-Content -Raw .\Logs\result.json | ConvertFrom-Json |'
+    Write-UiCmd '    Select-Object Status, InstallerExit, PatchExit, Message'
+    Write-Host ''
+    Write-UiCaption '# The last five runs on this server that failed, from the audit log'
+    Write-UiCmd "Select-String -Path .\Logs\connector-upgrade-audit.log ' outcome=FAILED ' |"
+    Write-UiCmd '    Select-Object -Last 5 -ExpandProperty Line'
     Write-UiSection 'OUTPUT'
     Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. Exit code 0 = success, 1 = failed.'
     Write-UiSection 'LOGGING'
-    Write-UiText 'Audit log: one key=value line per run, appended, never truncated. Error log: detail of each failure. Neither contains passwords.'
+    Write-UiText 'Audit log (-AuditLog; default Logs\connector-upgrade-audit.log beside this script): one key=value line per run, appended, never truncated, under a header line written once when the file is made. A run refused for its switches says why in its detail. Error log (-ErrorLog; default Logs\connector-upgrade-errors.log): the detail of each failure, one line each, appended; where an error was caught, also its line, statement and call stack. Neither contains passwords.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
     Write-UiText 'With -AllowPasswordsInEventLog, on a server where a policy below is on, the audit line has allowPasswordsInEventLog= with the policies, and the result says where the passwords may be kept. When the work runs in the run-as task (-RunAsTask, -RunAsUser), the result relayed from the task also names the logs this script found before starting it: the task runs under another account, and a keytab repair checks no policy there.'
     Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
@@ -200,9 +212,17 @@ function Show-Help {
     Write-UiSection 'REQUIREMENTS'
     Write-UiText 'Windows PowerShell 5.1, an elevated session, and the staged payload in this folder. A domain admin sign-in is needed only if the Kerberos keytab must be rebuilt.'
     Write-UiSection 'ABOUT'
-    Write-UiText "Version $($script:Version). Created 2026-11-21. MIT License; see the LICENSE file."
+    Write-UiParam 'Name' "$($script:Name), the connector-side helper of Access Connector Automated Upgrade"
+    Write-UiParam 'Version' "$($script:Version), created 2026-11-21. Released together with Invoke-AccessConnectorUpgrade.ps1, which carries the same version."
+    Write-UiParam 'Author' 'The copyright holder named in the LICENSE file.'
+    Write-UiParam 'Licence' 'MIT; see the LICENSE file.'
     Write-UiSection 'DOCUMENTATION'
-    Write-UiText 'Omnissa KB 6001878 (CVE-2026-114938 impact) and the Access Connector installation guide.'
+    Write-UiText 'In the tool''s repository (the folder above FleetDeploy):'
+    Write-UiParam 'README.md' 'What the tool does, its status and a quick start.'
+    Write-UiParam 'docs/Getting-Started.md' 'From nothing to a first upgrade, step by step; it covers Stage and -Schedule (also as Getting-Started.pdf).'
+    Write-UiParam 'docs/Command-Reference.md' 'Every mode and switch of the scripts.'
+    Write-UiParam 'docs/Troubleshooting.md' 'Messages, causes and fixes.'
+    Write-UiText 'Omnissa (https://www.omnissa.com/): KB 6001878 (CVE-2026-114938 impact) and the Access Connector installation guide.'
     Write-Host ''
 }
 
@@ -243,14 +263,22 @@ function Say { param([string]$Message, [string]$Level = 'INFO')
     $c = $script:ui.Text
     if ($Level -eq 'OK') { $c = $script:ui.Ok } elseif ($Level -eq 'WARN') { $c = $script:ui.Caution } elseif ($Level -eq 'ERROR') { $c = $script:ui.Warn }
     Write-Host ($c + ('[{0}] [{1,-5}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level, $m) + $script:ui.Reset) }
-function Write-ErrorEntry { param([string]$Message, [string]$Stage)
+function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Management.Automation.ErrorRecord]$Record)
+    # $Record (optional): the error caught, whose line, statement and call stack go to the file only
     $m = Protect-Text $Message
     Say $m 'ERROR'
     if (-not $script:ErrorPath) { return }
     $stamp = (Get-Date).ToString('o')
     if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value ("# $($script:Name) error log - created $stamp") }
     $st = ''; if ($Stage) { $st = " [$Stage]" }
-    Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value "$stamp [ERROR]$st $m" }
+    $m = (([string]$m).Trim() -replace ':\s*\r?\n\s*', ': ') -replace '\s*\r?\n\s*', ' | '   # one line in the log
+    $lines = @("$stamp [ERROR]$st $m")
+    if ($Record) {
+        if ($Record.InvocationInfo -and $Record.InvocationInfo.ScriptLineNumber) { $lines += "$stamp [ERROR]   at line $($Record.InvocationInfo.ScriptLineNumber): " + (Protect-Text ([string]$Record.InvocationInfo.Line).Trim()) }
+        # where it was called from: function names, script paths and line numbers, no values
+        if ($Record.ScriptStackTrace) { foreach ($tl in ([string]$Record.ScriptStackTrace -split '\r?\n')) { if ($tl.Trim()) { $lines += "$stamp [TRACE]   " + (Protect-Text $tl.Trim()) } } }
+    }
+    Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value $lines }
 function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail)
     if (-not $script:AuditPath -or $script:AuditWritten) { return }
     $f = [ordered]@{ time=(Get-Date).ToString('o'); user=[Environment]::UserName; host=[Environment]::MachineName
@@ -1401,22 +1429,32 @@ try {
 $modes = @($SecretsFromStdin.IsPresent, $Prompt.IsPresent, [bool]$SecretsFile, [bool]$ConfigFilePassword) | Where-Object { $_ }
 if ($VerifyOnly) {
     foreach ($n in 'SecretsFromStdin','Prompt','SecretsFile','Schedule','JobFile','AllowPasswordsInEventLog') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -VerifyOnly." 'WARN' } }
+    # the repairs, the run-as task and the passwords: -VerifyOnly wins over them all
+    foreach ($n in 'RepairKeytab','RepairCertificate','CertFile','Reapply','CheckOnly','SkipDomainCheck','RunAsTask','RunAsUser','RunAsPassword','ConfigFilePassword','SslCertPassword','ServiceAccountPassword','ProxyPassword') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -VerifyOnly." 'WARN' } }
 } elseif ($RepairCertificate) {
     # only the PFX password is needed, and the work runs in this sign-in (no Active Directory access is needed)
-    foreach ($n in 'SecretsFile','Schedule','JobFile','RunAsTask','RunAsUser','RunAsPassword') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -RepairCertificate." 'WARN' } }
-    if ($RepairKeytab) { Write-ErrorEntry 'Use -RepairCertificate or -RepairKeytab, not both.' 'args'; Write-AuditEntry 'FAILED' 'args'; exit 1 }
-    if (-not $CertFile) { Write-ErrorEntry '-RepairCertificate needs -CertFile <name of the PFX in this folder>.' 'args'; Write-AuditEntry 'FAILED' 'args'; exit 1 }
-    if (-not ($SecretsFromStdin -or $Prompt -or $SslCertPassword)) { Write-ErrorEntry 'No source for the PFX password. Use -Prompt when running by hand (see -Help).' 'args'; Write-AuditEntry 'FAILED' 'args'; exit 1 }
+    foreach ($n in 'SecretsFile','Schedule','JobFile','RunAsTask','RunAsUser','RunAsPassword','SkipDomainCheck','ConfigFilePassword','ServiceAccountPassword','ProxyPassword') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -RepairCertificate." 'WARN' } }
+    $why = ''
+    if ($RepairKeytab) { $why = 'Use -RepairCertificate or -RepairKeytab, not both.' }
+    elseif (-not $CertFile) { $why = '-RepairCertificate needs -CertFile <name of the PFX in this folder>.' }
+    elseif (-not ($SecretsFromStdin -or $Prompt -or $SslCertPassword)) { $why = 'No source for the PFX password. Use -Prompt when running by hand (see -Help).' }
+    if ($why) { Write-ErrorEntry $why 'args'; Write-AuditEntry 'FAILED' 'args' $why; exit 1 }
 } elseif ($RepairKeytab) {
     # no install secrets are needed; standard input is read only for the run-as account
-    foreach ($n in 'Prompt','SecretsFile','Schedule','JobFile') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -RepairKeytab." 'WARN' } }
+    foreach ($n in 'Prompt','SecretsFile','Schedule','JobFile','CertFile','Reapply','SkipDomainCheck','ConfigFilePassword','SslCertPassword','ServiceAccountPassword','ProxyPassword') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n has no effect with -RepairKeytab." 'WARN' } }
+    if ($PSBoundParameters.ContainsKey('RunAsPassword') -and -not $RunAsUser -and -not $RunAsTask) { Say '[ignored] -RunAsPassword: give -RunAsUser with it.' 'WARN' }
+    if ($RunAsTask -and -not $SecretsFromStdin) { $why = '-RunAsTask reads the account from standard input and needs -SecretsFromStdin; by hand, use -RunAsUser.'; Write-ErrorEntry $why 'args'; Write-AuditEntry 'FAILED' 'args' $why; exit 1 }
 } else {
     if ($CheckOnly) { Say '[ignored] -CheckOnly applies only to -RepairKeytab and -RepairCertificate. A dry run of an upgrade is set in the job file.' 'WARN' }
     foreach ($n in 'CertFile','Reapply') { if ($PSBoundParameters.ContainsKey($n)) { Say "[ignored] -$n applies only to -RepairCertificate." 'WARN' } }
-    if ($modes.Count -gt 1) { Write-ErrorEntry 'Use only one of -SecretsFromStdin, -Prompt, -SecretsFile or the password parameters.' 'args'; Write-AuditEntry 'FAILED' 'args'; exit 1 }
-    if ($modes.Count -eq 0) { Write-ErrorEntry 'No secret source given. Use -Prompt when running by hand (see -Help).' 'args'; Write-AuditEntry 'FAILED' 'args'; exit 1 }
-    if ($Schedule -and -not $Prompt) { Write-ErrorEntry '-Schedule needs -Prompt (the passwords are collected now and stored for the task).' 'args'; Write-AuditEntry 'FAILED' 'args'; exit 1 }
-    if ($Schedule -and $RunAsTask) { Write-ErrorEntry '-Schedule cannot be used with -RunAsTask: -RunAsTask starts the work now. To schedule the job under another account, use -Prompt -Schedule, and give the account at its prompt or with -RunAsUser.' 'args'; Write-AuditEntry 'FAILED' 'args'; exit 1 }
+    if ($PSBoundParameters.ContainsKey('RunAsPassword') -and -not $RunAsUser -and -not $RunAsTask) { Say '[ignored] -RunAsPassword: give -RunAsUser with it.' 'WARN' }
+    $why = ''
+    if ($modes.Count -gt 1) { $why = 'Use only one of -SecretsFromStdin, -Prompt, -SecretsFile or the password parameters.' }
+    elseif ($modes.Count -eq 0) { $why = 'No secret source given. Use -Prompt when running by hand (see -Help).' }
+    elseif ($Schedule -and -not $Prompt) { $why = '-Schedule needs -Prompt (the passwords are collected now and stored for the task).' }
+    elseif ($Schedule -and $RunAsTask) { $why = '-Schedule cannot be used with -RunAsTask: -RunAsTask starts the work now. To schedule the job under another account, use -Prompt -Schedule, and give the account at its prompt or with -RunAsUser.' }
+    elseif ($RunAsTask -and -not $SecretsFromStdin) { $why = '-RunAsTask reads the account from standard input and needs -SecretsFromStdin; by hand, use -RunAsUser.' }
+    if ($why) { Write-ErrorEntry $why 'args'; Write-AuditEntry 'FAILED' 'args' $why; exit 1 }
 }
 
 $isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -1440,10 +1478,21 @@ if ($RepairKeytab -or $RepairCertificate) {
     if ($RepairCertificate) { $job.Pfx = Split-Path ([string]$CertFile) -Leaf }
 } else {
     if (-not $JobFile) { $JobFile = Join-Path $here 'job.json' }
-    if (-not (Test-Path -LiteralPath $JobFile)) { Write-ErrorEntry "Job file not found: $JobFile" 'precheck'; Write-AuditEntry 'FAILED' 'precheck'; exit 1 }
+    # A refusal here deletes the secrets file of a scheduled job, as the event-log refusal below does.
+    if (-not (Test-Path -LiteralPath $JobFile)) { Write-ErrorEntry "Job file not found: $JobFile" 'precheck'; Write-AuditEntry 'FAILED' 'precheck'; if ($SecretsFile) { Remove-Item -LiteralPath $SecretsFile -Force -ErrorAction SilentlyContinue }; exit 1 }
     # a full path, for a task that runs this script again: a task starts in System32
     $JobFile = (Resolve-Path -LiteralPath $JobFile).ProviderPath
-    $job = Get-Content -Raw -LiteralPath $JobFile | ConvertFrom-Json
+    # A job.json that cannot be read, or that names no installer, configuration file or services
+    # (edited by hand, cut short), is refused here: before, the run went on without the domain and
+    # FIPS checks that read it and failed late in Install-AccessConnector.ps1, or asked for its values.
+    $job = $null
+    try { $job = Get-Content -Raw -LiteralPath $JobFile -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { $job = $null }
+    if (-not $job -or -not $job.Installer -or -not $job.ConfigFile -or -not @(@($job.Services) | Where-Object { $_ }).Count) {
+        Write-ErrorEntry "Job file $JobFile could not be read, or names no Installer, ConfigFile or Services. Stage the connector again (-Mode Stage). Nothing was changed." 'precheck'
+        Write-AuditEntry 'FAILED' 'precheck' 'job file unreadable or incomplete'
+        if ($SecretsFile) { Remove-Item -LiteralPath $SecretsFile -Force -ErrorAction SilentlyContinue }
+        exit 1
+    }
 }
 $needSvc = [bool](@($job.Services) | Where-Object { $_ -in 'KerberosAuthService','VirtualAppService' })
 $needProxy = [bool]($job.ProxyHost -and $job.ProxyUser)
@@ -1508,7 +1557,7 @@ try {
             if ($sf.Proxy) { $ProxyPassword        = ConvertTo-SecureString $sf.Proxy }
         }
     }
-} catch { Write-ErrorEntry ("Could not read the secrets: " + $_.Exception.Message) 'secrets'; Write-AuditEntry 'FAILED' 'secrets'; exit 1 }
+} catch { Write-ErrorEntry ("Could not read the secrets: " + $_.Exception.Message) 'secrets' -Record $_; Write-AuditEntry 'FAILED' 'secrets'; if ($SecretsFile) { Remove-Item -LiteralPath $SecretsFile -Force -ErrorAction SilentlyContinue }; exit 1 }
 foreach ($s in @($ConfigFilePassword, $SslCertPassword, $ServiceAccountPassword, $ProxyPassword)) { if ($s) { Register-Secret (ConvertTo-PlainText $s) } }
 # Clean again now that the passwords are known: an installer log left by a run that was cut short
 # may hold one of 1 to 3 characters, which only its value finds, and a repair ends before the
@@ -1608,7 +1657,7 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         if ($madeSecrets) { Remove-Item -LiteralPath $sfPath -Force -ErrorAction SilentlyContinue }
         if ($madeTask) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }
         $msg = Protect-Text ("Could not start the task as $RunAsUser" + ': ' + (([string]$startError.Exception.Message) -replace '\s+', ' ').Trim())
-        Write-ErrorEntry $msg 'runas'
+        Write-ErrorEntry $msg 'runas' -Record $startError
         Write-Result -Result ([pscustomobject]@{ Status='Error'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$msg }) -LogDir $null
         Write-AuditEntry 'FAILED' 'runas' $msg
         exit 1
@@ -1786,6 +1835,7 @@ if ($Schedule) {
         exit 0
     } catch {
         $plain = $null; $o = $null
+        $schedError = $_
         $reason = (([string]$_.Exception.Message) -replace '\s+', ' ').Trim()
         # remove only what this run wrote
         $left = ''
@@ -1812,7 +1862,7 @@ if ($Schedule) {
         if ($movedOld -and -not $madeSecrets) { $done = ' No task was registered.' }
         if ($back) { $done += $back }
         if ($reason -notmatch '[.!?]$') { $reason += '.' }
-        Write-ErrorEntry (Protect-Text ($what + ': ' + $reason + $done)) 'schedule'
+        Write-ErrorEntry (Protect-Text ($what + ': ' + $reason + $done)) 'schedule' -Record $schedError
         Write-AuditEntry 'FAILED' 'schedule' ("step=$step")
         exit 1
     }
@@ -1928,7 +1978,7 @@ try {
     if ($ktLogs.Count) { $pf = Get-PrivateFolder $here; foreach ($k in $ktLogs) { Move-Item -LiteralPath $k.FullName -Destination $pf -Force -ErrorAction SilentlyContinue } }
 } catch {
     $result.InstallerExit = -1
-    Write-ErrorEntry ("Install-AccessConnector.ps1 threw: " + $_.Exception.Message) 'install'
+    Write-ErrorEntry ("Install-AccessConnector.ps1 threw: " + $_.Exception.Message) 'install' -Record $_
 }
 # The vendor installer records the passwords it was given in its own log. Clean that now, before
 # anything copies the Logs folder.

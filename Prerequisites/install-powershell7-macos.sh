@@ -20,7 +20,7 @@
 # ATTRIBUTION  (standards: never redacted by any switch)
 #   Author ........ the copyright holder named in LICENSE (repository root)
 #   Created ....... 2026-10-08
-#   Version ....... 2.1.1
+#   Version ....... 2.1.2
 #   Derived from .. Deploy-PowerShell7.ps1 (same author, Windows GPO script)
 #
 # REVISION HISTORY
@@ -79,6 +79,17 @@
 #                      accepted and reported as ignored), and the deliberate
 #                      match of a typed ~ is marked for shellcheck, which now
 #                      runs on every push.
+#   2026-12-04  2.1.2  The audit line names the account (id -un) when USER
+#                      is not set, as in a LaunchDaemon job, and the person
+#                      behind sudo as sudoUser, after durationSec. A log that
+#                      a run stopped early cannot write is named in a note,
+#                      not a raw shell error, and a stop at the log stage
+#                      writes the run log whole. --help and --version name
+#                      the other switches typed with them as [ignored].
+#                      --config takes a folder (the file --export-template
+#                      writes in it); with --save-config, missing folders are
+#                      created and a file that cannot be written is reported
+#                      before any work (the run goes on, exit code unchanged).
 #
 # LICENCE
 #   MIT License; see LICENSE at the root of this repository.
@@ -92,7 +103,7 @@
 # ---- per-script constants ---------------------------------------------------
 SCRIPT_NAME="${0##*/}"
 SCRIPT_CANON="Install-PowerShell7"
-SCRIPT_VERSION="2.1.1"
+SCRIPT_VERSION="2.1.2"
 SCRIPT_CREATED="2026-10-08"
 SCRIPT_LICENCE="MIT License; see the LICENSE file at the root of this repository."
 SCRIPT_SUPPORT="There is no support channel. For PowerShell itself, see github.com/PowerShell/PowerShell."
@@ -132,7 +143,7 @@ QUIET=""; VERBOSE=""; DRY_RUN=""; NON_INTERACTIVE=""; HELP=""; SHOW_VERSION=""
 AUDIT_LOG=""; ERROR_LOG=""; RUN_LOG=""; CONFIG_FILE=""; EXPORT_TEMPLATE=""
 SAVE_CONFIG=""
 SUPPLIED=""
-AUDIT_PATH=""; ERROR_PATH=""; RUN_LOG_PATH=""
+AUDIT_PATH=""; ERROR_PATH=""; RUN_LOG_PATH=""; ERROR_SKIP=""; SAVE_SKIP=""
 AUDIT_WRITTEN=0; OUTCOME="FAILED"; STAGE="init"; DETAIL=""; NO_AUDIT=""
 EARLY_BUF=""; SECRETS=""; PROBLEMS=""; CONFLICTS=""
 # The private folder of this run, a command's capture file, a package half copied into the cache
@@ -303,6 +314,9 @@ resolve_log_path() { local v="$1" def="$2" dir; [ -z "$v" ] && return 0
   fi
   printf '%s' "$v"; }
 probe_writable() { ( : >> "$1" ) 2>/dev/null; }
+# log_skipped SWITCH WHY: a log that a run which stopped early (a configuration error, say) cannot
+# use is named in a note, instead of a raw shell error. At the log stage the error itself names it.
+log_skipped() { [ "$STAGE" = "logs" ] && return 0; note "[note] $1: nothing written: $2."; }
 open_run_log() { [ -z "$RUN_LOG_PATH" ] && return 0
   if [ ! -s "$RUN_LOG_PATH" ]; then printf '# %s run log - created %s - version %s\n' \
     "$SCRIPT_NAME" "$(date '+%Y-%m-%dT%H:%M:%S')" "$SCRIPT_VERSION" >> "$RUN_LOG_PATH"; fi
@@ -310,27 +324,39 @@ open_run_log() { [ -z "$RUN_LOG_PATH" ] && return 0
   printf '%s' "$EARLY_BUF" >> "$RUN_LOG_PATH"; EARLY_BUF=""; }
 audit_kv() { local v sq="'"; v="$(printf '%s' "$2" | tr '\r\n\t' '   ')"
   case "$v" in *[[:space:]\"]*) v="${v//\"/$sq}"; printf '%s="%s"' "$1" "$v" ;; *) printf '%s=%s' "$1" "$v" ;; esac; }
-audit_write() {
+audit_write() { local who l
   [ "$AUDIT_WRITTEN" -eq 1 ] && return 0; [ -n "$NO_AUDIT" ] && return 0
+  # resolved here when the run stopped before the log stage (a configuration error, say)
   if [ -z "$AUDIT_PATH" ] && [ -n "$AUDIT_LOG" ]; then
-    AUDIT_PATH="$(resolve_log_path "$AUDIT_LOG" "${SCRIPT_NAME%.sh}-audit.log" 2>/dev/null)" || AUDIT_PATH=""; fi
+    if ! AUDIT_PATH="$(resolve_log_path "$AUDIT_LOG" "${SCRIPT_NAME%.sh}-audit.log" 2>/dev/null)"; then
+      l="$AUDIT_PATH"; AUDIT_PATH=""; log_skipped --audit-log "$l"; return 0; fi
+  fi
   [ -z "$AUDIT_PATH" ] && return 0
+  if ! probe_writable "$AUDIT_PATH"; then l="$AUDIT_PATH"; AUDIT_PATH=""; log_skipped --audit-log "$l is not writable"; return 0; fi
+  # who ran it: USER, or the account itself when USER is not set (a LaunchDaemon job, say)
+  who="${USER:-}"; [ -n "$who" ] || who="$(id -un 2>/dev/null)"; [ -n "$who" ] || who="unknown"
   if [ ! -s "$AUDIT_PATH" ]; then printf '# %s audit log - append only - created %s - version %s\n' \
     "$SCRIPT_NAME" "$(date '+%Y-%m-%dT%H:%M:%S')" "$SCRIPT_VERSION" >> "$AUDIT_PATH"; fi
-  { audit_kv time "$(date '+%Y-%m-%dT%H:%M:%S%z')"; printf ' '; audit_kv user "${USER:-unknown}"; printf ' '
+  # fields 1-10 keep their places (the help's grep | cut example relies on them); sudoUser, the
+  # person behind sudo, comes after durationSec and before detail, and only when sudo set it
+  { audit_kv time "$(date '+%Y-%m-%dT%H:%M:%S%z')"; printf ' '; audit_kv user "$who"; printf ' '
     audit_kv host "$(hostname -s 2>/dev/null)"; printf ' '; audit_kv script "$SCRIPT_NAME"; printf ' '
     audit_kv version "$SCRIPT_VERSION"; printf ' '; audit_kv channel "${SETTING_CHANNEL:-stable}"; printf ' '
     audit_kv dryRun "$([ -n "$DRY_RUN" ] && echo true || echo false)"; printf ' '
     audit_kv outcome "$OUTCOME"; printf ' '; audit_kv stage "$STAGE"; printf ' '; audit_kv durationSec "$SECONDS"
+    [ -n "${SUDO_USER:-}" ] && { printf ' '; audit_kv sudoUser "$SUDO_USER"; }
     [ -n "$DETAIL" ] && { printf ' '; audit_kv detail "$(protect_text "$DETAIL")"; }; printf '\n'
   } >> "$AUDIT_PATH"; AUDIT_WRITTEN=1; }
 cleanup_temp() {   # the capture file of a command cut short, a half-kept package, and the private folder
   local f; for f in "$TMP_CAPTURE" "$TMP_KEEP"; do [ -n "$f" ] && rm -f "$f"; done; TMP_CAPTURE=""; TMP_KEEP=""
   case "$WORK_DIR" in */"$SCRIPT_CANON".??????*) rm -rf "$WORK_DIR" ;; esac; WORK_DIR=""; return 0; }
 late_run_log() {   # a run that stopped before its run log was opened (a configuration error, say) still writes it
+  local l
   if [ -n "$NO_AUDIT" ] || [ -n "$RUN_LOG_PATH" ] || [ -z "$RUN_LOG" ]; then return 0; fi
-  RUN_LOG_PATH="$(resolve_log_path "$RUN_LOG" "${SCRIPT_NAME%.sh}-run.log" 2>/dev/null)" || RUN_LOG_PATH=""
-  if [ -n "$RUN_LOG_PATH" ] && probe_writable "$RUN_LOG_PATH"; then open_run_log; else RUN_LOG_PATH=""; fi
+  # RUN_LOG_PATH is cleared before any note, which would otherwise be appended to it
+  if ! l="$(resolve_log_path "$RUN_LOG" "${SCRIPT_NAME%.sh}-run.log" 2>/dev/null)"; then log_skipped --run-log "$l"
+  elif probe_writable "$l"; then RUN_LOG_PATH="$l"; open_run_log
+  else log_skipped --run-log "$l is not writable"; fi
   return 0; }
 audit_finalize() { cleanup_temp; late_run_log; audit_write; }
 on_interrupt()   { STAGE="interrupted"; OUTCOME="FAILED"; DETAIL="signal"; exit "$EX_INTERRUPT"; }
@@ -343,9 +369,15 @@ $detail
 EOF
     [ "$n" -gt 20 ] && emit "$C_DIM" "    ... $((n - 20)) more line(s); see the error log" force
   fi
-  if [ -z "$ERROR_PATH" ] && [ -n "$ERROR_LOG" ]; then
-    ERROR_PATH="$(resolve_log_path "$ERROR_LOG" "${SCRIPT_NAME%.sh}-errors.log" 2>/dev/null)" || ERROR_PATH=""; fi
-  [ -z "$ERROR_PATH" ] && return 0; ts="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+  # resolved here when the run stopped before the log stage (a configuration error, say); a log that
+  # cannot be used is named once, in a note, and left alone
+  if [ -z "$ERROR_PATH" ] && [ -n "$ERROR_LOG" ] && [ -z "$ERROR_SKIP" ]; then
+    if ! ERROR_PATH="$(resolve_log_path "$ERROR_LOG" "${SCRIPT_NAME%.sh}-errors.log" 2>/dev/null)"; then
+      l="$ERROR_PATH"; ERROR_PATH=""; ERROR_SKIP=1; log_skipped --error-log "$l"; fi
+  fi
+  [ -z "$ERROR_PATH" ] && return 0
+  if ! probe_writable "$ERROR_PATH"; then l="$ERROR_PATH"; ERROR_PATH=""; ERROR_SKIP=1; log_skipped --error-log "$l is not writable"; return 0; fi
+  ts="$(date '+%Y-%m-%dT%H:%M:%S%z')"
   if [ ! -s "$ERROR_PATH" ]; then printf '# %s error log - created %s - version %s\n' "$SCRIPT_NAME" "$ts" "$SCRIPT_VERSION" >> "$ERROR_PATH"; fi
   { printf '%s [ERROR] [%s] %s\n' "$ts" "$stage" "$(protect_text "$msg")"
     if [ -n "$detail" ]; then printf '%s\n' "$(protect_text "$detail")" | sed "s/^/$ts [DETAIL]   /"; fi
@@ -363,6 +395,15 @@ $RUN_OUT
 EOF
   fi; return "$rc"; }
 is_supplied() { case " $SUPPLIED " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# typed_switches [SKIP]: the switches typed on the command line, once each, comma-separated, in the
+# order of the synopsis; SKIP is left out. The list is every switch parse_args puts in SUPPLIED.
+typed_switches() { local s out=""
+  for s in --lts --pin --force --keep --cache-dir --config --save-config --export-template \
+           --audit-log --error-log --run-log --dry-run --non-interactive --quiet --verbose \
+           --allow-plaintext-secrets; do
+    [ "$s" = "${1:-}" ] && continue
+    is_supplied "$s" && out="${out:+$out, }$s"
+  done; printf '%s' "$out"; }
 export_template() { local f
   f="$(resolve_log_path "$1" "${SCRIPT_NAME%.sh}.cfg")" || die "$EX_CONFIG" export-template "--export-template: $f"
   if [ -e "$f" ] || [ -L "$f" ]; then die "$EX_CONFIG" export-template "--export-template: '$f' already exists and was left as it is. Name a new file, or move that one away first."; fi
@@ -415,6 +456,24 @@ save_config() {   # the settings this run used, written to the --config file
   then ok "settings saved: $CONFIG_FILE  (reuse: $SCRIPT_NAME --config $CONFIG_FILE)"
   else note "[note] --save-config: could not write $CONFIG_FILE. The run itself succeeded."; fi
 }
+# save_target_check: the --config file that --save-config will write, checked before any work, as the
+# log switches are. A folder gets the default file name, missing folders are created (run as root, only
+# where root alone can change them, and no link). A file that cannot be written is reported as
+# [ignored] when the conflicts are shown, and the run goes on without saving; the exit code is unchanged.
+save_target_check() { local f d why=""
+  if f="$(resolve_log_path "$CONFIG_FILE" "${SCRIPT_NAME%.sh}.cfg")"; then
+    CONFIG_FILE="$f"; d="${f%/*}"; [ "$d" = "$f" ] && d="."; [ -z "$d" ] && d="/"
+    if [ -e "$f" ]; then [ -w "$f" ] || why="it is not writable"
+    elif [ ! -w "$d" ]; then why="its folder $d is not writable"; fi
+  else
+    # run as root, the --config check that follows names the same problem and stops the run, as before
+    [ "$MY_UID" = "0" ] && return 0
+    why="$f"
+  fi
+  [ -z "$why" ] && return 0
+  SAVE_SKIP=1
+  add_conflict "[ignored] --save-config: '$CONFIG_FILE' cannot be written: $why. The run goes on without saving the settings."
+}
 
 # ---- help (must-haves 1, 5) ---------------------------------------------------
 show_help() {
@@ -437,9 +496,9 @@ show_help() {
   ui_param "--force"             "Install even when the installed version is already current. Alias: -Force."
   ui_param "--keep"              "Keep the downloaded package in the cache (see --cache-dir) after a successful install. A cached package is checked again before any reuse. Alias: -Keep."
   ui_param "--cache-dir DIR"     "Where a package is kept (with --keep, or after a failed install) and found again by a later run. Default ~/Library/Caches/PowerShell7Install; when HOME is not set there is no default, and no cache. The download, the checks and the install always use a private temporary folder; a cached package is copied there and checked again. The folder, and every folder above it, must be changeable only by you or root (only by root when the script runs as root): one that other users can change is refused. Alias: -CacheDir."
-  ui_param "--config FILE"       "Answer file of KEY=VALUE lines, read line by line and never run as code. Keys: CHANNEL (stable or lts), PIN_VERSION, CACHE_DIR, KEEP_PKG (yes or no), AUDIT_LOG, ERROR_LOG, RUN_LOG. A switch typed on the command line wins over the file. Alias: -ConfigFile."
+  ui_param "--config FILE"       "Answer file of KEY=VALUE lines, read line by line and never run as code. Keys: CHANNEL (stable or lts), PIN_VERSION, CACHE_DIR, KEEP_PKG (yes or no), AUDIT_LOG, ERROR_LOG, RUN_LOG. A switch typed on the command line wins over the file. A folder means ${SCRIPT_NAME%.sh}.cfg in it, the file --export-template writes there. Alias: -ConfigFile."
   ui_param "--export-template FILE" "Write a commented answer file to fill in, then exit: no network, no install. A folder gets ${SCRIPT_NAME%.sh}.cfg in it. An existing file is never overwritten. Alias: -ExportTemplate."
-  ui_param "--save-config"       "After a successful run (also when already current), write the settings used to the --config file, which is created if it does not exist. Not with --dry-run. Alias: -SaveConfig."
+  ui_param "--save-config"       "After a successful run (also when already current), write the settings used to the --config file, which is created if it does not exist, with any folders missing above it. A file that cannot be written is reported as [ignored] before any work, and the run goes on without saving. Not with --dry-run. Alias: -SaveConfig."
   ui_param "--audit-log PATH"    "Append-only key=value audit log: one line per run, on every exit path. A file, or a folder (the file is then ${SCRIPT_NAME%.sh}-audit.log). Alias: -AuditLog."
   ui_param "--error-log PATH"    "Append-only error log with the detail of each failure. A file or a folder. Alias: -ErrorLog."
   ui_param "--run-log PATH"      "Plain-text copy of everything shown on screen, appended. A file or a folder. Alias: -RunLog."
@@ -447,8 +506,8 @@ show_help() {
   ui_param "--non-interactive"   "Never wait for input. sudo is run with -n: when it would need a password to run $INSTALLER, the run stops with exit code 1 instead of waiting, before the download when sudo already says so (sudo -n -l), otherwise at the install step. When SUDO_ASKPASS names a helper, sudo -A asks the helper instead, so the helper must answer without waiting. For schedulers. Alias: -NonInteractive."
   ui_param "--quiet"             "Show only the launch notice, notes and errors. The run log still gets every line. Alias: -Quiet."
   ui_param "--verbose"           "Also show what curl and the installer print when they succeed. Alias: -Verbose."
-  ui_param "--help, -h"          "Show this help and exit. Writes no file, contacts nothing. Alias: -Help."
-  ui_param "--version"           "Print this script's version and exit. Alias: -Version."
+  ui_param "--help, -h"          "Show this help and exit. Writes no file, contacts nothing. Other switches typed with it are named as [ignored]. Alias: -Help."
+  ui_param "--version"           "Print this script's version and exit. Other switches typed with it are named as [ignored]. Alias: -Version."
   ui_section "EXAMPLES"
   ui_caption "# 1. Install, or update to the latest stable release"
   ui_cmd "./$SCRIPT_NAME"
@@ -478,7 +537,7 @@ show_help() {
   ui_section "OUTPUT"
   ui_text "Console: the launch notice, then a line per stage (resolve, compare, download, verify-hash, verify-signature, install, confirm). Colour is turned off when the output is redirected or NO_COLOR is set; SCRIPT_UI_COLOR=1 or OMNISSA_UI_COLOR=1 turns it on (for less -R). At the end: the path and version of the pwsh installed, and where the logs are."
   ui_section "LOGGING"
-  ui_text "--audit-log: one key=value line per run (time, user, host, script, version, channel, dryRun, outcome, stage, durationSec, detail): on success, at every failure stage and when interrupted. The header is written once and the file is only ever appended to. --error-log: timestamped ERROR lines, with the captured command output as indented DETAIL lines. --run-log: a plain-text copy of the console. Logs never contain colour codes. No password, key or token passes through this script (sudo asks for your password itself), so none can reach a log. Run as root, a log is refused when it is a symbolic link, or when its folder, or a folder above it, can be changed by a user other than root; a folder under /Library/Logs or /var/log is fine."
+  ui_text "--audit-log: one key=value line per run (time, user, host, script, version, channel, dryRun, outcome, stage, durationSec, then sudoUser when run through sudo, and detail): on success, at every failure stage and when interrupted. user is USER, or the account that id -un names when USER is not set (a LaunchDaemon job, say); sudoUser is the person who ran sudo. The header is written once and the file is only ever appended to. --error-log: timestamped ERROR lines, with the captured command output as indented DETAIL lines. --run-log: a plain-text copy of the console. Logs never contain colour codes. A log that cannot be written on a run that stops before the log stage (a configuration error, say) is named in a note. No password, key or token passes through this script (sudo asks for your password itself), so none can reach a log. Run as root, a log is refused when it is a symbolic link, or when its folder, or a folder above it, can be changed by a user other than root; a folder under /Library/Logs or /var/log is fine."
   ui_section "REQUIREMENTS"
   ui_text "macOS on Apple silicon or Intel, with the stock /bin/bash 3.2 or later and curl, shasum, pkgutil, installer, iconv and sudo, all part of macOS. Network access to aka.ms, api.github.com, github.com and the GitHub download servers."
   ui_text "Run it as yourself: administrator rights are asked for the install step only, by sudo (sudo -A when SUDO_ASKPASS names a helper), which runs $INSTALLER. With --non-interactive, sudo must be able to run it without asking: for example through a sudoers line such as 'ACCOUNT ALL=(root) NOPASSWD: $INSTALLER' for the account that runs the job (such a line lets that account install any package as root), or through SUDO_ASKPASS."
@@ -498,7 +557,7 @@ show_help() {
   ui_param "Author"   "The copyright holder named in the LICENSE file."
   ui_param "Licence"  "$SCRIPT_LICENCE"
   ui_param "Derived"  "Deploy-PowerShell7.ps1, the same author's Windows start-up script for PowerShell 7."
-  ui_param "History"  "1.0.0 first port; 2.0.0 rebuilt on the author's script template; 2.0.1 licence; 2.1.0 joined this repository (fixes listed in the script's header); 2.1.1 shellcheck clean, no change to what it does."
+  ui_param "History"  "1.0.0 first port; 2.0.0 rebuilt on the author's script template; 2.0.1 licence; 2.1.0 joined this repository (fixes listed in the script's header); 2.1.1 shellcheck clean, no change to what it does; 2.1.2 the audit names the account without USER and the person behind sudo, --help and --version name ignored switches, --config takes a folder."
   ui_section "DOCUMENTATION"
   ui_text "github.com/PowerShell/PowerShell/releases (the packages and the hashes.sha256 of each release); aka.ms/powershell-release?tag=stable and ?tag=lts; Microsoft Learn, Installing PowerShell on macOS; in this repository, README.md and docs/Getting-Started.md."
   emit "" "" force
@@ -538,18 +597,25 @@ parse_args() {
 # ---- conflicts (must-have 7): reported before any work; silent on a clean command line ----
 check_conflicts() {
   local s l
-  if is_supplied --pin && is_supplied --lts; then add_conflict "[ignored] --lts: --pin names an exact version, so the channel does not apply."; fi
-  if is_supplied --keep && is_supplied --dry-run; then add_conflict "[ignored] --keep: nothing is downloaded under --dry-run."; fi
-  if is_supplied --force && is_supplied --dry-run; then add_conflict "[note] --force with --dry-run: reports what a reinstall would do, even when current; installs nothing."; fi
-  if is_supplied --save-config && [ -z "$CONFIG_FILE" ]; then add_conflict "[ignored] --save-config: no --config file is named to save into."; fi
-  if is_supplied --save-config && is_supplied --dry-run && [ -n "$CONFIG_FILE" ]; then add_conflict "[ignored] --save-config: --dry-run writes no settings."; fi
-  if is_supplied --allow-plaintext-secrets; then add_conflict "[ignored] --allow-plaintext-secrets: this script stores no secret."; fi
-  if is_supplied --verbose && is_supplied --quiet; then add_conflict "[note] --verbose with --quiet: the captured output goes to the run log only."; fi
-  if [ -n "$HELP" ] && is_supplied --quiet; then add_conflict "[note] --quiet: help output is never suppressed."; fi
-  if [ -n "$EXPORT_TEMPLATE" ] && [ -z "$HELP" ]; then
-    for s in --lts --pin --force --keep --cache-dir --config --save-config --dry-run --non-interactive --verbose; do
-      if is_supplied "$s"; then add_conflict "[ignored] $s: --export-template writes the template and exits."; fi
-    done
+  if [ -n "$HELP" ]; then
+    # the help is shown and the script exits: every other switch typed is named, and the rules
+    # below, which are about a run, do not apply
+    l="$(typed_switches --quiet)"
+    if [ -n "$l" ]; then add_conflict "[ignored] --help only shows the help; nothing was done with $l."; fi
+    if is_supplied --quiet; then add_conflict "[note] --quiet: help output is never suppressed."; fi
+  else
+    if is_supplied --pin && is_supplied --lts; then add_conflict "[ignored] --lts: --pin names an exact version, so the channel does not apply."; fi
+    if is_supplied --keep && is_supplied --dry-run; then add_conflict "[ignored] --keep: nothing is downloaded under --dry-run."; fi
+    if is_supplied --force && is_supplied --dry-run; then add_conflict "[note] --force with --dry-run: reports what a reinstall would do, even when current; installs nothing."; fi
+    if is_supplied --save-config && [ -z "$CONFIG_FILE" ]; then add_conflict "[ignored] --save-config: no --config file is named to save into."; fi
+    if is_supplied --save-config && is_supplied --dry-run && [ -n "$CONFIG_FILE" ]; then add_conflict "[ignored] --save-config: --dry-run writes no settings."; fi
+    if is_supplied --allow-plaintext-secrets; then add_conflict "[ignored] --allow-plaintext-secrets: this script stores no secret."; fi
+    if is_supplied --verbose && is_supplied --quiet; then add_conflict "[note] --verbose with --quiet: the captured output goes to the run log only."; fi
+    if [ -n "$EXPORT_TEMPLATE" ]; then
+      for s in --lts --pin --force --keep --cache-dir --config --save-config --dry-run --non-interactive --verbose; do
+        if is_supplied "$s"; then add_conflict "[ignored] $s: --export-template writes the template and exits."; fi
+      done
+    fi
   fi
   while IFS= read -r l; do [ -n "$l" ] && note "$l"; done <<EOF
 $CONFLICTS
@@ -702,7 +768,7 @@ EOF
 }
 finish() {   # finish DETAIL: a successful end; saves the settings when asked, names the logs, exits 0
   OUTCOME="SUCCESS"; DETAIL="$1"
-  if [ -n "$SAVE_CONFIG" ] && [ -n "$CONFIG_FILE" ] && [ -z "$DRY_RUN" ]; then save_config; fi
+  if [ -n "$SAVE_CONFIG" ] && [ -n "$CONFIG_FILE" ] && [ -z "$DRY_RUN" ] && [ -z "$SAVE_SKIP" ]; then save_config; fi
   ok "done."
   [ -n "$AUDIT_PATH" ]   && info "audit log: $AUDIT_PATH"
   [ -n "$ERROR_PATH" ]   && info "error log: $ERROR_PATH"
@@ -724,10 +790,13 @@ main() {
 
   if [ -n "$SHOW_VERSION" ]; then
     NO_AUDIT=1
-    # a switch that was not understood is named, as under --help
+    # a switch that was not understood is named, as under --help, and so is every other switch typed;
+    # the version stays the last line printed
     while IFS= read -r l; do [ -n "$l" ] && note "[ignored] $l"; done <<EOF
 $PROBLEMS
 EOF
+    l="$(typed_switches)"; [ -n "$HELP" ] && l="--help${l:+, $l}"
+    if [ -n "$l" ]; then note "[ignored] --version only prints the version; nothing was done with $l."; fi
     printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit "$EX_OK"
   fi
   if [ -n "$HELP" ]; then
@@ -754,11 +823,19 @@ EOF
 
   # --- configuration chain: switch > config > default ---
   if [ -n "$CONFIG_FILE" ]; then
+    # a folder means the file --export-template writes in it
+    CONFIG_FILE="$(expand_tilde "$CONFIG_FILE")"
+    case "$CONFIG_FILE" in
+      */) CONFIG_FILE="$CONFIG_FILE${SCRIPT_NAME%.sh}.cfg" ;;
+      *) if [ -d "$CONFIG_FILE" ]; then CONFIG_FILE="$CONFIG_FILE/${SCRIPT_NAME%.sh}.cfg"; fi ;;
+    esac
+    if [ -n "$SAVE_CONFIG" ] && [ -z "$DRY_RUN" ]; then save_target_check; fi
     # run as root, the file that says where root writes must be one that only root can change
     if [ "$MY_UID" = "0" ] && ! config_safe "$CONFIG_FILE"; then
       add_problem "--config: run as root, '$CONFIG_FILE' is not used: $SAFE_WHY."; fail_config
     fi
-    if [ ! -e "$CONFIG_FILE" ] && [ -n "$SAVE_CONFIG" ]; then info "config: $CONFIG_FILE does not exist yet; --save-config will create it"
+    if [ ! -e "$CONFIG_FILE" ] && [ -n "$SAVE_CONFIG" ]; then
+      if [ -z "$SAVE_SKIP" ]; then info "config: $CONFIG_FILE does not exist yet; --save-config will create it"; fi
     else load_config "$CONFIG_FILE"; fi
   fi
   # a typed --lts wins over PIN_VERSION from the file, as every typed switch wins over the file
@@ -830,10 +907,13 @@ EOF
   STAGE="logs"
   AUDIT_PATH="$(resolve_log_path "$AUDIT_LOG" "${SCRIPT_NAME%.sh}-audit.log")" || { l="$AUDIT_PATH"; AUDIT_PATH=""; die "$EX_CONFIG" logs "--audit-log: $l"; }
   ERROR_PATH="$(resolve_log_path "$ERROR_LOG" "${SCRIPT_NAME%.sh}-errors.log")" || { l="$ERROR_PATH"; ERROR_PATH=""; die "$EX_CONFIG" logs "--error-log: $l"; }
-  RUN_LOG_PATH="$(resolve_log_path "$RUN_LOG" "${SCRIPT_NAME%.sh}-run.log")" || { l="$RUN_LOG_PATH"; RUN_LOG_PATH=""; die "$EX_CONFIG" logs "--run-log: $l"; }
-  for p in "$AUDIT_PATH" "$ERROR_PATH" "$RUN_LOG_PATH"; do
+  # the run log is used only once every log is known to be writable, so that a stop here still
+  # writes it whole (header and early lines), at exit
+  l="$(resolve_log_path "$RUN_LOG" "${SCRIPT_NAME%.sh}-run.log")" || die "$EX_CONFIG" logs "--run-log: $l"
+  for p in "$AUDIT_PATH" "$ERROR_PATH" "$l"; do
     [ -n "$p" ] && { probe_writable "$p" || die "$EX_CONFIG" logs "log path is not writable: $p"; }
   done
+  RUN_LOG_PATH="$l"
   open_run_log
   info "macOS $(sw_vers -productVersion 2>/dev/null)  arch=$ARCH  channel=$SETTING_CHANNEL  cache=${SETTING_CACHE:-none}"
   [ -n "$ROSETTA" ] && info "this shell runs under Rosetta 2; the Apple silicon package is used"

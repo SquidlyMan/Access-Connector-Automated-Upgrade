@@ -81,7 +81,7 @@ One staging folder per trust boundary. Each holds the tool and that boundary's f
     TrustedCerts\
 ```
 
-Keep the two scripts in `FleetDeploy` and the wrapper identical in every copy. Update all copies together.
+Keep the two scripts in `FleetDeploy` and the wrapper identical in every copy. Update all copies together. Since 1.5.5 the wrapper carries the same version as the two `FleetDeploy` scripts, so `-Help` on each shows whether a copy is complete.
 
 ### Several domains or forests
 
@@ -127,7 +127,7 @@ Keys are only added. A key taken out of the GPO stays trusted on the computers t
 
 Run `Install-OpenSSHServer.ps1` by hand on one connector first, with the same settings: what only a computer can tell, such as a `-Source` folder that is not there, fails on that computer at every startup. Computers that take their updates from WSUS need Windows Update allowed for Features on Demand by policy, or a Features on Demand share the computer accounts can read, given as `-PayloadParameters @{ Source = '\\fileserver.example.local\FoD' }`.
 
-Version 1.0.0 of the script has run against one domain in the lab, for one OU, with `-WhatIf` first; two of its servers, which already had OpenSSH Server, applied the GPO at their next restart. On 2026-12-02 it updated that GPO, `-WhatIf` first, replacing the payload with `Install-OpenSSHServer.ps1` 1.0.2 (Validation Record). Not yet run: `-PayloadParameters`, and a computer that installs OpenSSH Server through it. Since 1.0.2 the payload starts sshd only after the key, firewall and `sshd_config` steps; run by hand, that is proven on a first install and on a server where OpenSSH Server was installed but had never started, not yet through the GPO at startup. Over SSH with key sign-in, run the deployer on the domain's PDC emulator: the session has no network credentials, and on another domain controller `Get-ADDomain` failed with `Unable to contact the server` (Troubleshooting).
+Version 1.0.0 of the script has run against one domain in the lab, for one OU, with `-WhatIf` first; two of its servers, which already had OpenSSH Server, applied the GPO at their next restart. On 2026-12-02 it updated that GPO, `-WhatIf` first, replacing the payload with `Install-OpenSSHServer.ps1` 1.0.2, and on 2026-12-03 with 1.0.3 (Validation Record). Version 1.0.1 of the deployer, and the payload 1.0.4 that ships with it, have not run against a domain yet; a plan made with them shows a new payload hash, and a GPO keeps the payload it has until the deployer runs again. Not yet run: `-PayloadParameters`, and a computer that installs OpenSSH Server through it. Since 1.0.2 the payload starts sshd only after the key, firewall and `sshd_config` steps; run by hand, that is proven on a first install and on a server where OpenSSH Server was installed but had never started, not yet through the GPO at startup. Over SSH with key sign-in, run the deployer on the domain's PDC emulator: the session has no network credentials, and on another domain controller `Get-ADDomain` failed with `Unable to contact the server` (Troubleshooting).
 
 ## 5. Take a safety net
 
@@ -185,7 +185,7 @@ It asks for the account the job runs as (a domain admin for a connector with Ker
 | Next connector release | New installer in `Installers`; update `Installer`, `InstallerVersion`, `ExpectVersionPrefix`; dry run; upgrade |
 | Certificate renewal for Kerberos Auth | New PFX in `ChildCerts` (same or new file name in `Pfx`); `-Mode RepairCertificate -DryRun`, then without `-DryRun` |
 | Empty keytab | `-Mode RepairKeytab` |
-| Audit trail | Run with `-AuditLog <folder>` every time; one line is appended per run |
+| Audit trail | Run with `-AuditLog <folder>` every time; one line is appended per run, naming the accounts used on the connectors (since 1.5.5 also for a run refused before it starts, an error the tool did not expect, or Ctrl+C) |
 
 Verify marks a certificate that has expired, so a scheduled `-Mode Verify` doubles as a certificate check. Since 1.5.1 its exit code is 1 when any connector could not be read or has a red line (a service down, the keytab empty or missing, a wrong certificate for a group with a `Pfx`), and the error log names what is red; a yellow line (nothing installed, a Java process without the patch flag) keeps exit code 0, so look at the output as well.
 
@@ -203,6 +203,6 @@ Because the run stops at the first unhealthy connector, the tenant's other conne
 
 1. Pull the new version of this repository.
 2. Copy `FleetDeploy/Invoke-AccessConnectorUpgrade.ps1`, `FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1` and `Silent Install/Install-AccessConnector.ps1` to every staging folder, keeping the previous files as dated backups. Copy the spreadsheet templates (`FleetDeploy/fleet.example.xlsx`, `fleet.example.csv`) as well if you use them.
-3. Run `-Help` to confirm the version, then `-Mode Verify`.
+3. Run `-Help` to confirm the version (since 1.5.5 the wrapper's `-Help` shows the same version as the two `FleetDeploy` scripts), then `-Mode Verify`.
 
 Do not update the scripts while a run is in progress.

@@ -240,10 +240,11 @@ new() {   # new NAME: a fresh test state
   chmod 755 "$S/root/usr/local/microsoft/powershell/7/pwsh"
   echo "$FIX/ms.pkg" > "$S/pkg_source"
   EXTRA_PATH=""; EXTRA_ENV="PS7T_NONE=1"; EXTRA_ENV2="PS7T_NONE2=1"; CWD="$D"; OUT="$D/out.txt"; HOMEV="HOME=$D/home"; TMPV="$D/tmp"
+  USERV="USER=tester"
 }
 aka() { echo "https://github.com/PowerShell/PowerShell/releases/tag/v$1" > "$S/aka_url"; }
 run() {   # run ARGS...: the test copy with the stand-ins first on the PATH; sets RC
-  ( cd "$CWD" && exec env -i "$HOMEV" USER=tester LOGNAME=tester TMPDIR="$TMPV" "$EXTRA_ENV" "$EXTRA_ENV2" \
+  ( cd "$CWD" && exec env -i "$HOMEV" "$USERV" LOGNAME=tester TMPDIR="$TMPV" "$EXTRA_ENV" "$EXTRA_ENV2" \
       PATH="${EXTRA_PATH:+$EXTRA_PATH:}$B:/usr/bin:/bin:/usr/sbin:/sbin" \
       PS7T_STATE="$S" PS7T_BIN="$B" /bin/bash "$TC" "$@" ) > "$OUT" 2>&1
   RC=$?
@@ -287,6 +288,10 @@ new missing; run --pin
 check "missing value: --pin needs a value" eval 'rc 1 && has "--pin: needs a value."'
 new helpbogus; run --help --bogus
 check "help with an unknown switch: named as [ignored], help still shown" eval 'rc 0 && has "[ignored] --bogus: unknown switch" && has " SYNOPSIS "'
+new helpops; run --help --pin 7.6.5 --lts --dry-run --quiet --bogus
+check "[early] --help names every other switch typed as [ignored]; the rules about a run stay silent" eval 'rc 0 && first_is_notice && has "[ignored] --bogus: unknown switch" && hasj "[ignored] --help only shows the help; nothing was done with --lts, --pin, --dry-run." && has "[note] --quiet: help output is never suppressed." && hasnot "[ignored] --lts: --pin" && has " SYNOPSIS " && empty "$D/home"'
+new versionops; run --version --force --help --audit-log "$L/"
+check "[early] --version names every other switch typed as [ignored]; the version is the last line; no log" eval 'rc 0 && first_is_notice && hasj "[ignored] --version only prints the version; nothing was done with --help, --force, --audit-log." && [ "$(tail -n 1 "$OUT")" = "install-powershell7-macos.sh $SV" ] && nfile "$L"'
 
 # ======================================================================== export-template
 new tpl; run --export-template "$D/cfg/ps7.cfg" --audit-log "$L/"
@@ -379,13 +384,13 @@ check "[root] through sudo with the user's HOME: the default cache is left out; 
 new rootcache; aka 7.7.0; as_root; mkdir -p "$C"; chmod 700 "$C"; run --cache-dir "$C"
 check "[root] a --cache-dir that another user owns is refused" eval 'rc 1 && hasj "--cache-dir: '"'"'$C'"'"' cannot be used: $C belongs to user ID $(id -u)" && nfile "$S/curl.log"'
 new rootlog; aka 7.7.0; as_root; HOMEV="PS7T_NOHOME=1"; run --audit-log "$L/"
-check "[root] a log folder that another user could change is refused, nothing created" eval 'rc 1 && hasj "--audit-log: run as root, $L/$AUD is not used: it would be created where $D belongs to user ID" && nfile "$L" && nfile "$S/curl.log"'
+check "[root] a log folder that another user could change is refused, nothing created" eval 'rc 1 && hasj "--audit-log: run as root, $L/$AUD is not used: it would be created where $D belongs to user ID" && nfile "$L" && nfile "$S/curl.log" && hasnot "[note] --audit-log"'
 new rootlink; aka 7.7.0; as_root; HOMEV="PS7T_NOHOME=1"; run --config "$D/ps7.cfg"
 check "[root] a --config file in a folder another user owns is refused" eval 'rc 1 && hasj "--config: run as root, '"'"'$D/ps7.cfg'"'"' is not used: $D belongs to user ID"'
 new roottpl; as_root; HOMEV="PS7T_NOHOME=1"; run --export-template "$D/ps7.cfg"
 check "[root] --export-template into a folder another user owns is refused" eval 'rc 1 && hasj "--export-template: run as root, $D/ps7.cfg is not used" && nfile "$D/ps7.cfg"'
 new rootrun; as_root; HOMEV="PS7T_NOHOME=1"; run --bogus --run-log "$L/"
-check "[root] a config error with an unsafe --run-log writes no run log" eval 'rc 1 && nfile "$L"'
+check "[root] a config error with an unsafe --run-log writes no run log, and says so" eval 'rc 1 && nfile "$L" && hasj "[note] --run-log: nothing written: run as root, $L/$RUNL is not used"'
 
 new tmpww; aka 7.7.0; mkdir -p "$D/wtmp"; chmod 777 "$D/wtmp"; TMPV="$D/wtmp"; run --cache-dir "$C"
 check "[tmpdir] a TMPDIR that other users can write to is refused before any work" eval 'rc 1 && hasj "TMPDIR: '"'"'$D/wtmp'"'"' cannot hold the private temporary folder: $D/wtmp can be changed by other users" && nfile "$S/curl.log" && empty "$D/wtmp"'
@@ -483,5 +488,29 @@ run --config "$D/odd.cfg" --dry-run --pin 7.7.0
 check "config: CRLF, spaces, quotes, ~ handled; unknown key and bad line noted" eval 'rc 0 && has "channel=lts" && has "cache=$D/home/ps7cache" && has "unknown key '"'"'BOGUS'"'"' ignored" && [ -f "$D/home/logs/$AUD" ]'
 new cfgmissing; run --config "$D/none.cfg" --cache-dir "$C"
 check "config: missing file without --save-config is an error" eval 'rc 1 && has "--config: cannot read"'
+
+# ======================================================================== the audit line's user, and logs that cannot be written
+new nouser; USERV="PS7T_NOUSER=1"; run --dry-run --pin 7.7.0 --cache-dir "$C" --audit-log "$L/"
+check "[audit] USER not set (a LaunchDaemon job): the audit names the account from id -un" eval 'rc 0 && grep -q "^time=[^ ]* user=$(id -un) " "$L/$AUD" && hasnot "user=unknown" "$L/$AUD" && hasnot "sudoUser=" "$L/$AUD"'
+new sudouser; EXTRA_ENV="SUDO_USER=someone"; run --dry-run --pin 7.7.0 --cache-dir "$C" --audit-log "$L/"
+check "[audit] through sudo: sudoUser after durationSec; fields 1, 8 and 9 are still time, outcome and stage" eval 'rc 0 && grep -q "^time=[^ ]* user=tester .* durationSec=[0-9]* sudoUser=someone detail=" "$L/$AUD" && [ "$(grep "^time=" "$L/$AUD" | cut -d" " -f8,9)" = "outcome=SUCCESS stage=dry-run" ]'
+new logro; mkdir -p "$L"; chmod 500 "$L"; run --bogus --bogus2 --audit-log "$L/" --error-log "$L/"; chmod 700 "$L"
+check "[logs] config error, log folder not writable: each log named once in a note, no shell error" eval 'rc 1 && hasj "[note] --audit-log: nothing written: $L/$AUD is not writable." && hasj "[note] --error-log: nothing written: $L/$ERR is not writable." && lines "\\[note\\] --error-log" "$OUT" 1 && hasnot "Permission denied" && empty "$L"'
+new lognodir; echo x > "$D/afile"; run --bogus --audit-log "$D/afile/sub/"
+check "[logs] config error, audit log folder cannot be made: named in a note" eval 'rc 1 && hasj "[note] --audit-log: nothing written: cannot create the folder $D/afile/sub."'
+new logstage; mkdir -p "$D/ro"; chmod 500 "$D/ro"; run --dry-run --pin 7.7.0 --cache-dir "$C" --audit-log "$D/ro/a.log" --error-log "$L/" --run-log "$L/"; chmod 700 "$D/ro"
+check "[logs] log stage, audit log not writable: exit 1, error logged, run log whole, no shell error" eval 'rc 1 && hasj "ERROR [logs] log path is not writable: $D/ro/a.log" && hasnot "Permission denied" && hasnot "[note] --audit-log" && has "# install-powershell7-macos.sh run log - created" "$L/$RUNL" && has "UNSUPPORTED - provided" "$L/$RUNL" && has "ERROR [logs] log path is not writable" "$L/$RUNL" && has "[ERROR] [logs] log path is not writable: $D/ro/a.log" "$L/$ERR" && empty "$D/ro"'
+new runro; mkdir -p "$D/ro"; chmod 500 "$D/ro"; run --dry-run --pin 7.7.0 --cache-dir "$C" --run-log "$D/ro/r.log" --audit-log "$L/"; chmod 700 "$D/ro"
+check "[logs] log stage, run log not writable: exit 1, audited, no shell error" eval 'rc 1 && hasj "ERROR [logs] log path is not writable: $D/ro/r.log" && hasnot "Permission denied" && has "stage=logs" "$L/$AUD" && empty "$D/ro"'
+
+# ======================================================================== --config as a folder, and the --save-config target
+new cfgdir; run --export-template "$D/cfgdir/"; aka 7.7.0; run --config "$D/cfgdir" --dry-run --cache-dir "$C"
+check "[config] --config takes a folder: the file --export-template wrote in it is read" eval 'rc 0 && has "config: read 6 setting(s) from $D/cfgdir/install-powershell7-macos.cfg"'
+new savedir; aka 7.7.0; echo 7.7.0 > "$S/pkg_version"; run --config "$D/new/sub/" --save-config --cache-dir "$C"
+check "[config] --save-config into a folder that does not exist yet: created, default file name" eval 'rc 0 && hasj "config: $D/new/sub/install-powershell7-macos.cfg does not exist yet" && hasj "settings saved: $D/new/sub/install-powershell7-macos.cfg" && has "CACHE_DIR=$C" "$D/new/sub/install-powershell7-macos.cfg"'
+new savero; aka 7.7.0; echo 7.7.0 > "$S/pkg_version"; mkdir -p "$D/ro"; chmod 500 "$D/ro"; run --config "$D/ro/x.cfg" --save-config --cache-dir "$C"; chmod 700 "$D/ro"
+check "[config] --save-config into a folder not writable: [ignored] before any work, the run goes on, exit 0" eval 'rc 0 && hasj "[ignored] --save-config: '"'"'$D/ro/x.cfg'"'"' cannot be written: its folder $D/ro is not writable. The run goes on without saving the settings." && [ "$(grep -n "\\[ignored\\] --save-config" "$OUT" | cut -d: -f1)" -lt "$(grep -n "^macOS " "$OUT" | cut -d: -f1)" ] && has "nothing to do" && hasnot "does not exist yet" && hasnot "settings saved" && hasnot "could not write" && empty "$D/ro"'
+new savefile; aka 7.7.0; echo 7.7.0 > "$S/pkg_version"; printf 'CHANNEL=stable\n' > "$D/ro.cfg"; chmod 400 "$D/ro.cfg"; run --config "$D/ro.cfg" --save-config --cache-dir "$C"
+check "[config] --save-config into a read-only file: [ignored], the file is still read, exit 0" eval 'rc 0 && hasj "[ignored] --save-config: '"'"'$D/ro.cfg'"'"' cannot be written: it is not writable." && has "config: read 1 setting(s)" && hasnot "settings saved" && [ "$(cat "$D/ro.cfg")" = "CHANNEL=stable" ]'
 
 if [ "$fail" = 0 ]; then echo "ALL TESTS PASSED"; else echo "TESTS FAILED"; exit 1; fi

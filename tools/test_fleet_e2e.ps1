@@ -895,9 +895,16 @@ Invoke-TestCase 'orchestrator: a connector whose result says the passwords may b
 }
 Invoke-TestCase 'SSH sign-in check: made by an upgrade or dry run over SSH and the two repair modes, and by no other mode' {
     $want = [ordered]@{ SSH = $true; WinRM = $false; Stage = $false; Verify = $false; RepairKeytab = $true; RepairCertificate = $true; Discover = $false }
-    $modeParam = @($oast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Mode' })[0]
-    $set = @($modeParam.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' })[0].PositionalArguments | ForEach-Object { $_.Value }
+    # since 1.5.5 -Mode is checked in the body against $script:ModeNames (no [ValidateSet], so a wrong
+    # value gets the notice and the log entries); its tab completer lists the same modes
+    $namesAst = @($oast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:ModeNames' }, $false))[0]
+    $set = @($namesAst.Right.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
     Assert-Equal (@($set | Sort-Object) -join ',') (@($want.Keys | Sort-Object) -join ',') 'the modes of -Mode'
+    $modeParam = @($oast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Mode' })[0]
+    Assert-True (-not @($modeParam.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' }).Count) '-Mode has a [ValidateSet] again'
+    $completer = @($modeParam.Attributes | Where-Object { $_.TypeName.Name -eq 'ArgumentCompleter' })[0]
+    $comp = @($completer.PositionalArguments[0].FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.StringConstantType -eq 'SingleQuoted' }, $true) | ForEach-Object { $_.Value })
+    Assert-Equal (@($comp | Sort-Object) -join ',') (@($want.Keys | Sort-Object) -join ',') 'the modes of the -Mode completer'
     foreach ($m in $want.Keys) { Assert-True ((Test-SshSignInCheckNeeded $m) -eq $want[$m]) "mode ${m}: expected $($want[$m])" }
     Assert-True ($orchText.Contains('if (Test-SshSignInCheckNeeded $Mode) {')) 'the run does not decide with Test-SshSignInCheckNeeded'
 }
@@ -950,6 +957,117 @@ Invoke-TestCase 'wrapper pre-flight: a double quote in the service account or PF
     $iStop = $wrapperText.IndexOf('Stop-ConnectorServices', $wrapperText.IndexOf('# -- PRE-FLIGHT'))
     $iAbort = $wrapperText.IndexOf('elseif (-not $preflightOk) {')
     Assert-True ($iProxy -gt 0 -and $iSvc -gt 0 -and $iAbort -gt [Math]::Max($iPfx, [Math]::Max($iSvc, $iProxy)) -and $iStop -gt $iAbort) "order: PFX $iPfx, service account $iSvc, proxy $iProxy, abort on failed pre-flight $iAbort, first service stop $iStop"
+    # a bare double quote in -ExtraMsiProperties fails the pre-flight too, before the abort; one written \" does not
+    $iExtra = $wrapperText.IndexOf('if ($ExtraMsiProperties -match ''(?<!\\)"'') { Write-Audit -Level ERROR')
+    Assert-True ($iExtra -gt 0 -and $iExtra -lt $iAbort -and $wrapperText.Substring($iExtra, 500).Contains('$preflightOk = $false }')) 'the extra MSI properties check is not in the pre-flight'
+    Assert-True (('A="x' -match '(?<!\\)"') -and -not ('A=\"x y\"' -match '(?<!\\)"') -and -not ('REBOOT=ReallySuppress' -match '(?<!\\)"')) 'the double quote rule'
+}
+Invoke-TestCase 'wrapper: nothing is Mandatory or validated by PowerShell, so the notice comes first; -AuditLog and -ErrorLog; one audit line from the finally block; ERROR lines feed the error log' {
+    $bad = @(foreach ($p in $wast.ParamBlock.Parameters) { foreach ($at in $p.Attributes) {
+        if ($at -is [System.Management.Automation.Language.AttributeAst] -and ($at.TypeName.Name -like 'Validate*' -or @($at.NamedArguments | Where-Object { $_.ArgumentName -in 'Mandatory', 'ParameterSetName' }).Count)) { $p.Name.VariablePath.UserPath } } })
+    Assert-True ($bad.Count -eq 0) "parameters PowerShell asks for or refuses before the notice: $($bad -join ', ')"
+    foreach ($n in 'AuditLog', 'ErrorLog', 'InstallerPath', 'ConfigFilePath', 'Services', 'LogPath', 'DryRun') { Assert-True (@($wast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $n }).Count -eq 1) "no -$n" }
+    Assert-True ([regex]::IsMatch($wrapperText, '\nInitialize-UiStyle\r?\nShow-LaunchNotice\r?\nif \(\$Help\) \{')) 'the notice does not come right after the style is set, before -Help'
+    Assert-True ($wrapperText.Contains("if (`$Level -eq 'ERROR' -and -not `$NoErrorLog) { Write-ErrorEntry")) 'an ERROR line does not go to the error log'
+    Assert-True ([regex]::IsMatch($wrapperText, "finally \{[\s\S]*Write-AuditEntry -Outcome 'SUCCESS'[\s\S]*Write-AuditEntry -Outcome 'FAILED'[^\n]*\r?\n\}\r?\n\r?\nexit \`$exitCode")) 'the audit line is not written at the end of the finally block'
+    # the per-run log keeps its name, so the helper still finds a dry run's note in it
+    Assert-True ($wrapperText.Contains('$script:AuditLogPath = Join-Path $LogPath "AccessConnector_Audit_$stamp.log"') -and $wrapperText.Contains('Write-Audit -Level WARN -Message "DRY RUN note: $realRunNote"')) 'the per-run log or its DRY RUN note changed'
+}
+Invoke-TestCase 'wrapper: the switch report says nothing for what the helper passes, and names each contradiction' {
+    $f = $wast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-SwitchConflict' }, $true)
+    Assert-True $f 'the wrapper has no Get-SwitchConflict'
+    . ([scriptblock]::Create($f.Extent.Text))
+    $ss = [securestring]::new()
+    $common = @{ InstallerPath = 'C:\x\inst.exe'; ConfigFilePath = 'C:\x\t1.json'; ConfigFilePassword = $ss; LogPath = 'C:\x\Logs'; ExtraMsiProperties = 'REBOOT=ReallySuppress' }
+    $kas = @('DirectorySyncService', 'UserAuthService', 'KerberosAuthService', 'VirtualAppService')
+    # what the helper's splat holds (Invoke-ConnectorUpgradeLocal.ps1): each password only with its partner
+    # switch, -ValidateServiceAccount only with -ServiceAccount and Kerberos Auth or Virtual App
+    $helperCalls = @(
+        @{ S = @('DirectorySyncService', 'UserAuthService'); B = @{} },
+        @{ S = @('DirectorySyncService', 'UserAuthService'); B = @{ DryRun = $true; TrustStoreCertsPath = 'C:\x\TrustedCerts'; SyslogHost = 'syslog.example.local:514'; InstallerVersion = '1.2.3.4' } },
+        @{ S = $kas; B = @{ SslCertPath = 'C:\x\c.pfx'; SslCertPassword = $ss; ServiceAccount = 'EXAMPLE\svc-access'; ServiceAccountPassword = $ss; ValidateServiceAccount = $true } },
+        @{ S = $kas; B = @{ SslCertPath = 'C:\x\c.pfx'; SslCertPassword = $ss; ServiceAccount = 'EXAMPLE\svc-access'; DryRun = $true } },
+        @{ S = @('VirtualAppService'); B = @{ ServiceAccount = 'EXAMPLE\svc-access'; ServiceAccountPassword = $ss; ValidateServiceAccount = $true } },
+        @{ S = @('UserAuthService'); B = @{ ProxyHost = 'proxy.example.local'; ProxyPort = 3128; ProxyUser = 'proxyuser'; ProxyPassword = $ss; NonProxyHosts = 'a|b'; InstallDir = 'D:\Apps'; EnableFips = $true; UserAuthPort = 8091 } },
+        @{ S = $kas; B = @{ ServiceAccount = 'EXAMPLE\svc-access'; ServiceAccountPassword = $ss; ForceReinstall = $true; KerberosAuthPort = 8443 }; A = 'forcereinstall' })
+    foreach ($c in $helperCalls) {
+        $b = @{} + $common; foreach ($k in $c.B.Keys) { $b[$k] = $c.B[$k] }; $b.Services = $c.S
+        $r = @(Get-SwitchConflict -Bound $b -Services $c.S -Action $c.A)
+        Assert-True ($r.Count -eq 0) "a call the helper makes got: $($r -join ' / ')"
+    }
+    $want = @(
+        @{ S = @('UserAuthService'); B = @{ SslCertPassword = $ss }; M = '[ignored] -SslCertPassword: there is no -SslCertPath, so there is no PFX to open.' },
+        @{ S = @('UserAuthService'); B = @{ ServiceAccountPassword = $ss }; M = '[ignored] -ServiceAccountPassword: there is no -ServiceAccount.' },
+        @{ S = @('UserAuthService'); B = @{ ServiceAccount = 'EXAMPLE\svc-access' }; M = '[ignored] -ServiceAccount: neither Kerberos Auth nor Virtual App is selected, so the account and its password are not used.' },
+        @{ S = @('KerberosAuthService'); B = @{}; M = '[note] Kerberos Auth or Virtual App is selected without -ServiceAccount: Kerberos initialization will fail after the install until a domain account is set.' },
+        @{ S = @('UserAuthService'); B = @{ ValidateServiceAccount = $true }; M = '[ignored] -ValidateServiceAccount: there is no -ServiceAccount to check.' },
+        @{ S = @('UserAuthService'); B = @{ ProxyPassword = $ss }; M = '[ignored] -ProxyPassword: there is no -ProxyUser.' },
+        @{ S = @('UserAuthService'); B = @{ ProxyPort = 3128; NonProxyHosts = 'a|b' }; M = '[note] -ProxyPort, -NonProxyHosts need -ProxyHost: without it the proxy is not turned on, and the pre-flight fails.' },
+        @{ S = @('UserAuthService'); B = @{ ShowInstallerUI = $true; DryRun = $true }; M = '[ignored] -ShowInstallerUI: -DryRun runs no installer.' },
+        @{ S = @('UserAuthService'); B = @{ SkipKeytab = $true }; M = '[ignored] -SkipKeytab: Kerberos Auth is not selected, so there is no keytab step.' },
+        @{ S = $kas; B = @{ ServiceAccount = 'EXAMPLE\svc-access'; SkipKeytab = $true; DryRun = $true }; M = '[ignored] -SkipKeytab: -DryRun runs no installer, so there is no keytab step to skip.' },
+        @{ S = @('UserAuthService'); B = @{ VirtualAppPort = 8009 }; M = '[note] -VirtualAppPort: Virtual App is not selected; the port is still passed to the installer.' },
+        @{ S = @('UserAuthService'); B = @{ SslCertPath = 'C:\x\c.pfx'; SslCertPassword = $ss }; M = '[note] -SslCertPath: the PFX is for the Kerberos Auth service, which is not selected; it is still checked and passed to the installer.' },
+        @{ S = @('UserAuthService'); B = @{ ForceReinstall = $true }; A = 'upgrade'; M = "[note] -ForceReinstall acts only on a connector already on the installer's version; the version gate chose an upgrade." })
+    foreach ($c in $want) {
+        $b = @{} + $common; foreach ($k in $c.B.Keys) { $b[$k] = $c.B[$k] }
+        Assert-Equal (@(Get-SwitchConflict -Bound $b -Services $c.S -Action $c.A) -join ' / ') $c.M ("with " + (@($c.B.Keys) -join ', '))
+    }
+    Assert-Equal (@(Get-SwitchConflict -Bound @{ Help = $true; InstallerPath = 'x'; DryRun = $true; Verbose = $true } -HelpOnly) -join ' / ') '[ignored] -DryRun, -InstallerPath: -Help only shows the help; nothing is checked or run.' '-Help with others'
+    Assert-Equal @(Get-SwitchConflict -Bound @{ Help = $true } -HelpOnly).Count 0 '-Help alone'
+    Assert-Equal @(Get-SwitchConflict -Bound @{ SkipKeytab = [switch]$false; VirtualAppPort = 0; SslCertPassword = $null; ServiceAccount = '' } -Services @('UserAuthService')).Count 0 'values that are not set'
+}
+Invoke-TestCase 'wrapper (run offline): the notice first in every mode; a missing or wrong item, or a -LogPath that is a file, stops before any check (exit 1, 2) with one audit line each, header once, and the errors in the error log' {
+    $d = Join-Path ([IO.Path]::GetTempPath()) ('acu-test-wrapper-' + $PID)
+    $null = New-Item -ItemType Directory -Force -Path $d
+    # standard input is redirected, as over SSH: nothing is asked
+    $run = { param([string[]]$A)
+        $o = @('' | & pwsh -NoLogo -NoProfile -File $wrapper @A 2>&1 | ForEach-Object { [string]$_ })
+        [pscustomobject]@{ Exit = $LASTEXITCODE; Text = ($o -join "`n"); Lines = @($o | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }) } }
+    $notice = 'UNSUPPORTED - provided "AS IS", NO WARRANTY. Use at your own risk. Neither'
+    try {
+        $logs = Join-Path $d 'logs'; $auditDir = Join-Path $d 'audit'; $auditArg = $auditDir + [IO.Path]::DirectorySeparatorChar
+        $audit = Join-Path $auditDir 'Install-AccessConnector-audit.log'; $errs = Join-Path $logs 'Install-AccessConnector-errors.log'
+        $cfgFile = Join-Path $d 't1.json'; Set-Content -LiteralPath $cfgFile -Value '{}'
+        # -Help: the notice, the banner, then the house standard's sections; no log
+        $r = & $run @('-Help')
+        Assert-True ($r.Exit -eq 0 -and $r.Lines[0] -ceq $notice) "-Help: exit $($r.Exit), first line '$($r.Lines[0])'"
+        Assert-True ($r.Lines[2] -match '^Install-AccessConnector\.ps1  v\d+\.\d+\.\d+$') "-Help: the banner is '$($r.Lines[2])'"
+        foreach ($s in 'LEGAL DISCLAIMER - UNSUPPORTED, USE AT YOUR OWN RISK', 'SYNOPSIS', 'DESCRIPTION', 'PARAMETERS', 'EXAMPLES', 'OUTPUT', 'LOGGING', 'REQUIREMENTS', 'ABOUT', 'DOCUMENTATION') { Assert-True ($r.Lines -ccontains $s) "-Help has no $s section" }
+        Assert-True (-not @($r.Lines | Where-Object { $_ -like '`[ignored]*' }).Count -and $r.Text -notmatch '\x1b') '-Help alone names something ignored, or is coloured when redirected'
+        Assert-True (@($r.Lines | Where-Object { $_ -match '^-AuditLog <path> ' -or $_ -match '^-ErrorLog <path> ' }).Count -eq 2) '-AuditLog and -ErrorLog are not in the help'
+        # -Help with other parameters: the notice, what it ignores, then the help
+        $r = & $run @('-Help', '-DryRun', '-InstallerPath', 'x.exe')
+        Assert-True ($r.Exit -eq 0 -and $r.Lines[0] -ceq $notice -and $r.Lines[2] -ceq '[ignored] -DryRun, -InstallerPath: -Help only shows the help; nothing is checked or run.') "-Help with others: exit $($r.Exit): $($r.Lines[0..3] -join ' | ')"
+        # nothing given and no console to ask on: each required item named, exit 1, nothing started
+        $r = & $run @('-LogPath', $logs, '-AuditLog', $auditArg)
+        Assert-True ($r.Exit -eq 1 -and $r.Lines[0] -ceq $notice) "no items: exit $($r.Exit), first line '$($r.Lines[0])'"
+        foreach ($m in '-InstallerPath is required', '-ConfigFilePath is required', '-Services is required') { Assert-True ($r.Text.Contains($m)) "not said: $m" }
+        Assert-True ($r.Text -notmatch 'Supply values|Running pre-flight|Planned action') "PowerShell asked, or work started: $($r.Text)"
+        Assert-True (@(Get-ChildItem -LiteralPath $logs -Filter 'AccessConnector_Audit_*.log').Count -eq 0) 'a run log was made for a run that did not start'
+        # wrong items: a missing installer and an unknown service, in one comma-separated item as powershell -File passes it
+        $r = & $run @('-InstallerPath', (Join-Path $d 'missing.exe'), '-ConfigFilePath', $cfgFile, '-Services', 'Bogus,userauthservice', '-LogPath', $logs, '-AuditLog', $auditArg)
+        Assert-True ($r.Exit -eq 1 -and $r.Lines[0] -ceq $notice -and $r.Text.Contains('-InstallerPath: file not found:') -and $r.Text.Contains('-Services: unknown service name(s): Bogus.') -and -not $r.Text.Contains('-ConfigFilePath')) "wrong items: exit $($r.Exit): $($r.Text)"
+        # -LogPath a file: exit 2, with the audit line and the error log named by the switches
+        $file = Join-Path $d 'afile.txt'; Set-Content -LiteralPath $file -Value 'x'
+        $el = Join-Path (Join-Path $d 'errors') 'run.log'
+        $r = & $run @('-InstallerPath', $file, '-ConfigFilePath', $cfgFile, '-Services', 'UserAuthService', '-LogPath', $file, '-AuditLog', $auditArg, '-ErrorLog', $el)
+        Assert-True ($r.Exit -eq 2 -and $r.Lines[0] -ceq $notice -and $r.Text.Contains('-LogPath must be a folder. A file path was supplied:')) "-LogPath a file: exit $($r.Exit): $($r.Text)"
+        # the audit log: made in the folder given (created), appended, its header once, one line per run
+        $al = @(Get-Content -LiteralPath $audit)
+        Assert-True ($al.Count -eq 4 -and $al[0] -like '# Install-AccessConnector.ps1 audit log - append only - created *' -and @($al | Where-Object { $_ -like '#*' }).Count -eq 1) "audit log: $($al -join ' | ')"
+        foreach ($i in 1, 2) { Assert-True ($al[$i] -match '^time=\S+ user=\S* host=\S+ script=Install-AccessConnector\.ps1 version=\d+\.\d+\.\d+ outcome=FAILED stage=parameters mode=Install exit=1 ' -and $al[$i] -notmatch 'runLog=') "audit line ${i}: $($al[$i])" }
+        Assert-True ($al[3] -match ' outcome=FAILED stage=logpath mode=Install exit=2 ' -and $al[3] -match 'detail="-LogPath must be a folder') "audit line 3: $($al[3])"
+        # the error log: made at the first error, its header once, each error with its stage
+        $ev = @(Get-Content -LiteralPath $errs)
+        Assert-True ($ev[0] -like '# Install-AccessConnector.ps1 error log - created *' -and @($ev | Where-Object { $_ -like '#*' }).Count -eq 1 -and @($ev | Where-Object { $_ -match ' \[ERROR\] \[parameters\] -' }).Count -eq 5) "error log: $($ev -join ' | ')"
+        Assert-True ((Get-Content -Raw -LiteralPath $el) -match '\[ERROR\] \[logpath\] -LogPath must be a folder') 'the -ErrorLog file'
+        # the default names match none that the fleet helper reads or picks by name, and end in .log
+        foreach ($n in (Split-Path -Leaf $audit), (Split-Path -Leaf $errs)) {
+            foreach ($p in 'AccessConnector_Audit_*', 'AccessConnector_MSI_*', 'AccessConnector_Uninstall_*', 'keytab-console_*', 'run-keytab_*', 'task-console_*', 'connector-upgrade-*') { Assert-True ($n -notlike $p) "$n matches $p" }
+            Assert-True ($n -like '*.log') "$n does not end in .log"
+        }
+    } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
 }
 Invoke-TestCase 'helper: a double quote in a password typed on the connector stops the run there, before a -Schedule job is booked' {
     $ss = { param([string]$Text) $x = [securestring]::new(); foreach ($ch in $Text.ToCharArray()) { $x.AppendChar($ch) }; $x }
@@ -1385,13 +1503,18 @@ Invoke-TestCase 'installer log: every password given is replaced whatever its le
         Assert-Equal ([IO.File]::ReadAllText($f)) "version=1.5.3 outcome=SUCCESS durationSec=1.5 detail=MQ== x=********`r`n" 'the audit log'
     } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
 }
-Invoke-TestCase 'masking: the helper carries the same three functions, and both scripts clean the logs with every password registered' {
+Invoke-TestCase 'masking: the helper and the wrapper carry the same three functions, and the scripts clean the logs with every password registered' {
     foreach ($n in 'Register-Secret', 'Protect-Text', 'Protect-InstallerLog') {
         $h = $hast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
         Assert-True ($h -and $h.Extent.Text -ceq $defs[$n]) "the helper's $n differs from the orchestrator's"
+        $w = $wast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
+        Assert-True ($w -and $w.Extent.Text -ceq $defs[$n]) "the wrapper's $n differs from the orchestrator's"
     }
     Assert-True ($orchText.Contains('Protect-InstallerLog -Path $lf.FullName -Known @($script:SecretValues)')) 'the orchestrator does not clean its copies with every password registered'
     Assert-True ($helperText.Contains('$known = @($script:SecretValues)') -and $helperText.Contains('Protect-InstallerLog -Path $f.FullName -Known $known')) 'the helper does not clean its logs with every password registered'
+    # the wrapper: each password registered as soon as it is plain text; its MSI and uninstall logs cleaned in its finally block
+    Assert-True ($wrapperText.Contains('foreach ($pw in @($cfgPw, $pfxPw, $svcPw, $proxyPw)) { Register-Secret $pw }')) 'the wrapper does not register every password'
+    Assert-True ([regex]::IsMatch($wrapperText, 'finally \{[\s\S]*foreach \(\$vl in @\(\$MsiLogPath, \$uninstLog\)\)[\s\S]*Protect-InstallerLog -Path \$vl -Known @\(\$script:SecretValues\)')) 'the wrapper does not clean its MSI and uninstall logs with every password registered'
     Assert-True ([regex]::IsMatch($helperText, 'Register-Secret \(ConvertTo-PlainText \$s\) \} \}\r?\n(#[^\n]*\n)*Protect-LogFolder \$logDir')) 'the helper does not clean its logs again once the passwords are registered'
     Assert-True ($helperText.Contains('$json = Protect-JsonText $json') -and $helperText.Contains("`$rj = Add-TaskPasswordLog `$line.Substring(12)") -and $helperText.Contains("Write-Host ('RESULT_JSON:' + (Protect-JsonText `$rj))")) 'the helper does not mask its result line as JSON'
 }
@@ -2283,6 +2406,55 @@ Invoke-TestCase 'Discover: no fleet file needed when hosts are named; nothing is
     $calls = @(Get-Calls $sshLog)
     Assert-True ($calls.Count -eq 1 -and $calls[0] -match 'powershell -NoProfile -NonInteractive -Command -$') "ssh calls: $($calls -join ' | ')"
     Assert-True (@(Get-Calls $scpLog).Count -eq 0 -and $r.Text -notmatch 'scp') 'scp called or mentioned'
+}
+Invoke-TestCase 'wrapper (run offline, called as the helper calls it): a dry run, -Services as one comma-separated item; one audit line per run, header once; no error log; contradictions named before the pre-flight; the password nowhere' {
+    # Not on Windows (this section): there the dry run would read the real uninstall registry.
+    $d = Join-Path ([IO.Path]::GetTempPath()) ('acu-test-wrapper-dry-' + $PID)
+    $null = New-Item -ItemType Directory -Force -Path $d
+    try {
+        $inst = Join-Path $d 'Access-Connector-Installer.exe'; Set-Content -LiteralPath $inst -Value ''
+        $cfgFile = Join-Path $d 't1.json'
+        Set-Content -LiteralPath $cfgFile -Value '{"tenantURL":"https://tenant1.example.local","passwordHash":"1:1000:0123456789abcdef:fedcba9876543210:0123456789abcdef0123456789abcdef"}'
+        $logs = Join-Path $d 'Logs'
+        # The made-up password is made inside the driver, in the same process as the wrapper (as the
+        # helper calls it), never on a command line.
+        $drv = Join-Path $d 'drive.ps1'
+        Set-Content -LiteralPath $drv -Value @'
+param([string]$Wrapper, [string]$Inst, [string]$Cfg, [string]$Logs, [switch]$Odd)
+$pw = ConvertTo-SecureString 'MadeUpPass1234!' -AsPlainText -Force
+$splat = @{ InstallerPath = $Inst; ConfigFilePath = $Cfg; Services = @('userauthservice, DirectorySyncService'); ConfigFilePassword = $pw; LogPath = $Logs; ExtraMsiProperties = 'REBOOT=ReallySuppress'; DryRun = $true }
+if ($Odd) { $splat.SkipKeytab = $true; $splat.ShowInstallerUI = $true }
+& $Wrapper @splat
+exit $LASTEXITCODE
+'@
+        $run = { param([switch]$Odd)
+            $a = @('-Wrapper', $wrapper, '-Inst', $inst, '-Cfg', $cfgFile, '-Logs', $logs); if ($Odd) { $a += '-Odd' }
+            $o = @('' | & pwsh -NoLogo -NoProfile -File $drv @a 2>&1 | ForEach-Object { [string]$_ })
+            [pscustomobject]@{ Exit = $LASTEXITCODE; Text = ($o -join "`n"); Lines = @($o | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() }) } }
+        $r = & $run
+        Assert-True ($r.Exit -eq 0 -and $r.Lines[0] -ceq 'UNSUPPORTED - provided "AS IS", NO WARRANTY. Use at your own risk. Neither') "dry run: exit $($r.Exit): $($r.Text)"
+        Assert-True ($r.Text.Contains('DRY RUN complete - pre-flight passed. Planned action: Fresh install.') -and $r.Text.Contains('ADDLOCAL=UserAuthService,DirectorySyncService ') -and $r.Text.Contains('WS1_CONFIG_FILE_PASSWORD=*** ') -and $r.Text.Contains('REBOOT=ReallySuppress')) "dry run output: $($r.Text)"
+        Assert-True ($r.Text -notmatch '\[ignored\]|\[note\]') "a clean command line got a switch report: $($r.Text)"
+        Start-Sleep -Milliseconds 1100   # a new second: each run has its own run log
+        $r2 = & $run -Odd
+        Assert-True ($r2.Exit -eq 0) "dry run with contradictions: exit $($r2.Exit): $($r2.Text)"
+        $iPlan = $r2.Text.IndexOf('Planned action'); $iUi = $r2.Text.IndexOf('[ignored] -ShowInstallerUI: -DryRun runs no installer.'); $iKt = $r2.Text.IndexOf('[ignored] -SkipKeytab: -DryRun runs no installer, so there is no keytab step to skip.'); $iPre = $r2.Text.IndexOf('Running pre-flight checks')
+        Assert-True ($iPlan -gt 0 -and $iUi -gt $iPlan -and $iKt -gt $iPlan -and $iPre -gt [Math]::Max($iUi, $iKt)) "the [ignored] lines are not between the header and the pre-flight: $($r2.Text)"
+        # one run log each (the helper takes the newest AccessConnector_Audit_*.log); the audit log is not one of them
+        $runLogs = @(Get-ChildItem -LiteralPath $logs -Filter 'AccessConnector_Audit_*.log' | Sort-Object LastWriteTime)
+        Assert-True ($runLogs.Count -eq 2 -and (Get-Content -Raw -LiteralPath $runLogs[1].FullName).Contains('[ignored] -ShowInstallerUI')) "run logs: $(@($runLogs | ForEach-Object { $_.Name }) -join ', ')"
+        $al = @(Get-Content -LiteralPath (Join-Path $logs 'Install-AccessConnector-audit.log'))
+        Assert-True ($al.Count -eq 3 -and @($al | Where-Object { $_ -like '#*' }).Count -eq 1 -and @($al | Where-Object { $_ -like 'time=*' }).Count -eq 2) "audit log: $($al -join ' | ')"
+        foreach ($i in 1, 2) { Assert-True ($al[$i] -match ' outcome=SUCCESS stage=dryrun mode=DryRun action=fresh installed=none installer=unknown services=UserAuthService,DirectorySyncService exit=0 runLog=\S+AccessConnector_Audit_\d{8}_\d{6}\.log durationSec=[\d.]+$') "audit line ${i}: $($al[$i])" }
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $logs 'Install-AccessConnector-errors.log'))) 'a clean run made an error log'
+        # the password, as typed and base64-encoded, in no output and no file; no colour code in any file
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('MadeUpPass1234!'))
+        Assert-True (-not ($r.Text + $r2.Text).Contains('MadeUpPass1234!')) 'the password is in the output'
+        foreach ($f in @(Get-ChildItem -LiteralPath $logs -File)) {
+            $t = Get-Content -Raw -LiteralPath $f.FullName
+            Assert-True (-not $t.Contains('MadeUpPass1234!') -and -not $t.Contains($b64) -and $t -notmatch '\x1b') "$($f.Name) holds the password or a colour code"
+        }
+    } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
 }
 Invoke-TestCase 'existing modes still need a fleet file' {
     Clear-Fleet

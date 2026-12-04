@@ -1,6 +1,6 @@
 @echo off
 REM ============================================================================
-REM  Install-PowerShell7.cmd - version 1.0.1, released with its .ps1
+REM  Install-PowerShell7.cmd - version 1.0.2, released with its .ps1
 REM  Starts Install-PowerShell7.ps1 (beside this file) in 64-bit Windows
 REM  PowerShell 5.1, with the execution policy bypassed for that one process
 REM  only. For a computer that has no PowerShell 7 yet.
@@ -78,6 +78,11 @@ goto :scanargs
 
 :checks
 if exist "%PS1%" goto :ps1ok
+REM The script cannot run, so it cannot print its notice: the launcher does.
+echo.
+echo   UNSUPPORTED - provided "AS IS", NO WARRANTY. Use at your own risk. Neither
+echo   Omnissa nor the author is liable for any damages. Full text: -Help
+echo.
 echo [ERROR] Install-PowerShell7.ps1 was not found next to this launcher:
 echo         "%PS1%"
 goto :done
@@ -87,6 +92,11 @@ REM --- 64-bit Windows PowerShell, also when this file runs in a 32-bit cmd.exe.
 set "PSEXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if defined PROCESSOR_ARCHITEW6432 set "PSEXE=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 if exist "%PSEXE%" goto :psok
+REM The script cannot run, so it cannot print its notice: the launcher does.
+echo.
+echo   UNSUPPORTED - provided "AS IS", NO WARRANTY. Use at your own risk. Neither
+echo   Omnissa nor the author is liable for any damages. Full text: -Help
+echo.
 echo [ERROR] Windows PowerShell was not found: "%PSEXE%"
 goto :done
 :psok
@@ -101,6 +111,12 @@ if defined ELEVATEDRUN goto :run
 if defined HASARGS goto :run
 fltmc >nul 2>&1
 if not errorlevel 1 goto :run
+REM The script prints the UNSUPPORTED notice first in its own window; this one
+REM shows it before asking for elevation, and before the error if that is refused.
+echo.
+echo   UNSUPPORTED - provided "AS IS", NO WARRANTY. Use at your own risk. Neither
+echo   Omnissa nor the author is liable for any damages. Full text: -Help
+echo.
 echo Asking Windows for administrator rights ...
 set "PS7_SELF=%~f0"
 "%PSEXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $p = $env:PS7_SELF; if ($p -match '^([A-Za-z]):\\') { $r = (Get-PSDrive -Name $Matches[1] -ErrorAction SilentlyContinue).DisplayRoot; if ($r -like '\\*') { $p = $r.TrimEnd('\') + $p.Substring(2) } }; Start-Process -FilePath $p -ArgumentList '/elevated' -Verb RunAs -ErrorAction Stop } catch { Write-Host ('[ERROR] ' + $_.Exception.Message); exit 1 }"

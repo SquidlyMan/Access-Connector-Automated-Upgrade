@@ -40,7 +40,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1: drawing a progress bar slows web requests to a crawl.
 $ProgressPreference = 'SilentlyContinue'
-$script:Version   = '1.0.1'
+$script:Version   = '1.0.2'
 $script:Name      = 'Install-PowerShell7.ps1'
 $script:UiWidth   = 78
 $script:Started   = Get-Date
@@ -159,7 +159,7 @@ function Show-Help {
     Write-UiParam '-ErrorLog <path>' 'Error log. File or folder. Default: Install-PowerShell7-errors.log in -LogRoot.'
     Write-UiParam '-MaxAttempts <n>' 'Tries for each web request, and for msiexec while another installation is running (1618). 1 to 20. Default 4.'
     Write-UiParam '-RetryDelaySeconds <n>' 'Pause before the second try; it grows with each try, and is three times longer when GitHub limits the request rate (HTTP 403 or 429). 0 to 600. Default 10.'
-    Write-UiParam '-NetworkWaitSeconds <n>' 'Before downloading, wait up to this long for github.com to resolve (useful in a startup script). 0 = do not wait. Not used behind a proxy. Default 30.'
+    Write-UiParam '-NetworkWaitSeconds <n>' 'Before downloading, wait up to this long for github.com to resolve (useful in a startup script). 0 = do not wait. Not used behind a proxy, or when the package comes from -MsiSource. Default 30.'
     Write-UiParam '-NoPause' 'For Install-PowerShell7.cmd: do not wait for a key after a failure or a restart code (see STARTING IT). The script itself never waits; it accepts the switch so that the launcher can pass it on.'
     Write-UiParam '-Help' 'Show this help.'
     Write-UiSection 'EXAMPLES'
@@ -183,6 +183,10 @@ function Show-Help {
     Write-UiCaption '# Scheduled task or startup script (one line there; nothing waits)'
     Write-UiCmd 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass `'
     Write-UiCmd '    -File C:\Tools\Install-PowerShell7.ps1 -NetworkWaitSeconds 90'
+    Write-Host ''
+    Write-UiCaption '# The runs on this computer that failed, newest last, from the audit log'
+    Write-UiCmd 'Get-Content $env:ProgramData\PS7Deploy\Install-PowerShell7-audit.log |'
+    Write-UiCmd '    Select-String ''outcome=FAILED'' | Select-Object -Last 5'
     Write-UiSection 'STARTING IT'
     Write-UiText 'Install-PowerShell7.cmd starts this script in 64-bit Windows PowerShell with the execution policy bypassed for that one process; the computer''s own policy is not changed. An execution policy set by Group Policy still applies and wins over the bypass: then sign the script, or ask for the policy to change.'
     Write-UiText 'That is why the examples go through the launcher or -ExecutionPolicy Bypass. Started as .\Install-PowerShell7.ps1, the script runs only where the policy allows it: Windows 10 and 11 allow no script by default (Restricted), and RemoteSigned, the default on Windows Server, refuses a downloaded copy until Unblock-File (or Unblock in the file''s Properties) clears it.'
@@ -198,7 +202,7 @@ function Show-Help {
     Write-UiSection 'REQUIREMENTS'
     Write-UiText 'Windows with Windows PowerShell 5.1 (or PowerShell 7). Installing needs an elevated session; -CheckOnly does not. Internet access to aka.ms, github.com and GitHub''s download servers, through the system proxy if one is set, unless -MsiSource names a package. Check Microsoft''s list of supported Windows versions for the release you install.'
     Write-UiSection 'ABOUT'
-    Write-UiText "Version $($script:Version). Created 2026-11-23. MIT License; see the LICENSE file."
+    Write-UiText "Version $($script:Version), with Install-PowerShell7.cmd. Created 2026-11-23. Author: the copyright holder named in the LICENSE file. Part of the Access Connector Automated Upgrade tool (Prerequisites folder). MIT License; see the LICENSE file."
     Write-UiSection 'DOCUMENTATION'
     Write-UiText 'Microsoft Learn, "Installing PowerShell on Windows", the section on installing the MSI package from the command line (it lists the installer options used here).'
     Write-UiText 'Releases: https://github.com/PowerShell/PowerShell/releases'
@@ -593,7 +597,17 @@ Show-LaunchNotice
 # cmd.exe's own help switch: /? (or /help) on its own asks for the same as -Help.
 $wantHelp = [bool]$Help
 if (($script:Supplied -contains 'Unexpected') -and @($Unexpected).Count -eq 1 -and (@('/?', '/help') -contains [string]$Unexpected[0])) { $wantHelp = $true }
-if ($wantHelp) { Show-Help; return }
+if ($wantHelp) {
+    Show-Help
+    # The help ends the run here, so every other switch given with it is reported, not dropped.
+    # (-NoPause is the launcher's, which acts on it; /? arrives as the one unexpected word.)
+    $asked = '-Help'; $extra = @()
+    if (-not $Help) { $asked = [string]$Unexpected[0] }
+    elseif ($script:Supplied -contains 'Unexpected') { $extra = @(foreach ($u in @($Unexpected)) { if ([string]$u) { [string]$u } else { '(an empty argument)' } }) }
+    $extra = @(@($script:Supplied | Where-Object { @('Help', 'Unexpected', 'NoPause') -notcontains $_ } | ForEach-Object { '-' + $_ }) + $extra)
+    if ($extra.Count) { Say ('[ignored] ' + $asked + ' only shows the help; nothing was done with ' + ($extra -join ', ') + '.') 'WARN' }
+    return
+}
 
 # Anything not handled below still gets an error-log line, an audit line and exit code 1.
 trap {
@@ -707,6 +721,7 @@ if ($MsiSource) {
     if ($staged) {
         Say "Pre-staged package: $($staged.Path) (version $($staged.Version))."
         $pkg = [pscustomobject]@{ Version = $staged.Version; MsiName = $staged.Name; From = 'staged'; Path = $staged.Path; MsiUrl = $null; Sha256 = $null; HashSource = '' }
+        if ($script:Supplied -contains 'NetworkWaitSeconds') { Say '[ignored] -NetworkWaitSeconds has no effect: the package comes from -MsiSource, so nothing is downloaded.' 'WARN' }
     } else {
         $why = $script:StagedProblem
         if (-not $why -and -not (Test-Path -LiteralPath $MsiSource)) { $why = 'that path does not exist or cannot be reached from this session' }

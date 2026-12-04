@@ -53,7 +53,7 @@ param(
 #    the GPO can be backed up, restored or deleted as one piece.
 # ---------------------------------------------------------------------------
 
-$script:Version      = '1.0.0'
+$script:Version      = '1.0.1'
 $script:UiWidth      = 78
 $script:Name         = 'Deploy-OpenSSH-GPO.ps1'
 $script:Started      = Get-Date
@@ -248,8 +248,8 @@ function Show-Help {
     Write-UiParam '-AllowOtherLinks' 'Allow a GPO that is linked to another OU as well, as when a second -TargetOU is given with the same -GpoName. This run''s keys, -AllowFrom and settings then reach the computers there too, at their next restart. Better: one -GpoName per OU.'
     Write-UiParam '-WhatIf' 'Show the plan, change nothing.'
     Write-UiParam '-Yes' 'Make the changes without the Type YES prompt, for an unattended run. A run with no terminal to type in is refused without it.'
-    Write-UiParam '-AuditLog <path>' 'Append-only audit log. File or folder.'
-    Write-UiParam '-ErrorLog <path>' 'Error log. File or folder.'
+    Write-UiParam '-AuditLog <path>' 'Append-only audit log. File or folder. A path that cannot be used stops the run before anything is changed.'
+    Write-UiParam '-ErrorLog <path>' 'Error log. File or folder. A path that cannot be used stops the run before anything is changed.'
     Write-UiParam '-Help' 'Show this help.'
     Write-UiSection 'EXAMPLES'
     Write-UiCaption '# Show the plan only: what would be made and linked (changes nothing)'
@@ -296,6 +296,10 @@ function Show-Help {
     Write-Host ''
     Write-UiCaption '# On a computer in the OU, after its restart (elevated): did it apply?'
     Write-UiCmd 'gpresult /scope computer /r'
+    Write-Host ''
+    Write-UiCaption '# The runs that failed or were refused, newest last, from the audit log'
+    Write-UiCmd 'Get-Content C:\Logs\deploy-openssh-gpo-audit.log |'
+    Write-UiCmd '    Where-Object { $_ -match ''outcome=FAILED'' } | Select-Object -Last 5'
     Write-UiSection 'CONFIRMING IT ON A COMPUTER'
     Write-UiText 'After the computer has restarted, at an elevated prompt on it:'
     Write-UiCmd 'gpresult /scope computer /r'
@@ -326,9 +330,12 @@ function Show-Help {
     Write-UiText 'If Windows refuses to run a downloaded copy of these scripts, unblock them first:'
     Write-UiCmd 'Unblock-File .\*.ps1'
     Write-UiSection 'ABOUT'
-    Write-UiText "Version $($script:Version). Created 2026-11-23. MIT License; see the LICENSE file. It keeps the lessons of an earlier field-tested deployer: the psscripts.ini and Scripts extension registration that the Group Policy Management Console writes, Run Windows PowerShell scripts first, and a computer version that must be above 0."
+    Write-UiText "Version $($script:Version). Created 2026-11-23. Author: the copyright holder named in the LICENSE file. MIT License; see the LICENSE file. It keeps the lessons of an earlier field-tested deployer: the psscripts.ini and Scripts extension registration that the Group Policy Management Console writes, Run Windows PowerShell scripts first, and a computer version that must be above 0."
     Write-UiSection 'DOCUMENTATION'
     Write-UiText 'Microsoft Learn: Get started with OpenSSH for Windows; Key-based authentication in OpenSSH for Windows; the GroupPolicy module reference; gpresult.'
+    Write-UiText 'GroupPolicy module: learn.microsoft.com/powershell/module/grouppolicy/'
+    Write-UiText 'gpresult: learn.microsoft.com/windows-server/administration/windows-commands/gpresult'
+    Write-UiText 'In this repository: docs/Implementation-Guide.md, section 4 (Prepare the connectors), and the payload''s own -Help.'
     Write-Host ''
 }
 
@@ -338,19 +345,35 @@ function Resolve-LogPath { param([string]$Value, [string]$DefaultName)
     $v = $Value.Trim()
     if ((Test-Path -LiteralPath $v -PathType Container) -or $v.EndsWith('\') -or $v.EndsWith('/')) { $v = Join-Path $v $DefaultName }
     $dir = Split-Path -Parent $v
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { $null = New-Item -ItemType Directory -Path $dir -Force }
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { $null = New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop }
     return $v }
+function Get-HangingLines {
+    # Wraps one message to the divider width: the first line starts with $Prefix, later
+    # lines are indented to the same depth so they continue under the message.
+    param([string]$Prefix, [string]$Text, [int]$Width = $script:UiWidth)
+    $out = New-Object System.Collections.Generic.List[string]
+    $pad = ' ' * $Prefix.Length; $cur = $Prefix; $empty = $true
+    foreach ($w in ($Text -split '\s+' | Where-Object { $_ })) {
+        if ($empty) { $cur = $cur + $w; $empty = $false; continue }
+        if (($cur.Length + 1 + $w.Length) -le $Width) { $cur = $cur + ' ' + $w }
+        else { $out.Add($cur); $cur = $pad + $w }
+    }
+    $out.Add($cur)
+    return $out
+}
 function Say { param([string]$Message, [string]$Level = 'INFO')
+    # One timed line on screen, wrapped so later lines continue under the message.
     $c = $script:ui.Text
     if ($Level -eq 'OK') { $c = $script:ui.Ok } elseif ($Level -eq 'WARN') { $c = $script:ui.Caution } elseif ($Level -eq 'ERROR') { $c = $script:ui.Warn }
-    Write-Host ($c + ('[{0}] [{1,-5}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level, $Message) + $script:ui.Reset) }
+    $prefix = '[{0}] [{1,-5}] ' -f (Get-Date -Format 'HH:mm:ss'), $Level
+    foreach ($l in (Get-HangingLines -Prefix $prefix -Text $Message)) { Write-Host ($c + $l + $script:ui.Reset) } }
 function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Management.Automation.ErrorRecord]$Record)
     # The screen gets what to do; the file also gets where it stopped, from the error record.
     Say $Message 'ERROR'
     if (-not $script:ErrorPath) { return }
     $stamp = (Get-Date).ToString('o')
     try {
-        if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value ("# $($script:Name) error log - created $stamp") }
+        if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value ("# $($script:Name) error log - created $stamp") -ErrorAction Stop }
         $st = ''; if ($Stage) { $st = " [$Stage]" }
         $lines = @("$stamp [ERROR]$st $Message")
         if ($Record -and $Record.InvocationInfo -and $Record.InvocationInfo.ScriptLineNumber) {
@@ -358,7 +381,7 @@ function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Mana
             $sn = [string]$Record.InvocationInfo.ScriptName
             if ($sn -and $PSCommandPath -and $sn -ne $PSCommandPath) { $at += ' of ' + (Split-Path -Leaf $sn) }
             $lines += ("$stamp [ERROR]   " + $at + ': ' + (([string]$Record.InvocationInfo.Line).Trim() -replace '\s+', ' ')) }
-        Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value $lines
+        Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value $lines -ErrorAction Stop
     } catch { Write-Host ($script:ui.Warn + '  The error log could not be written: ' + $_.Exception.Message + $script:ui.Reset) } }
 function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail)
     if (-not $script:AuditPath -or $script:AuditWritten) { return }
@@ -372,8 +395,8 @@ function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Det
     $line = ($f.GetEnumerator() | ForEach-Object { $v = [string]$_.Value
         if ($v -match '[\s"]') { '{0}="{1}"' -f $_.Key, ($v -replace '"', "'") } else { '{0}={1}' -f $_.Key, $v } }) -join ' '
     try {
-        if (-not (Test-Path -LiteralPath $script:AuditPath)) { Add-Content -LiteralPath $script:AuditPath -Encoding utf8 -Value ("# $($script:Name) audit log - append only - created " + (Get-Date).ToString('o')) }
-        Add-Content -LiteralPath $script:AuditPath -Value $line -Encoding utf8
+        if (-not (Test-Path -LiteralPath $script:AuditPath)) { Add-Content -LiteralPath $script:AuditPath -Encoding utf8 -Value ("# $($script:Name) audit log - append only - created " + (Get-Date).ToString('o')) -ErrorAction Stop }
+        Add-Content -LiteralPath $script:AuditPath -Value $line -Encoding utf8 -ErrorAction Stop
     } catch { Write-Host ($script:ui.Warn + '  The audit log could not be written: ' + $_.Exception.Message + $script:ui.Reset) }
     $script:AuditWritten = $true }
 function Stop-Run { param([string]$Message, [string]$Stage, [System.Management.Automation.ErrorRecord]$Record)
@@ -862,16 +885,22 @@ function Get-KeyChange { param($OldLines, $NewKeys)
 # ====================================================================== main
 Initialize-UiStyle
 Show-LaunchNotice
-if ($Help) { Show-Help; return }
+if ($Help) {
+    Show-Help
+    # -Help ends the run here, so every other switch given with it is reported, not dropped.
+    $extra = @($PSBoundParameters.Keys | Where-Object { $_ -ne 'Help' })
+    if ($extra.Count) { Say ('[ignored] -Help only shows the help; nothing was done with -' + ($extra -join ', -') + '.') 'WARN' }
+    return
+}
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-try {
-    $script:AuditPath = Resolve-LogPath -Value $AuditLog -DefaultName 'deploy-openssh-gpo-audit.log'
-    $script:ErrorPath = Resolve-LogPath -Value $ErrorLog -DefaultName 'deploy-openssh-gpo-errors.log'
-} catch {
-    Say ('The log path cannot be used: ' + $_.Exception.Message + ' Nothing was changed.') 'ERROR'
-    exit 1
-}
+# Each log path on its own, so that one that cannot be used is still recorded in the other log.
+$logProblem = ''
+try { $script:AuditPath = Resolve-LogPath -Value $AuditLog -DefaultName 'deploy-openssh-gpo-audit.log' }
+catch { $script:AuditPath = $null; $logProblem = 'The audit log path cannot be used: ' + $_.Exception.Message }
+try { $script:ErrorPath = Resolve-LogPath -Value $ErrorLog -DefaultName 'deploy-openssh-gpo-errors.log' }
+catch { $script:ErrorPath = $null; $logProblem = (($logProblem + ' The error log path cannot be used: ' + $_.Exception.Message).Trim()) }
+if ($logProblem) { Stop-Run ($logProblem + ' Nothing was changed.') 'args' }
 
 # ------------------------------------- arguments: all checked before the domain is read
 $problems = New-Object System.Collections.Generic.List[string]

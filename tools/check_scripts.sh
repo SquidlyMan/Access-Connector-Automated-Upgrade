@@ -61,8 +61,9 @@ for f in Prerequisites/*.sh; do
     if shellcheck -s bash -S warning "$f"; then echo "shellcheck ok   $f"; else fail=1; fi
   else echo "shellcheck not installed: skipped   $f"; fi
 done
-# 3. help text is at most 78 columns wide, and both FleetDeploy scripts carry the same version
-for f in "FleetDeploy/Invoke-AccessConnectorUpgrade.ps1" "FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1" Prerequisites/*.ps1; do
+# 3. help text is at most 78 columns wide, and both FleetDeploy scripts and the wrapper, which is
+#    released with them, carry the same version
+for f in "FleetDeploy/Invoke-AccessConnectorUpgrade.ps1" "FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1" "Silent Install/Install-AccessConnector.ps1" Prerequisites/*.ps1; do
   w=$(NO_COLOR=1 pwsh -NoLogo -NoProfile -File "$f" -Help | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
   echo "help width $w   $f"; [ "$w" -le 78 ] || fail=1
 done
@@ -70,9 +71,10 @@ for f in Prerequisites/*.sh; do
   w=$(NO_COLOR=1 "$b" "$f" --help | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
   echo "help width $w   $f"; [ "$w" -le 78 ] || fail=1
 done
-v1=$(grep -m1 -o "script:Version *= *'[^']*'" FleetDeploy/Invoke-AccessConnectorUpgrade.ps1)
-v2=$(grep -m1 -o "script:Version *= *'[^']*'" FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1)
-echo "versions: $v1 | $v2"; [ "$v1" = "$v2" ] || fail=1
+v1=$(grep -m1 -o "script:Version *= *'[^']*'" FleetDeploy/Invoke-AccessConnectorUpgrade.ps1 | cut -d"'" -f2)
+v2=$(grep -m1 -o "script:Version *= *'[^']*'" FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1 | cut -d"'" -f2)
+v3=$(grep -m1 -o "script:Version *= *'[^']*'" "Silent Install/Install-AccessConnector.ps1" | cut -d"'" -f2)
+echo "versions: $v1 | $v2 | $v3 (orchestrator | helper | wrapper)"; [ -n "$v1" ] && [ "$v1" = "$v2" ] && [ "$v1" = "$v3" ] || fail=1
 pwsh -NoLogo -NoProfile -Command '$null = Import-PowerShellDataFile -LiteralPath FleetDeploy/fleet.example.psd1; "example fleet file parses"' || fail=1
 # 4. the offline test suites: the spreadsheet import, discovery and end to end (ssh is replaced by
 #    a stand-in), then the Prerequisites scripts (stand-ins for Windows, Group Policy, the network

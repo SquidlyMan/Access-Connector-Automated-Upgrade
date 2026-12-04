@@ -13,7 +13,7 @@
 param(
     [string]$FleetConfig,
     [string]$Fleet,
-    [ValidateSet('SSH','WinRM','Stage','Verify','RepairKeytab','RepairCertificate','Discover')]
+    [ArgumentCompleter({ param($c, $p, $w) 'SSH','WinRM','Stage','Verify','RepairKeytab','RepairCertificate','Discover' | Where-Object { $_ -like "$w*" } })]
     [string]$Mode = 'SSH',
     [string[]]$Tenant,
     [string[]]$Connector,
@@ -28,7 +28,7 @@ param(
     [string]$RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate',
     [System.Management.Automation.PSCredential]$Credential,
     [System.Management.Automation.PSCredential]$RunAsCredential,
-    [ValidateSet('Default','Negotiate','Kerberos','CredSSP')]
+    [ArgumentCompleter({ param($c, $p, $w) 'Default','Negotiate','Kerberos','CredSSP' | Where-Object { $_ -like "$w*" } })]
     [string]$Authentication = 'Negotiate',
     [switch]$Parallel,
     [switch]$ParallelTenants,
@@ -45,13 +45,21 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.5.4'
+$script:Version  = '1.5.5'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
+# The values -Mode and -Authentication take (the completers in the param block list the same).
+$script:ModeNames = @('SSH','WinRM','Stage','Verify','RepairKeytab','RepairCertificate','Discover')
+$script:AuthNames = @('Default','Negotiate','Kerberos','CredSSP')
 $script:AuditPath = $null
 $script:ErrorPath = $null
 $script:AuditWritten = $false
+# Set by Write-AuditEntry, with or without -AuditLog: every planned end of a run calls it. A run that
+# ends without it (stopped by Ctrl+C) is caught by the finally at the end of this file.
+$script:RunConcluded = $false
+# The account names this run signs in with or runs as (never a password), for the audit line.
+$script:AuditAccounts = [System.Collections.Generic.List[string]]::new()
 $script:SecretValues = [System.Collections.Generic.List[string]]::new()
 # The helper's Protect-StageFolder as sent to the connector (Get-StageFolderScript reads it once).
 $script:StageFolderText = $null
@@ -279,7 +287,7 @@ function Show-Help {
     Write-UiSection 'PARAMETERS'
     Write-UiParam '-FleetConfig <path>' 'Fleet definition file, by path (a relative path is taken from the current folder). Overrides the automatic choice below.'
     Write-UiParam '-Fleet <name>' 'Use fleet.<name>.psd1 beside this script, for example -Fleet lab.'
-    Write-UiParam '-Mode <name>' 'SSH, WinRM, Stage, Verify, RepairKeytab, RepairCertificate or Discover.'
+    Write-UiParam '-Mode <name>' 'SSH (default), WinRM, Stage, Verify, RepairKeytab, RepairCertificate or Discover (see MODES). Any other value stops the run before anything is read or contacted, with exit code 1.'
     Write-UiParam '-Tenant <names>' 'Only these tenants (fleet order is kept).'
     Write-UiParam '-Connector <hosts>' 'Only these connector hosts. A host that is not in the fleet file, or is in a group that -Tenant leaves out, stops the run before any connector is contacted (Discover reads hosts that are not in it).'
     Write-UiParam '-DryRun' 'Stage, then run the installer pre-flight only. Nothing is installed. The pre-flight always runs, also on a connector a real run would skip (already on the installer version); the result then says that a real run would skip it.'
@@ -297,13 +305,17 @@ function Show-Help {
     Write-UiParam '-Parallel' 'Upgrade every selected connector at the same time. Fastest, but each tenant is fully offline while it runs and a failure cannot stop the others, except a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task on a Kerberos connector: the connectors not yet started are then left alone. One difference: the first Kerberos connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: a mistyped password tried on many connectors at once counts as many failed sign-ins and can lock the account out; tried once first, it costs one failed sign-in. If that first connector ends before it gets to its task, the next one is tried on its own too. Over WinRM without -RunAsCredential the account is the sign-in itself, which is already tried one connector at a time.'
     Write-UiParam '-ParallelTenants' 'Run tenants side by side, still one connector at a time inside each tenant, so every tenant with two or more connectors keeps one online. As with -Parallel, the first Kerberos connector under each domain admin account (typed for a tenant, or -RunAsCredential) starts on its own, a few seconds before the others: the same password tried in several tenants at once could lock the account out.'
     Write-UiParam '-ContinueOtherTenants' 'After a failure, stop that tenant but carry on with the others. Default: stop everything. Ignored with -Parallel. Otherwise (one at a time or with -ParallelTenants), a -RunAsCredential that cannot start the task is tried once in each tenant.'
-    Write-UiParam '-Yes' 'Do not ask for confirmation before changing connectors.'
+    Write-UiParam '-Yes' 'Do not ask for confirmation before changing connectors. A dry run asks none, so there it has no effect. The passwords are still asked at prompts.'
     Write-UiParam '-ImportFleet <file>' 'Check a spreadsheet (.xlsx, .csv, .txt, .tsv) and write the fleet file from it: -FleetConfig or -Fleet name it, else fleet.psd1. With -DryRun, check only. Replacing a file that holds groups asks for YES (or -Yes); the old one is kept as <file>.bak-<date>.'
     Write-UiParam '-ExportCsv <path>' 'Discover only: file or folder for the draft spreadsheet. Default fleet.discovered_<date>.csv beside this script; a folder gets that name in it. An existing file is never overwritten.'
-    Write-UiParam '-AuditLog <path>' 'Append-only audit log. File or folder.'
-    Write-UiParam '-ErrorLog <path>' 'Error log. File or folder.'
+    Write-UiParam '-AuditLog <path>' 'Append-only audit log (see LOGGING). File or folder: a folder gets connector-fleet-audit.log; missing folders are made. Default: none.'
+    Write-UiParam '-ErrorLog <path>' 'Error log, appended (see LOGGING). File or folder: a folder gets connector-fleet-errors.log; missing folders are made. Default: none; errors are still shown on screen.'
     Write-UiParam '-Help' 'Show this help.'
     Write-UiSection 'EXAMPLES'
+    Write-UiCaption '# Upgrade every connector in the fleet file over SSH, one at a time: it'
+    Write-UiCaption '# shows the plan, checks the sign-in, asks YES, then asks the passwords'
+    Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1'
+    Write-Host ''
     Write-UiCaption '# Report the state of every connector (no connector setting changed)'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Mode Verify `'
     Write-UiCmd '    -SshKey ~/.ssh/connector_ed25519'
@@ -315,6 +327,12 @@ function Show-Help {
     Write-UiCaption '# Upgrade one tenant over SSH, with audit and error logs'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 `'
     Write-UiCmd '    -SshKey ~/.ssh/connector_ed25519 -AuditLog ./logs/ -ErrorLog ./logs/'
+    Write-Host ''
+    Write-UiCaption '# Unattended, from a scheduler (cron, Task Scheduler): Verify asks nothing,'
+    Write-UiCaption '# and exits 1 when a connector cannot be read or its line is red'
+    Write-UiCmd 'pwsh -NoProfile -NonInteractive -File ./Invoke-AccessConnectorUpgrade.ps1 `'
+    Write-UiCmd '    -Mode Verify -SshKey ~/.ssh/connector_ed25519 `'
+    Write-UiCmd '    -AuditLog ./logs/ -ErrorLog ./logs/'
     Write-Host ''
     Write-UiCaption '# Every connector of one tenant at once (tenant offline meanwhile)'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT2 -Parallel `'
@@ -350,12 +368,20 @@ function Show-Help {
     Write-UiCaption '# the passwords, then change them (see NOTES)'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 `'
     Write-UiCmd '    -SshKey ~/.ssh/connector_ed25519 -AllowPasswordsInEventLog'
+    Write-Host ''
+    Write-UiCaption '# The connectors that did not succeed in the latest run, from its summary'
+    Write-UiCaption '# CSV (CentralLogRoot; FleetLogs beside this script when it is not set)'
+    Write-UiCmd 'Get-ChildItem ./FleetLogs/ConnectorUpgrade_*.csv |'
+    Write-UiCmd '    Sort-Object LastWriteTime | Select-Object -Last 1 | Import-Csv |'
+    Write-UiCmd "    Where-Object Status -notin 'Success','DryRunPassed' |"
+    Write-UiCmd '    Format-Table Tenant, Connector, Status, Message -Wrap'
     Write-UiSection 'OUTPUT'
-    Write-UiText 'A per-connector line on screen, a summary grouped by tenant, a CSV, and each connector''s logs copied to the central log folder named in the fleet file. Screen output is wrapped to the divider width; the logs keep the original unwrapped lines. Exit code 0 when every selected connector succeeded, otherwise 1.'
+    Write-UiText 'A per-connector line on screen, a summary grouped by tenant, a CSV (ConnectorUpgrade_<date>_<time>.csv: Tenant, Connector, Status, From, To, InstallerExit, PatchExit, Message), and each connector''s logs copied to the central log folder named in the fleet file (CentralLogRoot; FleetLogs beside this script when it is not set). Screen output is wrapped to the divider width; the logs keep the original unwrapped lines. Passwords are masked in the CSV as on screen. Exit code 0 when every selected connector succeeded, otherwise 1.'
     Write-UiText '-ImportFleet writes the fleet file (and keeps a replaced one as <file>.bak-<date>); exit code 0 when it was written, or with -DryRun when the spreadsheet is usable, otherwise 1. -Mode Discover writes the draft spreadsheet; exit code 1 when any host could not be read.'
     Write-UiText '-Mode Verify: exit code 1 when a connector could not be read or its line is red (a service not running, the Kerberos keytab empty or missing, or, for a group with a Pfx, a certificate that is not a proper one), with an error-log entry for each red connector naming what is red. Yellow lines (nothing installed, a Java process without the patch flag) keep exit code 0.'
     Write-UiSection 'LOGGING'
-    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome. Error log (-ErrorLog): the detail of each failure. Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector; a password shorter than 4 characters only in those installer logs, because anywhere else it cannot be told from ordinary text.'
+    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome, under a header line written once when the file is made. It names the accounts used on the connectors (accounts=, for example ssh:administrator,runas:EXAMPLE\admin; names only, never a password). Error log (-ErrorLog): the detail of each failure, appended; for an error the script did not expect, also its line, statement and call stack. Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector; a password shorter than 4 characters only in those installer logs, because anywhere else it cannot be told from ordinary text.'
+    Write-UiText 'With -AuditLog every run writes its line, also a run refused before it starts (a wrong -Mode, or Windows PowerShell 5.1). An error the script did not expect ends with outcome=FAILED and stage=unexpected, and exit code 1; a run stopped by Ctrl+C still writes its line, with outcome=FAILED and stage=interrupted. -Help writes no log.'
     Write-UiText 'With -AllowPasswordsInEventLog the audit line has allowPasswordsInEventLog=True, and its detail names each connector where a policy below was on (passwordsInEventLog=); the helper''s audit line on such a connector names the policies.'
     Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
     Write-UiText 'The vendor installer takes the configuration file, PFX, service account and proxy passwords only on its command line. Two Windows policies on a connector keep them after the run: "Include command line in process creation events", which writes the command line of every new process to the Security event log (event 4688), and PowerShell module logging, which writes the parameters of the commands the helper uses to the PowerShell event log. Those logs are kept, are often forwarded to a central log, and nothing removes the passwords from them.'
@@ -365,9 +391,20 @@ function Show-Help {
     Write-UiSection 'REQUIREMENTS'
     Write-UiText 'PowerShell 7 or later (pwsh) on the machine running this script; it refuses to start under Windows PowerShell 5.1. The connectors need only the Windows PowerShell 5.1 that Windows Server has. SSH, Stage, Verify and the repair modes need ssh and scp on the PATH and key sign-in to each connector; Discover needs ssh only. -ImportFleet needs neither. WinRM mode needs Windows and PowerShell remoting enabled on the connectors. The staging share must be readable from the machine running this script.'
     Write-UiSection 'ABOUT'
-    Write-UiText "Version $($script:Version). Created 2026-11-21. MIT License; see the LICENSE file."
+    Write-UiParam 'Name' "$($script:Name), the orchestrator of Access Connector Automated Upgrade"
+    Write-UiParam 'Version' "$($script:Version), created 2026-11-21. Released together with Invoke-ConnectorUpgradeLocal.ps1, which carries the same version."
+    Write-UiParam 'Author' 'The copyright holder named in the LICENSE file.'
+    Write-UiParam 'Licence' 'MIT; see the LICENSE file.'
     Write-UiSection 'DOCUMENTATION'
-    Write-UiText 'Omnissa OMSA-2026-0003, KB 6001878, and the Access Connector installation guide (silent mode chapter).'
+    Write-UiText 'In this repository, from the folder above FleetDeploy:'
+    Write-UiParam 'README.md' 'What the tool does, its status and a quick start.'
+    Write-UiParam 'docs/Getting-Started.md' 'From nothing to a first upgrade, step by step (also as Getting-Started.pdf).'
+    Write-UiParam 'docs/Command-Reference.md' 'Every mode and switch of the scripts.'
+    Write-UiParam 'docs/Fleet-File-Reference.md' 'Every fleet file setting and spreadsheet column.'
+    Write-UiParam 'docs/Troubleshooting.md' 'Messages, causes and fixes.'
+    Write-UiParam 'docs/Security.md' 'Passwords, logs and what never to attach to a report.'
+    Write-UiText 'Omnissa (https://www.omnissa.com/): the Access Connector installation guide (silent mode chapter), KB 6001878 and advisory OMSA-2026-0003. Report a vulnerability in the connector itself to Omnissa Security Response:'
+    Write-UiCmd 'https://www.omnissa.com/omnissa-security-response'
     Write-Host ''
 }
 
@@ -445,16 +482,28 @@ function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Mana
     $stamp = (Get-Date).ToString('o')
     $m = (($m.Trim()) -replace ':\s*\r?\n\s*', ': ') -replace '\s*\r?\n\s*', ' | '   # one line in the log
     $lines = @("$stamp [ERROR]$(if ($Stage) { " [$Stage]" }) $m")
-    if ($Record) { $lines += "$stamp [ERROR]   at line $($Record.InvocationInfo.ScriptLineNumber): " + (Protect-Text ([string]$Record.InvocationInfo.Line).Trim()) }
+    if ($Record) {
+        $lines += "$stamp [ERROR]   at line $($Record.InvocationInfo.ScriptLineNumber): " + (Protect-Text ([string]$Record.InvocationInfo.Line).Trim())
+        # where it was called from: function names, script paths and line numbers, no values
+        if ($Record.ScriptStackTrace) { $lines += @(([string]$Record.ScriptStackTrace -split '\r?\n') | Where-Object { $_.Trim() } | ForEach-Object { "$stamp [TRACE]   " + (Protect-Text $_.Trim()) }) }
+    }
     if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value "# $($script:Name) error log - created $stamp" }
     Add-Content -LiteralPath $script:ErrorPath -Value $lines -Encoding utf8 }
+function Add-AuditAccount { param([string]$Role, [string]$Name)
+    # An account name for the audit line ('ssh:administrator', 'runas:EXAMPLE\admin'), once each.
+    if ([string]::IsNullOrWhiteSpace($Name)) { return }
+    $v = "${Role}:$($Name.Trim())"
+    if (-not ($script:AuditAccounts | Where-Object { $_ -eq $v })) { $script:AuditAccounts.Add($v) } }
 function Write-AuditEntry { param([ValidateSet('SUCCESS','FAILED')][string]$Outcome, [string]$Stage, [int]$Rows = -1, [string]$Detail)
+    $script:RunConcluded = $true
     if (-not $script:AuditPath -or $script:AuditWritten) { return }
     $f = [ordered]@{ time=(Get-Date).ToString('o'); user=[Environment]::UserName; host=[Environment]::MachineName
         script=$script:Name; version=$script:Version; mode=$(if ($script:Supplied.Contains('ImportFleet')) { 'ImportFleet' } else { $Mode }); dryRun=[bool]$DryRun; outcome=$Outcome }
     if ($script:AllowPasswordsKept) { $f['allowPasswordsInEventLog'] = $true }
     if ($Stage) { $f['stage'] = $Stage }
     if ($Rows -ge 0) { $f['connectors'] = $Rows }
+    # the names of the accounts used on the connectors, never a password
+    if ($script:AuditAccounts.Count) { $f['accounts'] = Protect-Text (@($script:AuditAccounts) -join ',') }
     $f['durationSec'] = [math]::Round(((Get-Date) - $script:Started).TotalSeconds, 1)
     if ($Detail) { $f['detail'] = (Protect-Text ($Detail -replace '\s+', ' ')).Trim() }
     $line = ($f.GetEnumerator() | ForEach-Object { $v = [string]$_.Value
@@ -2408,6 +2457,7 @@ function Invoke-FleetImport {
     foreach ($n in 'Mode','Tenant','Connector','ForceReinstall','Reapply','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','SshUser','SshKey','RemoteStageDir','Credential','RunAsCredential','Authentication','Parallel','ParallelTenants','ContinueOtherTenants','ExportCsv') {
         if ($script:Supplied.Contains($n)) { Say "[ignored] -$n has no effect with -ImportFleet." 'WARN' } }
     if ($Fleet -and $script:Supplied.Contains('FleetConfig')) { Say '[ignored] -Fleet: -FleetConfig names the file directly.' 'WARN' }
+    if ($DryRun -and $script:Supplied.Contains('Yes')) { Say '[ignored] -Yes: -DryRun writes nothing, so there is nothing to confirm.' 'WARN' }
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Stop-Run "Spreadsheet not found: $src" 'import' }
     $src = (Resolve-Path -LiteralPath $src).ProviderPath
     # where the fleet file goes: the same names a run would use, as a full path (the temporary file
@@ -2589,6 +2639,7 @@ function Invoke-FleetDiscover { param([string]$FleetFile, [string]$FleetWhy)
     $results = [System.Collections.Generic.List[object]]::new(); $bad = 0
     foreach ($x in $targets) {
         $u = if ($SshUser) { $SshUser } elseif ($x.FleetUser) { $x.FleetUser } else { 'administrator' }
+        Add-AuditAccount 'ssh' $u
         $r = Invoke-ConnectorDiscovery -Conn ([pscustomobject]@{ Host = $x.Host; SshUser = $u })
         $results.Add([pscustomobject]@{ Host = $x.Host; SshUser = $(if ($SshUser) { $SshUser } else { $x.FleetUser }); Ok = $r.Ok; Data = $r.Data; Error = $r.Error; Entry = $x.Entry })
         if ($r.Ok -and $r.Data) {
@@ -2651,14 +2702,34 @@ function Invoke-FleetDiscover { param([string]$FleetFile, [string]$FleetWhy)
 Initialize-UiStyle
 Show-LaunchNotice
 # PowerShell 7 or later, before anything else (help included). Windows PowerShell 5.1 lacks what
-# this script uses to run ssh and to tell the platforms apart.
-if ($PSVersionTable.PSVersion.Major -lt 7) { Stop-Run ("This script needs PowerShell 7 or later (pwsh). It was started in PowerShell $($PSVersionTable.PSVersion). Install PowerShell 7 and run it with pwsh, for example: pwsh -File .\$($script:Name) -Help") 'precheck' }
+# this script uses to run ssh and to tell the platforms apart. The logs are resolved for it first,
+# so that this refusal is in the audit and error logs too.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    try {
+        $script:AuditPath = Resolve-LogPath -Value $AuditLog -DefaultName 'connector-fleet-audit.log'
+        $script:ErrorPath = Resolve-LogPath -Value $ErrorLog -DefaultName 'connector-fleet-errors.log'
+    } catch { }
+    Stop-Run ("This script needs PowerShell 7 or later (pwsh). It was started in PowerShell $($PSVersionTable.PSVersion). Install PowerShell 7 and run it with pwsh, for example: pwsh -File .\$($script:Name) -Help") 'precheck'
+}
 if ($Help) { Show-Help; return }
 
+# The rest of the run is inside this try (not indented, to keep the body as it was). An error that
+# nothing below handles is shown and written to both logs (the catch at the end of this file), and
+# a run stopped by Ctrl+C still gets its audit line (the finally). Planned exits pass through.
+try {
 $script:Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:AuditPath = Resolve-LogPath -Value $AuditLog -DefaultName 'connector-fleet-audit.log'
 $script:ErrorPath = Resolve-LogPath -Value $ErrorLog -DefaultName 'connector-fleet-errors.log'
 $script:HashCache = @{}
+
+# -Mode and -Authentication: checked here rather than at binding (the param block), so a wrong value
+# is refused after the notice, with an error-log and an audit entry.
+$canon = @($script:ModeNames | Where-Object { $_ -eq $Mode })
+if (-not $canon.Count) { Stop-Run ("-Mode $Mode is not a mode. Use one of: " + ($script:ModeNames -join ', ') + '. Nothing was contacted.') 'args' }
+$Mode = $canon[0]
+$canon = @($script:AuthNames | Where-Object { $_ -eq $Authentication })
+if (-not $canon.Count) { Stop-Run ("-Authentication $Authentication is not one of: " + ($script:AuthNames -join ', ') + '. Nothing was contacted.') 'args' }
+$Authentication = $canon[0]
 
 # A spreadsheet to turn into a fleet file: no connector is contacted, nothing else runs.
 if ($script:Supplied.Contains('ImportFleet')) {
@@ -2703,7 +2774,13 @@ if ($Mode -eq 'RepairCertificate') { foreach ($n in 'ForceReinstall','SkipJavaPa
 if ($Mode -eq 'RepairKeytab') { foreach ($n in 'ForceReinstall','SkipJavaPatch','SkipDomainCheck','Parallel','ParallelTenants','Credential','Authentication') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode RepairKeytab.") } } }
 if ($Mode -eq 'WinRM')  { foreach ($n in 'SshUser','SshKey') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n applies only to SSH, Stage and Verify modes.") } } }
 if ($Mode -in 'Verify','Stage') { if ($script:Supplied.Contains('RunAsCredential')) { $warn.Add("[ignored] -RunAsCredential has no effect with -Mode $Mode.") } }
-if ($SkipDomainCheck -and $script:Supplied.Contains('RunAsCredential')) { $warn.Add('[ignored] -RunAsCredential: -SkipDomainCheck upgrades from the remote sign-in directly.') }
+# Only an upgrade can skip the run-as task (RepairKeytab always uses it and ignores -SkipDomainCheck,
+# which the RepairKeytab line above names; the other modes name -RunAsCredential themselves).
+if (($Mode -in 'SSH','WinRM') -and $script:Supplied.Contains('RunAsCredential')) {
+    if ($SkipDomainCheck) { $warn.Add('[ignored] -RunAsCredential: -SkipDomainCheck upgrades from the remote sign-in directly.') }
+    elseif ($Mode -eq 'WinRM' -and $Authentication -eq 'CredSSP') { $warn.Add('[ignored] -RunAsCredential: with -Authentication CredSSP the upgrade runs in the WinRM session itself, not as a task.') }
+}
+if ($DryRun -and ($Mode -in 'SSH','WinRM','RepairKeytab','RepairCertificate') -and $script:Supplied.Contains('Yes')) { $warn.Add('[ignored] -Yes: a dry run asks no confirmation.') }
 if ($Mode -eq 'Verify') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','Yes','ContinueOtherTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Verify.") } } }
 if ($Mode -eq 'Stage')  { foreach ($n in 'Yes','ContinueOtherTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Stage.") } }
     if ($DryRun) { $warn.Add('[note] -DryRun with -Mode Stage writes a dry-run job; Run-Upgrade.cmd will then only pre-flight.') } }
@@ -2885,6 +2962,9 @@ if (($Mode -in 'SSH','WinRM') -and ($plan.Tenant.Services -match 'KerberosAuthSe
     if ($SkipDomainCheck) { Say '[note] -SkipDomainCheck: Kerberos connectors will be upgraded even if the keytab cannot be rebuilt. Run setupKerberos.ps1 on each one afterwards, signed in as a domain admin.' 'WARN' }
     elseif (-not ($Mode -eq 'WinRM' -and $Authentication -eq 'CredSSP')) { Say 'Kerberos connectors selected: on each one the upgrade runs as a one-time scheduled task under a domain admin account, so the Kerberos keytab can be rebuilt.' } }
 
+# the SSH accounts of the connectors this run reaches, for the audit line (WinRM names its own)
+if ($Mode -ne 'WinRM') { foreach ($x in $plan) { Add-AuditAccount 'ssh' $x.SshUser } }
+
 # ---- show the plan
 Write-UiSection ("PLAN - mode $Mode" + $(if ($DryRun) { ' (DRY RUN)' } else { '' }))
 $planLine = { param([string]$Label, [string]$Value)
@@ -3006,7 +3086,12 @@ foreach ($t in $planTenants) {
         foreach ($k in @($s.Keys)) { if ($s[$k].Length -eq 0) { Stop-Run "Empty $($names[$k]) password for $($t.Name). Nothing was changed." 'secrets' } }
     }
     $secrets[$t.Name] = $s
-    if ($Mode -eq 'WinRM') { $creds[$t.Name] = if ($Credential) { $Credential } else { Read-UiCredential "Domain admin sign-in for tenant $($t.Name) connectors:" } }
+    if ($Mode -eq 'WinRM') {
+        $creds[$t.Name] = if ($Credential) { $Credential } else { Read-UiCredential "Domain admin sign-in for tenant $($t.Name) connectors:" }
+        # masked like every other password, should an error text ever echo it
+        Register-Secret $creds[$t.Name].GetNetworkCredential().Password
+        Add-AuditAccount 'winrm' $creds[$t.Name].UserName
+    }
     # Kerberos connectors: the vendor setup that rebuilds the keytab after an upgrade must query
     # Active Directory, which a remote sign-in cannot. So the upgrade is started on the connector
     # as a one-time scheduled task under a domain admin account. (CredSSP and -SkipDomainCheck
@@ -3026,6 +3111,7 @@ foreach ($t in $planTenants) {
             # sign-in itself, which a refused sign-in already stops at the first connector.
             $key = if ($RunAsCredential) { 'RunAsCredential' } elseif ($Mode -eq 'WinRM') { '' } else { "tenant:$($t.Name)" }
             $runAs[$t.Name] = @{ User = $rc.UserName; Password = $rc.Password; Key = $key }
+            Add-AuditAccount 'runas' $rc.UserName
         }
     }
 }
@@ -3277,7 +3363,8 @@ foreach ($batch in $batches) {
         try {
             $r = Complete-ConnectorRun -H $e.H
             if (-not $r) { throw 'the connector returned no result (see the output above)' }
-            $row.Status = $r.Status; $row.InstallerExit = $r.InstallerExit; $row.PatchExit = $r.PatchExit; $row.Message = $r.Message
+            # masked here too: this row goes to the summary CSV as it is
+            $row.Status = $r.Status; $row.InstallerExit = $r.InstallerExit; $row.PatchExit = $r.PatchExit; $row.Message = Protect-Text ([string]$r.Message)
             $keptLogs = @($r.PasswordsInEventLog | Where-Object { $_ })
             if ($keptLogs.Count) { $passwordsKept.Add([pscustomobject]@{ Host = $x.Host; Logs = $keptLogs }) }
             if ($r.Before) { $row.From = $r.Before.InstalledVersion }; if ($r.After) { $row.To = $r.After.InstalledVersion }
@@ -3343,3 +3430,21 @@ if ($passwordsKept.Count) { Write-UiBlank; Say (Get-PasswordChangeAdvice $passwo
 $failed = @($results | Where-Object { $_.Status -notin 'Success','DryRunPassed' }).Count
 Write-AuditEntry -Outcome $(if ($failed) { 'FAILED' } else { 'SUCCESS' }) -Stage $(if ($DryRun) { 'dryrun' } elseif ($Mode -eq 'RepairKeytab') { 'repairkeytab' } elseif ($Mode -eq 'RepairCertificate') { 'repaircertificate' } else { 'upgrade' }) -Rows $results.Count -Detail ("failed=$failed tenants=" + (($plan.Tenant.Name | Select-Object -Unique) -join ',') + $(if ($passwordsKept.Count) { ' passwordsInEventLog=' + (@($passwordsKept | ForEach-Object { $_.Host }) -join ',') } else { '' }))
 exit ([int]($failed -gt 0))
+} catch {
+    # An error that nothing above handled. Before 1.5.5 it ended the run with PowerShell's own
+    # message and no log entry; the exit code stays 1.
+    $unexpected = $_
+    $where = if ($script:ErrorPath) { " Where it happened is in the error log, $($script:ErrorPath)." } else { ' Add -ErrorLog to record where it happened.' }
+    try { Write-ErrorEntry ("Stopped by an unexpected error: " + $unexpected.Exception.Message + $where) 'unexpected' $unexpected } catch { }
+    try { Write-AuditEntry -Outcome FAILED -Stage 'unexpected' -Detail $unexpected.Exception.Message } catch { }
+    exit 1
+} finally {
+    # Every planned end of a run has written its audit line (Write-AuditEntry). A run that gets here
+    # without one was stopped from outside, by Ctrl+C for one: write it now. (After Ctrl+C,
+    # pwsh -File still reports exit code 0 for this script whatever the exit below says; it is not
+    # forced with [Environment]::Exit, which would also close an operator's interactive shell.)
+    if (-not $script:RunConcluded) {
+        try { Write-AuditEntry -Outcome FAILED -Stage 'interrupted' -Detail 'stopped before the end of the run, by Ctrl+C or another stop from outside' } catch { }
+        exit 1
+    }
+}

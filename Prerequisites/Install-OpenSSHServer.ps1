@@ -36,7 +36,7 @@ param(
 # were taken out; everything specific to a server is a parameter or is read from the server.
 
 $ErrorActionPreference = 'Stop'
-$script:Version   = '1.0.3'
+$script:Version   = '1.0.4'
 $script:UiWidth   = 78
 $script:Name      = 'Install-OpenSSHServer.ps1'
 $script:Started   = Get-Date
@@ -242,7 +242,7 @@ function Show-Help {
     Write-UiSection 'SYNOPSIS'
     Write-UiText 'Installs OpenSSH Server on a Windows server and makes it ready for key sign-in, the way the Access Connector tool signs in. sshd starts with Windows, your public keys are authorised for administrators, TCP 22 is limited to the networks you name, password sign-in is turned off once a valid key is in place, and the host key fingerprint is shown for you to check on your first connection.'
     Write-UiText 'Safe to run again: each step changes only what is not already right. Run it on the server, or on many servers at once from a Windows admin machine with Invoke-Command (see EXAMPLES).'
-    Write-UiSection 'WHAT IT DOES, IN ORDER'
+    Write-UiSection 'DESCRIPTION: WHAT IT DOES, IN ORDER'
     Write-UiItem '1.' 'Installs the OpenSSH.Server Windows capability when there is no sshd service, from Windows Update or WSUS, or from -Source. This can take several minutes, and on Windows 10 and 11 often much longer. The install adds rule OpenSSH-Server-In-TCP, which lets TCP 22 in from any address. With -AllowFrom that rule is limited to those networks at once, before sshd first starts; if it cannot be limited it is disabled until step 4, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom it stays open to any address, and the run warns. Then C:\ProgramData\ssh is checked again and, when it is not there yet, made as sshd makes it, so that no other account can make it first (see IT DOES NOT LOCK YOU OUT).'
     Write-UiItem '2.' 'Checks the host keys. A key made by hand (ssh-keygen -A in an admin''s window) can carry an access entry for that admin which icacls /inheritance:r does not remove; sshd then refuses it and stops with "no hostkeys available". Such keys are reset to SYSTEM and Administrators only.'
     Write-UiItem '3.' 'Adds each key from -PublicKey and -PublicKeyFile that sshd does not yet read from C:\ProgramData\ssh\administrators_authorized_keys, the file OpenSSH reads for members of the local Administrators group, then limits that file to Administrators and SYSTEM: OpenSSH ignores it otherwise. A key counts as there only on a line sshd uses: not a # comment, and with nothing in front of it but options sshd accepts. A file saved as UTF-16 or with a byte-order mark, which sshd cannot read, is saved again as plain text; until it is, the keys sshd cannot read do not count.'
@@ -312,7 +312,7 @@ function Show-Help {
     Write-UiText 'A line for each check and change, then a summary. Exit code 0 when every step succeeded (with -WhatIf: every check passed), otherwise 1.'
     Write-UiText 'Exit codes do not come back through Invoke-Command, so in a remote session the script also returns one object: Computer, Result (SUCCESS, WHATIF or FAILED), OpenSSH, Service, HostKeys, KeysAdded, KeysInFile, KeyFileAccess, Firewall, PasswordSignIn, DefaultShell, Banner, LoginAlert, Restarted, HostKey, HostPublicKey, Problems and Warnings. Invoke-Command adds PSComputerName.'
     Write-UiSection 'LOGGING'
-    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run, on every exit path: who ran it, how (local, ssh or remote), what changed and the outcome. Error log (-ErrorLog): one line per problem. Both default to C:\ProgramData\ssh\logs\ on the server.'
+    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run, on every exit path: who ran it, how (local, ssh or remote), what changed and the outcome. Error log (-ErrorLog): one line per problem; for an unexpected error, a second line with the line of this script where it stopped and its statement. Both default to C:\ProgramData\ssh\logs\ on the server.'
     Write-UiText 'When C:\ProgramData\ssh is not safe to use (NOTES, Folder), no default log is written there, whatever stops the run: whoever can change that folder could send the lines to another file, such as a system file. The run says so once, and keeps only logs named with -AuditLog and -ErrorLog. Under Group Policy such a run leaves exit code 1 and no log: run it by hand with -WhatIf to see why (EXAMPLES).'
     Write-UiText 'This script takes no password. Keys are shown and logged by fingerprint and comment, never in full; a long comment is cut short. Text that holds a private key, given as a key or as -AllowFrom, is refused without being shown or logged, and an -AllowFrom value that could be key data is not shown either.'
     Write-UiSection 'NOTES'
@@ -335,9 +335,10 @@ function Show-Help {
     Write-UiSection 'REQUIREMENTS'
     Write-UiText 'Windows Server 2019 or later, or Windows 10 1809 or later, and an elevated 64-bit Windows PowerShell 5.1 (or an administrator account over Invoke-Command). The install needs Windows Update, a WSUS whose policy allows Features on Demand ("Specify settings for optional component installation and component repair"), or -Source. On older Windows install Win32-OpenSSH first; this script then configures it.'
     Write-UiSection 'ABOUT'
-    Write-UiText "Version $($script:Version). Created 2026-11-23. Part of the Access Connector Automated Upgrade tool (Prerequisites folder). MIT License; see the LICENSE file."
+    Write-UiText "Version $($script:Version). Created 2026-11-23. Author: the copyright holder named in the LICENSE file. Part of the Access Connector Automated Upgrade tool (Prerequisites folder). MIT License; see the LICENSE file."
     Write-UiSection 'DOCUMENTATION'
     Write-UiText 'Getting Started, section 4 (Stand up SSH on a Windows server). Microsoft Learn: Get started with OpenSSH for Windows; OpenSSH Server configuration for Windows; Key-based authentication in OpenSSH for Windows.'
+    Write-UiText 'Win32-OpenSSH, for Windows without the OpenSSH Server capability: github.com/PowerShell/Win32-OpenSSH'
     Write-Host ''
 }
 
@@ -370,15 +371,20 @@ function Test-LogReady { param([string]$Path, $IsDefault)
     catch {
         if (-not $script:LogWarned) { $script:LogWarned = $true; Say ('No log can be written in ' + $dir + ': ' + $_.Exception.Message) 'WARN' }
         return $false } }
-function Write-ErrorEntry { param([string]$Message, [string]$Stage)
+function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Management.Automation.ErrorRecord]$Record)
+    # The screen gets the message; the file also gets the line of this script where an
+    # unexpected error stopped, and its statement (this script's own text, never run-time data).
     Say $Message 'ERROR'
     if (-not (Test-LogReady $script:ErrorPath $script:ErrorDefault)) { return }
     $stamp = (Get-Date).ToString('o')
     $st = ''; if ($Stage) { $st = " [$Stage]" }
     $m = ($Message -replace '\s*\r?\n\s*', ' | ').Trim()
+    $lines = @("$stamp [ERROR]$st $m")
+    if ($Record -and $Record.InvocationInfo -and $Record.InvocationInfo.Line) {
+        $lines += ("$stamp [ERROR]   at line " + $Record.InvocationInfo.ScriptLineNumber + ': ' + (([string]$Record.InvocationInfo.Line).Trim() -replace '\s+', ' ')) }
     try {
         if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding UTF8 -Value ("# $($script:Name) error log - created $stamp") -WhatIf:$false -Confirm:$false }
-        Add-Content -LiteralPath $script:ErrorPath -Encoding UTF8 -Value "$stamp [ERROR]$st $m" -WhatIf:$false -Confirm:$false
+        Add-Content -LiteralPath $script:ErrorPath -Encoding UTF8 -Value $lines -WhatIf:$false -Confirm:$false
     } catch {
         if (-not $script:LogWarned) { $script:LogWarned = $true; Say ('The error log cannot be written: ' + $_.Exception.Message) 'WARN' } } }
 function Write-AuditEntry { param([string]$Outcome, [string]$Stage)
@@ -403,8 +409,8 @@ function Write-AuditEntry { param([string]$Outcome, [string]$Stage)
         if (-not (Test-Path -LiteralPath $script:AuditPath)) { Add-Content -LiteralPath $script:AuditPath -Encoding UTF8 -Value ("# $($script:Name) audit log - append only - created " + (Get-Date).ToString('o')) -WhatIf:$false -Confirm:$false }
         Add-Content -LiteralPath $script:AuditPath -Encoding UTF8 -Value $line -WhatIf:$false -Confirm:$false
     } catch { Say ('The audit log cannot be written: ' + $_.Exception.Message) 'WARN' } }
-function Add-Problem { param([string]$Message, [string]$Stage)
-    Write-ErrorEntry $Message $Stage
+function Add-Problem { param([string]$Message, [string]$Stage, [System.Management.Automation.ErrorRecord]$Record)
+    Write-ErrorEntry $Message $Stage $Record
     $script:Problems.Add($Message) }
 function Add-Warning { param([string]$Message)
     Say $Message 'WARN'
@@ -1897,6 +1903,16 @@ if ($Help) {
     return
 }
 
+# Anything not handled below still ends the one way: an error-log line with the line where it
+# stopped, an audit line, the result object in a remote session and exit code 1. (A trap covers
+# its whole scope; the work below keeps its own try/catch, which handles its errors first.)
+$stage = 'args'
+trap {
+    $ts = $stage; if (-not $ts) { $ts = 'args' }
+    Add-Problem ('Unexpected error at line ' + $_.InvocationInfo.ScriptLineNumber + ': ' + $_.Exception.Message) $ts $_
+    Complete-Run -Stage $ts
+}
+
 $script:OnWindows = ($env:OS -eq 'Windows_NT')
 if ($script:OnWindows -and $env:ProgramData) {
     $script:SshDir     = Join-Path $env:ProgramData 'ssh'
@@ -1909,16 +1925,18 @@ if ($script:OnWindows -and $env:ProgramData) {
     Import-UsedModules
 }
 
-# ---- logs: a path given is checked now; the default folder is made only when it is written to
+# ---- logs: a path given is checked now; the default folder is made only when it is written to.
+# Each on its own, so that a path that cannot be used is still recorded in the other log.
+$logProblem = ''
 try {
     if ($AuditLog) { $script:AuditPath = Resolve-LogPath -Value $AuditLog -DefaultName 'Install-OpenSSHServer-audit.log' }
     elseif ($script:SshDir) { $script:AuditPath = Join-Path (Join-Path $script:SshDir 'logs') 'Install-OpenSSHServer-audit.log'; $script:AuditDefault = $true }
+} catch { $script:AuditPath = $null; $logProblem = 'The audit log path cannot be used: ' + $_.Exception.Message }
+try {
     if ($ErrorLog) { $script:ErrorPath = Resolve-LogPath -Value $ErrorLog -DefaultName 'Install-OpenSSHServer-errors.log' }
     elseif ($script:SshDir) { $script:ErrorPath = Join-Path (Join-Path $script:SshDir 'logs') 'Install-OpenSSHServer-errors.log'; $script:ErrorDefault = $true }
-} catch {
-    Say ('The log path cannot be used: ' + $_.Exception.Message + ' Nothing was changed.') 'ERROR'
-    exit 1
-}
+} catch { $script:ErrorPath = $null; $logProblem = (($logProblem + ' The error log path cannot be used: ' + $_.Exception.Message).Trim()) }
+if ($logProblem) { Stop-Run ($logProblem + ' Nothing was changed.') 'args' }
 
 # ---- the input, checked before anything is looked at or changed
 $shellNames = @{ 'none' = 'None'; 'windowspowershell' = 'WindowsPowerShell'; 'powershell7' = 'PowerShell7' }
@@ -1943,6 +1961,7 @@ if ($KeepPasswordSignIn -and $script:InputKeys.Count -eq 0 -and -not $script:Spe
     Say '[note] -KeepPasswordSignIn with nothing else to do: the run checks the service, the host keys and the key file, and changes only what is wrong there.' 'WARN' }
 
 # ---- where this runs
+$stage = 'precheck'
 if (-not $script:OnWindows) { Stop-Run 'This script runs on the Windows server that is to accept SSH connections, in elevated Windows PowerShell 5.1. From a Windows admin machine, use Invoke-Command (see -Help).' 'precheck' }
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Stop-Run 'This is 32-bit PowerShell on 64-bit Windows, which does not see the OpenSSH folder. Run it in 64-bit Windows PowerShell.' 'precheck' }
 if (-not $script:IsAdmin) { Stop-Run 'This must run elevated (Run as Administrator), or through Invoke-Command with an administrator account. Nothing was changed.' 'precheck' }
@@ -1994,6 +2013,6 @@ try {
     $stage = 'hostkey';  Show-HostKey
     $stage = 'done'
 } catch {
-    Add-Problem ('Unexpected error at line ' + $_.InvocationInfo.ScriptLineNumber + ': ' + $_.Exception.Message) $stage
+    Add-Problem ('Unexpected error at line ' + $_.InvocationInfo.ScriptLineNumber + ': ' + $_.Exception.Message) $stage $_
 }
 Complete-Run -Stage $stage -Summary
