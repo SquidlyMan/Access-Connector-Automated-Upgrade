@@ -1233,6 +1233,11 @@ Invoke-TestCase '-Connector: a host not in the fleet file, or in a group -Tenant
     Assert-True ($r.Code -eq 1) "other group: exit $($r.Code): $($r.Text)"
     Assert-True ($r.Text -match 'Unknown connector\(s\): connector3\.example\.local \(in TENANT2, which -Tenant leaves out\); nosuch\.example\.invalid \(not in the fleet file in use\)\.') "other group: message: $($r.Text)"
     Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) 'other group: a connector was contacted'
+    # a plan that -Tenant leaves empty gets this message too, not the general 'No connectors selected'
+    $r = Invoke-Tool @('-Mode', 'Verify', '-Tenant', 'TENANT1', '-Connector', 'connector3.example.local')
+    Assert-True ($r.Code -eq 1) "empty plan: exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match 'Unknown connector\(s\): connector3\.example\.local \(in TENANT2, which -Tenant leaves out\)\. Name each' -and $r.Text -notmatch 'No connectors selected') "empty plan: message: $($r.Text)"
+    Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) 'empty plan: a connector was contacted'
     # the fleet file's spelling is matched without regard to case, as before; a host of a group named with -Tenant passes
     New-VerifyResult 'connector4.example.local' $three
     $r = Invoke-Tool @('-Mode', 'Verify', '-Tenant', 'TENANT2', '-Connector', 'CONNECTOR4.Example.Local')
