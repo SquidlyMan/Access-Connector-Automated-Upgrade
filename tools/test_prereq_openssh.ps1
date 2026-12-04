@@ -44,6 +44,10 @@ function New-FakePrivateKey {
 function Get-AclProblem { param($Path) return $null }
 function Set-AdminOnlyAcl { param($Path) return $null }
 function Initialize-SshFolder { }
+# Start-SshService checks the folder, read only, before sshd's startup type is changed; the real
+# Assert-SshFolder is put back for the folder cases below
+Set-Item -Path function:Assert-SshFolderReal -Value ${function:Assert-SshFolder}
+function Assert-SshFolder { param($Stage, $Done) }
 function Confirm-Change { param($Target, $Action) if ($global:Decline -and $Action -like $global:Decline) { return $false }; if ($script:IsWhatIf) { return $false }; return $true }
 # firewall: $global:FW = @{ name = @{ Name; DisplayName; Enabled; Direction; Action; RA; Protocol; Port; Program; Service; Package; Active } }
 function Get-NetFirewallRule { [CmdletBinding()] param($Name, $PolicyStore, [Parameter(ValueFromPipeline)]$InputObject)
@@ -749,6 +753,7 @@ Check 'folder is a link to another one: named before its permissions are read' (
 Check 'folder is a link that points nowhere: named' ((Get-SshFolderProblem) -eq 'it is a link (a junction or symbolic link) to another place')
 [System.IO.File]::Delete($script:SshDir); $null = [System.IO.Directory]::CreateDirectory($real); $script:SshDir = $real; $global:AclThrows = $false
 # Assert-SshFolder: the run stops, and no default log is written into the folder
+Set-Item -Path function:Assert-SshFolder -Value ${function:Assert-SshFolderReal}
 $savedStopRun = ${function:Stop-Run}
 function Stop-Run { param($Message, $Stage) $global:Stop = @{ Message = $Message; Stage = $Stage }; throw 'STOPPED' }
 Reset-Run; $script:SshDirOpen = ''; $script:LogWarned = $false; $global:Stop = $null
@@ -840,6 +845,13 @@ $helpText = (Show-Help 6>&1 | Out-String)
 $iLinks = $helpText.IndexOf('dir C:\ProgramData\ssh /AL /S'); $iTake = $helpText.IndexOf('takeown /F C:\ProgramData\ssh /A /R')
 $iGrant = $helpText.IndexOf('icacls C:\ProgramData\ssh /inheritance:r'); $iReset = $helpText.IndexOf('icacls C:\ProgramData\ssh\* /reset /T /C')
 Check 'help: the repair lists and removes links first, then takeown, the folder''s permissions, the files reset' ($iLinks -gt 0 -and $iTake -gt $iLinks -and $iGrant -gt $iTake -and $iReset -gt $iGrant -and $helpText -notmatch '/D Y') "links=$iLinks takeown=$iTake grant=$iGrant reset=$iReset"
+# From the correctness evaluation of the owner-decision build: /grant changes only the accounts it
+# names, so an entry the other account gave itself on the folder stays, and /reset /T would then
+# give it to every file. The repair lists the folder's entries and removes every other account
+# after the folder's command and before the reset.
+$mList = [regex]::Match($helpText, '(?m)^\s*icacls C:\\ProgramData\\ssh\s*$'); $iList = -1; if ($mList.Success) { $iList = $mList.Index }
+$iRemove = $helpText.IndexOf('icacls C:\ProgramData\ssh /remove "<account>"')
+Check 'help: the folder''s entries listed and every other account removed after the folder''s permissions are set and before the files are reset' ($iGrant -gt 0 -and $iList -gt $iGrant -and $iRemove -gt $iList -and $iReset -gt $iRemove -and ($helpText -replace '\s+', ' ') -match 'Remove each other account it lists') "grant=$iGrant list=$iList remove=$iRemove reset=$iReset"
 $helpFlat = $helpText -replace '\s+', ' '
 Check 'help: why the run stops at such a folder (an account that can write there can add its key or turn password sign-in on)' ($helpFlat -match 'can add its own key there, or turn password sign-in back on' -and $helpFlat -match 'older OpenSSH install' -and $helpFlat -match 'made by hand with mkdir' -and $helpFlat -match 'copied or restored from another computer')
 $script:SshDirOpen = ''; $script:LogWarned = $false
@@ -907,7 +919,7 @@ $script:SshDir = $savedSshDir
 # account made after the check that follows the install step (a stand-in for Get-Acl reads its
 # owner): the run stops before the key file is limited, before sshd_config is rewritten, and
 # before sshd is started.
-$global:Limited = New-Object System.Collections.Generic.List[string]
+$global:Limited = New-Object System.Collections.Generic.List[string]; $global:FakeStartMode = 'Auto'
 function Invoke-InOpenFolder { param([scriptblock]$Step)
     $global:Stop = $null; $global:Limited.Clear()
     $global:FakeAcl = New-FakeAcl $u1 (@((Rule $u1 $F)) + $fromProgramData)
@@ -917,8 +929,9 @@ function Invoke-InOpenFolder { param([scriptblock]$Step)
         function Initialize-SshFolder { param([switch]$NoStop) Initialize-SshFolderReal -NoStop:$NoStop }
         function Set-AdminOnlyAcl { param($Path) $global:Limited.Add($Path); return $null }
         function Get-AclProblem { param($Path) return 'owned by another account' }
-        function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) [pscustomobject]@{ StartMode = 'Auto'; PathName = 'C:\Windows\System32\OpenSSH\sshd.exe' } }
+        function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) [pscustomobject]@{ StartMode = $global:FakeStartMode; PathName = 'C:\Windows\System32\OpenSSH\sshd.exe' } }
         function Get-Service { param($Name, $ErrorAction) [pscustomobject]@{ Name = 'sshd'; Status = 'Stopped' } }
+        function Set-Service { param($Name, $StartupType, $Confirm) $global:Limited.Add('startup type ' + $StartupType) }
         function Start-SshdOnce { $global:Limited.Add('sshd started'); return $true }
         $stopped = $false
         try { & $Step *> $null } catch { if ("$_" -eq 'STOPPED') { $stopped = $true } else { throw } }
@@ -936,6 +949,14 @@ Check 'an sshd_config another account put in a folder it made after the check: t
 Reset-Run
 $stopped = Invoke-InOpenFolder { Start-SshService }
 Check 'sshd not started with a folder another account made after the check' ($stopped -and $global:Limited.Count -eq 0 -and $global:Stop.Stage -eq 'folder') ("stopped=$stopped " + ($global:Limited -join ','))
+# From the correctness evaluation of the owner-decision build: with the folder declined at
+# -Confirm and then made by another account, sshd was set to start with Windows before the check
+# that stops the run, so it would read that folder at the next boot. The folder is now checked,
+# read only, before the startup type is changed.
+Reset-Run; $global:FakeStartMode = 'Manual'
+$stopped = Invoke-InOpenFolder { Start-SshService }
+Check 'sshd not set to start automatically with a folder another account made after the check' ($stopped -and $global:Limited.Count -eq 0 -and $global:Stop.Stage -eq 'folder' -and [string]$global:Stop.Message -match 'sshd was not set to start automatically\.$') ("stopped=$stopped " + ($global:Limited -join ',') + ' | ' + [string]$global:Stop.Message)
+$global:FakeStartMode = 'Auto'
 Remove-Item -LiteralPath $script:ConfigFile -Force; Reset-Run; $global:Stop = $null; $script:SshDirOpen = ''
 
 try { Remove-Item -LiteralPath $work -Recurse -Force } catch { "note: could not remove $work" }
