@@ -763,7 +763,7 @@ Check 'Assert-SshFolder, folder as sshd makes it: carries on' ($null -eq $global
 $global:FakeAcl = New-FakeAcl $u1 (@((Rule $u1 $F)) + $fromProgramData)
 try { Assert-SshFolder 'precheck' 'Nothing was changed.' } catch { if ("$_" -ne 'STOPPED') { throw } }
 $msg = [string]$global:Stop.Message
-Check 'Assert-SshFolder, folder made by a standard user: the run stops, saying why and what to do' ($global:Stop.Stage -eq 'precheck' -and $msg.StartsWith($script:SshDir + ' is not safe to use: owned by ' + $u1) -and $msg -match 'administrators_authorized_keys' -and $msg -match 'add its own key or turn password sign-in back on' -and $msg -match 'remove the links in it first, check every file in it' -and $msg -match '-Help \(NOTES\)' -and $msg.EndsWith('Nothing was changed.')) $msg
+Check 'Assert-SshFolder, folder made by a standard user: the run stops, saying why and what to do' ($global:Stop.Stage -eq 'precheck' -and $msg.StartsWith($script:SshDir + ' is not safe to use: owned by ' + $u1) -and $msg -match 'administrators_authorized_keys' -and $msg -match 'add its own key or turn password sign-in back on' -and $msg -match 'stop sshd; remove the links in the folder' -and $msg -match 'icacls /grant:r' -and $msg -match 'move its sub-folders out; give everything in it to Administrators' -and $msg -match '-Help \(NOTES\)' -and $msg.EndsWith('Nothing was changed.')) $msg
 $defLog = Join-Path (Join-Path $script:SshDir 'logs') 'Install-OpenSSHServer-errors.log'
 $out = (Test-LogReady $defLog $true 6>&1 | Out-String)
 Check 'no default log is written into a folder that is not safe to use, and the run says so once' ($out -match 'False' -and $out -match 'No log is written in' -and -not (Test-Path -LiteralPath (Join-Path $script:SshDir 'logs')) -and ((Test-LogReady $defLog $true 6>&1 | Out-String) -notmatch 'No log is written')) $out
@@ -838,20 +838,34 @@ Check 'default log with no folder yet: the folder made as sshd makes it, then it
 Set-Item -Path function:Initialize-SshFolder -Value $savedInit; Set-Item -Path function:Invoke-Native -Value $savedNative
 if ($savedNewItem) { Set-Item -Path function:New-Item -Value $savedNewItem }
 $script:IsAdmin = $savedIsAdmin; $script:SshDir = $real
-# -Help (NOTES, Folder): the repair removes the links in the folder before takeown /R and
-# icacls /T could follow one, resets the files in it as well as the folder, needs no answer
-# letter of one Windows language (/D Y), and says why the run stops
+# -Help (NOTES, Folder): the repair stops sshd and removes the links in the folder, then takes
+# the folder itself (takeown without /R, its permissions, every other account removed), so that
+# no other account can add anything to it, before it lists the links again and moves the
+# sub-folders out; only then do takeown /R and icacls /T go through what is in it, so that they
+# cannot follow a link put back meanwhile (correctness evaluation, owner decision, round 2). The
+# host keys are deleted after the reset, and the script run last. No answer letter of one
+# Windows language (/D Y).
 $helpText = (Show-Help 6>&1 | Out-String)
-$iLinks = $helpText.IndexOf('dir C:\ProgramData\ssh /AL /S'); $iTake = $helpText.IndexOf('takeown /F C:\ProgramData\ssh /A /R')
-$iGrant = $helpText.IndexOf('icacls C:\ProgramData\ssh /inheritance:r'); $iReset = $helpText.IndexOf('icacls C:\ProgramData\ssh\* /reset /T /C')
-Check 'help: the repair lists and removes links first, then takeown, the folder''s permissions, the files reset' ($iLinks -gt 0 -and $iTake -gt $iLinks -and $iGrant -gt $iTake -and $iReset -gt $iGrant -and $helpText -notmatch '/D Y') "links=$iLinks takeown=$iTake grant=$iGrant reset=$iReset"
+$iStop = $helpText.IndexOf('net stop sshd')
+$iLinks = $helpText.IndexOf('dir C:\ProgramData\ssh /AL /S'); $iLinks2 = -1; if ($iLinks -ge 0) { $iLinks2 = $helpText.IndexOf('dir C:\ProgramData\ssh /AL /S', $iLinks + 1) }
+$mTop = [regex]::Match($helpText, '(?m)^\s*takeown /F C:\\ProgramData\\ssh /A[ \t]*$'); $iTakeTop = -1; if ($mTop.Success) { $iTakeTop = $mTop.Index }
+$iGrant = $helpText.IndexOf('icacls C:\ProgramData\ssh /inheritance:r'); $iSub = $helpText.IndexOf('move C:\ProgramData\ssh\logs ')
+$iTake = $helpText.IndexOf('takeown /F C:\ProgramData\ssh /A /R'); $iReset = $helpText.IndexOf('icacls C:\ProgramData\ssh\* /reset /T /C')
+$iHostKeys = $helpText.IndexOf('del C:\ProgramData\ssh\ssh_host_*'); $iRunAgain = $helpText.IndexOf('Run this script again at once')
+Check 'help: the repair stops sshd, removes the links, takes the folder itself before it lists the links again and moves the sub-folders out, then takeown /R, the reset, the host keys, the run' ($iStop -gt 0 -and $iLinks -gt $iStop -and $iTakeTop -gt $iLinks -and $iGrant -gt $iTakeTop -and $iLinks2 -gt $iGrant -and $iSub -gt $iLinks2 -and $iTake -gt $iSub -and $iReset -gt $iTake -and $iHostKeys -gt $iReset -and $iRunAgain -gt $iHostKeys -and $helpText -notmatch '/D Y') "stop=$iStop links=$iLinks top=$iTakeTop grant=$iGrant links2=$iLinks2 sub=$iSub takeown=$iTake reset=$iReset hostkeys=$iHostKeys run=$iRunAgain"
 # From the correctness evaluation of the owner-decision build: /grant changes only the accounts it
 # names, so an entry the other account gave itself on the folder stays, and /reset /T would then
 # give it to every file. The repair lists the folder's entries and removes every other account
-# after the folder's command and before the reset.
+# after the folder's command, before the links are listed again and the files reset.
 $mList = [regex]::Match($helpText, '(?m)^\s*icacls C:\\ProgramData\\ssh\s*$'); $iList = -1; if ($mList.Success) { $iList = $mList.Index }
 $iRemove = $helpText.IndexOf('icacls C:\ProgramData\ssh /remove "<account>"')
-Check 'help: the folder''s entries listed and every other account removed after the folder''s permissions are set and before the files are reset' ($iGrant -gt 0 -and $iList -gt $iGrant -and $iRemove -gt $iList -and $iReset -gt $iRemove -and ($helpText -replace '\s+', ' ') -match 'Remove each other account it lists') "grant=$iGrant list=$iList remove=$iRemove reset=$iReset"
+Check 'help: the folder''s entries listed and every other account removed after the folder''s permissions are set and before the links are listed again and the files reset' ($iGrant -gt 0 -and $iList -gt $iGrant -and $iRemove -gt $iList -and $iLinks2 -gt $iRemove -and $iReset -gt $iRemove -and ($helpText -replace '\s+', ' ') -match 'Remove each other account it lists') "grant=$iGrant list=$iList remove=$iRemove links2=$iLinks2 reset=$iReset"
+# From round 2 of that evaluation: /grant adds to what an account already has, so the account the
+# run named, which owns the folder, could give Authenticated Users full control first, keep it
+# through the folder's command, and the reset would give it to every file. /grant:r replaces it.
+$mGrantR = [regex]::Match($helpText, 'icacls C:\\ProgramData\\ssh /inheritance:r /grant:r "\*S-1-5-18:\(OI\)\(CI\)F" \^\s+"\*S-1-5-32-544:\(OI\)\(CI\)F" "\*S-1-5-11:\(OI\)\(CI\)RX"')
+$plainGrant = @(($helpText -split "`n") | Where-Object { $_ -match '^\s*(icacls|")' -and $_ -match '/grant(?!:r)' })
+Check 'help: the folder''s permissions set with /grant:r, replacing what SYSTEM, Administrators and Authenticated Users had, and no command with a plain /grant' ($mGrantR.Success -and $plainGrant.Count -eq 0) ("grant:r=" + $mGrantR.Success + ' plain=' + ($plainGrant -join ' | '))
 $helpFlat = $helpText -replace '\s+', ' '
 Check 'help: why the run stops at such a folder (an account that can write there can add its key or turn password sign-in on)' ($helpFlat -match 'can add its own key there, or turn password sign-in back on' -and $helpFlat -match 'older OpenSSH install' -and $helpFlat -match 'made by hand with mkdir' -and $helpFlat -match 'copied or restored from another computer')
 $script:SshDirOpen = ''; $script:LogWarned = $false
@@ -955,7 +969,7 @@ Check 'sshd not started with a folder another account made after the check' ($st
 # read only, before the startup type is changed.
 Reset-Run; $global:FakeStartMode = 'Manual'
 $stopped = Invoke-InOpenFolder { Start-SshService }
-Check 'sshd not set to start automatically with a folder another account made after the check' ($stopped -and $global:Limited.Count -eq 0 -and $global:Stop.Stage -eq 'folder' -and [string]$global:Stop.Message -match 'sshd was not set to start automatically\.$') ("stopped=$stopped " + ($global:Limited -join ',') + ' | ' + [string]$global:Stop.Message)
+Check 'sshd not set to start automatically with a folder another account made after the check' ($stopped -and $global:Limited.Count -eq 0 -and $global:Stop.Stage -eq 'folder' -and [string]$global:Stop.Message -match 'sshd''s startup type was not changed\.$') ("stopped=$stopped " + ($global:Limited -join ',') + ' | ' + [string]$global:Stop.Message)
 $global:FakeStartMode = 'Auto'
 Remove-Item -LiteralPath $script:ConfigFile -Force; Reset-Run; $global:Stop = $null; $script:SshDirOpen = ''
 
