@@ -6,7 +6,7 @@ Needs:  python-docx  (pip install python-docx)
 Then:   soffice --headless --convert-to pdf --outdir docs docs/Getting-Started.docx
 
 The Markdown file is the source. It may use: # ## ### headings, paragraphs,
-- bullets, 1. numbered steps, ``` code blocks, | tables |, > call-outs, and
+- bullets, - [ ] tick boxes, 1. numbered steps, ``` code blocks, | tables |, > call-outs, and
 `code` / **bold** inside text, and bare https:// addresses, which become
 links. Nothing else is understood.
 """
@@ -208,6 +208,42 @@ def add_bullet(doc, text):
     return p
 
 
+BOX_FONT = 'MS Gothic'       # the font Word itself uses for check box content controls
+
+
+def add_check(doc, ticked, text):
+    # A tick box Word can tick (a check box content control), then the text, with a hanging
+    # indent like a numbered step. In the PDF it prints as an empty box to tick by hand.
+    p = doc.add_paragraph()
+    pf = p.paragraph_format
+    pf.left_indent = Inches(0.3)
+    pf.first_line_indent = Inches(-0.3)
+    pf.tab_stops.add_tab_stop(Inches(0.3))
+    sdt = OxmlElement('w:sdt')
+    sdt_pr = OxmlElement('w:sdtPr')
+    box = OxmlElement('w14:checkbox')
+    checked = OxmlElement('w14:checked')
+    checked.set(qn('w14:val'), '1' if ticked else '0')
+    box.append(checked)
+    for tag, glyph in (('w14:checkedState', '2612'), ('w14:uncheckedState', '2610')):
+        state = OxmlElement(tag)
+        state.set(qn('w14:val'), glyph)
+        state.set(qn('w14:font'), BOX_FONT)
+        box.append(state)
+    sdt_pr.append(box)
+    sdt.append(sdt_pr)
+    content = OxmlElement('w:sdtContent')
+    run = p.add_run('\u2612' if ticked else '\u2610')
+    set_font(run, BOX_FONT, 12, False, NAVY)
+    content.append(run._r)
+    sdt.append(content)
+    p._p.append(sdt)
+    set_font(p.add_run('\t'), BODY_FONT, 11)
+    add_inline(p, text)
+    spacing(p, after=3, keep_lines=True)
+    return p
+
+
 def add_step(doc, number, text):
     p = doc.add_paragraph()
     pf = p.paragraph_format
@@ -373,6 +409,11 @@ def parse(md):
             yield ('step', (m.group(1), m.group(2)))
             i += 1
             continue
+        m = re.match(r'^- \[([ xX])\] (.*)$', line)
+        if m:
+            yield ('check', (m.group(1) != ' ', m.group(2)))
+            i += 1
+            continue
         if line.startswith('- '):
             yield ('bullet', line[2:])
             i += 1
@@ -452,6 +493,8 @@ def build():
             add_paragraph(doc, data)
         elif kind == 'bullet':
             add_bullet(doc, data)
+        elif kind == 'check':
+            add_check(doc, data[0], data[1])
         elif kind == 'step':
             add_step(doc, data[0], data[1])
         elif kind == 'callout':

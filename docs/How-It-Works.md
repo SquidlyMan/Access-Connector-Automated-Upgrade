@@ -14,7 +14,7 @@ The split exists because the connector side must work with what Windows Server a
 
 ### On the admin machine
 
-1. The fleet file is chosen and read. Tenants and connectors are filtered by `-Tenant` and `-Connector`. A `-Tenant` name that is not in the fleet file, or a `-Connector` host that is not in it or is in a group `-Tenant` leaves out, stops the run here. A connector listed more than once among the selected entries stops the run here, before any connector is contacted (since 1.5.3; `-Mode Verify`, which only reads, notes it instead).
+1. The fleet file is chosen and read. Tenants and connectors are filtered by `-Tenant` and `-Connector`. A `-Tenant` name that is not in the fleet file, or a `-Connector` host that is not in it or is in a group `-Tenant` leaves out, stops the run here. A connector listed more than once among the selected entries stops the run here, before any connector is contacted (since 1.5.3; `-Mode Verify` notes it instead: it changes no connector setting, though it makes its staging folder if it is missing, locks it and copies the helper there).
 2. Every file the run needs is checked under the staging folder. A missing file stops the run before any connector is contacted.
 3. The plan is printed: fleet file, order, installer, and each connector. With `-AllowPasswordsInEventLog` (1.5.3) the plan says that a connector whose event log would keep the passwords is not refused.
 4. Over SSH (an upgrade or dry run, and the two repair modes), the tool signs in to every selected connector with a trivial Windows PowerShell command. If one fails, the run stops here with exit code 1, naming SSH's own reason for each, with a hint when the reason suggests one, before anything is asked or changed.

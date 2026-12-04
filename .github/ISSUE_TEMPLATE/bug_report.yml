@@ -1,0 +1,130 @@
+name: Bug report
+description: Something in the tool, its set-up scripts or its documents does not work as described.
+title: "Bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Never paste an `es-config.json` or any of its contents, a PFX file, a private key, a password, or an `Adding AW... property` line of a vendor installer log (`AccessConnector_MSI_*.log`): those lines can hold encoded passwords. Replace host, tenant, domain and account names with `connector1.example.local`, `TENANT1` and `EXAMPLE\svc-access`.
+
+        - A security vulnerability: report it privately instead, as the [security policy](https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/blob/main/SECURITY.md) says.
+        - A connector that is broken: the connector is Omnissa's to support (see [NOTICE](https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/blob/main/NOTICE.md)).
+        - Before you file: the [Validation Record](https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/blob/main/docs/Validation-Record.md) says which paths are proven, and [Troubleshooting](https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/blob/main/docs/Troubleshooting.md) explains many messages.
+  - type: input
+    id: tool-version
+    attributes:
+      label: Tool version
+      description: "The version `-Help` shows, such as 1.5.4. For a script in `Prerequisites`, that script's own version."
+      placeholder: "1.5.4"
+    validations:
+      required: true
+  - type: input
+    id: connector-version
+    attributes:
+      label: Connector version
+      description: "The version on the connector before the run, and the installer's version. Type n/a when no connector is involved."
+      placeholder: "26.05.0.0, installer 26.10.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      description: "The `-Mode` of the run, or what else you ran."
+      options:
+        - "SSH (the default: upgrade or clean install)"
+        - "WinRM"
+        - "Stage"
+        - "Verify"
+        - "Discover"
+        - "RepairKeytab"
+        - "RepairCertificate"
+        - "-ImportFleet"
+        - "Install-AccessConnector.ps1 run by hand"
+        - "A script in Prerequisites"
+        - "The documents only"
+    validations:
+      required: true
+  - type: dropdown
+    id: dry-run
+    attributes:
+      label: Dry run
+      description: "Was the run given `-DryRun`?"
+      options:
+        - "No"
+        - "Yes"
+        - "n/a"
+    validations:
+      required: false
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      description: How the tool reached the connector.
+      options:
+        - "SSH"
+        - "WinRM (PowerShell remoting)"
+        - "Neither: run on the connector itself, or no connector involved"
+    validations:
+      required: true
+  - type: dropdown
+    id: admin-os
+    attributes:
+      label: Admin machine
+      description: "The operating system the tool ran on. Give its PowerShell version (`pwsh --version`) below."
+      options:
+        - "Windows"
+        - "macOS"
+        - "Linux"
+        - "No admin machine: run on the connector itself"
+    validations:
+      required: true
+  - type: dropdown
+    id: kerberos
+    attributes:
+      label: Kerberos Auth
+      description: Does the connector run, or is it to run, the Kerberos Auth service?
+      options:
+        - "Yes"
+        - "No"
+        - "n/a"
+    validations:
+      required: false
+  - type: input
+    id: pwsh-version
+    attributes:
+      label: PowerShell version on the admin machine
+      placeholder: "7.5.4"
+    validations:
+      required: false
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+      description: "Say which step it stopped at, and the status the summary showed (such as `Failed`, `Blocked` or `DryRunFailed`)."
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command line
+      description: "The command you ran, names replaced. The tool never takes a password on its command line; do not add one."
+      render: powershell
+    validations:
+      required: false
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: "The lines that show the problem, from the screen or from the tool's logs (`connector-upgrade-errors.log`, the wrapper's `AccessConnector_Audit_*.log`). Names replaced; nothing secret (see the top of this page)."
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Nothing secret in this issue
+      options:
+        - label: "I have pasted no es-config.json content, no PFX file or private key, no password and no \"Adding AW... property\" line of an installer log, and I have replaced host, tenant, domain and account names."
+          required: true

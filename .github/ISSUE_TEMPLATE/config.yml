@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/security/policy
+    about: "Report it privately (Security tab, Report a vulnerability), never in a public issue."
+  - name: A connector that is broken (Omnissa support)
+    url: https://www.omnissa.com/
+    about: "The Access Connector itself is Omnissa's to support: contact Omnissa support with the installer version and the cleaned logs. Do not ask Omnissa support about this tool."

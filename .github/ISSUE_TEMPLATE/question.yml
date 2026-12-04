@@ -1,0 +1,31 @@
+name: Question
+description: Ask how to use the tool, or whether it fits your set-up.
+title: "Question: "
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Never paste an `es-config.json` or any of its contents, a PFX file, a private key, a password, or an `Adding AW... property` line of a vendor installer log (`AccessConnector_MSI_*.log`). Replace host, tenant, domain and account names with `connector1.example.local`, `TENANT1` and `EXAMPLE\svc-access`.
+
+        [Getting Started](https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/blob/main/docs/Getting-Started.md) has worked use cases for many set-ups, and the [Validation Record](https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/blob/main/docs/Validation-Record.md) says which paths are proven. A question about the Access Connector itself, rather than this tool, is for Omnissa support.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Your set-up
+      description: "As far as it matters: tool version, connector version, services, Kerberos Auth or not, admin machine (Windows, macOS or Linux), SSH or WinRM. Names replaced."
+    validations:
+      required: false
+  - type: checkboxes
+    id: no-secrets
+    attributes:
+      label: Nothing secret in this issue
+      options:
+        - label: "I have pasted no es-config.json content, no PFX file or private key, no password and no \"Adding AW... property\" line of an installer log, and I have replaced host, tenant, domain and account names."
+          required: true

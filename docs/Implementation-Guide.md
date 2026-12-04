@@ -35,10 +35,10 @@ Before pointing the fleet file at a new installer, read Omnissa's release notes 
 
 - which Access service versions it works with (a connector can be too new for an on-premises Access appliance);
 - which versions it can be upgraded from;
-- whether a new `es-config.json` must be generated for the upgrade;
+- whether a new `es-config.json` must be generated for the upgrade (Omnissa's release notes for 26.05 say so; Getting Started, quick start, "What to have ready", says where to make one);
 - which custom settings have to be supplied again.
 
-The tool installs what you give it. It does not check compatibility with the Access service.
+The tool installs what you give it. It does not check compatibility with the Access service, or Omnissa's supported upgrade path: given an older connector, it runs the new installer as an upgrade whatever the gap. When your connectors' version is not among those the new version can be upgraded from, upgrade through one that is, one run per step (Getting Started, 14.18). Omnissa's 24.12 upgrade guide says that Access does not support mixing versions of the User Auth service: upgrade every User Auth connector of a tenant in the same change window.
 
 ### Settings the tool carries
 

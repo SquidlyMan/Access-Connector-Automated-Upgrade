@@ -4,6 +4,10 @@
     validation and an audit trail.
 
 .DESCRIPTION
+    UNSUPPORTED: NOT an Omnissa product or offering, and not covered by any
+    Omnissa support. Provided "AS IS", WITHOUT WARRANTY OF ANY KIND; use it at
+    your own risk. The full disclaimer is at the top of -Help.
+
     Builds and runs the Access Connector silent install command with a single
     parameterized call. Supply everything up front via switches for unattended
     runs, or omit the passwords and get secure prompts. Secrets are held as
@@ -79,7 +83,8 @@
     install is an error. After an UPGRADE it is expected: the installer does not
     carry a PFX through an upgrade and serves a certificate of its own, so it is
     reported as a warning; put the PFX back with the fleet tool's
-    -Mode RepairCertificate (its upgrades do this by themselves).
+    -Mode RepairCertificate (its upgrades do this by themselves, with the
+    same routine; not yet proven inside a real upgrade).
     Suppress the whole step with -SkipKeytab.
 
     Conditional by design:
@@ -333,36 +338,95 @@ param(
     [switch]$DryRun
 )
 
+# --- launch notice and disclaimer ----------------------------------------
+# The same notice and disclaimer as the fleet scripts: the notice at the top of every run, the
+# full disclaimer in red at the top of -Help. Colour only on a console that shows it; plain text
+# when the output is redirected (over SSH, in a task's console log) or NO_COLOR is set. Both go
+# to the host with Write-Host only, never to the audit log, which the fleet helper reads back.
+
+$script:UiWidth = 78
+function Initialize-UiStyle {
+    $useColor = $true
+    if ($env:NO_COLOR) { $useColor = $false }
+    try { if ([Console]::IsOutputRedirected) { $useColor = $false } } catch { }
+    try { if (-not $Host.UI.SupportsVirtualTerminal) { $useColor = $false } } catch { }
+    if ($env:OMNISSA_UI_COLOR) { $useColor = $true }
+    $e = [char]27
+    $script:ui = @{}
+    $keys = 'Reset','Legal','Rule','Warn','Notice'
+    if ($useColor) {
+        # Legal = bold white on red (the disclaimer's title); Warn = bold red (the disclaimer);
+        # Notice = bold yellow (the UNSUPPORTED notice)
+        $script:ui = @{ Reset="$e[0m"; Legal="$e[1;97;41m"; Rule="$e[38;5;240m"; Warn="$e[1;91m"; Notice="$e[1;93m" }
+    } else { foreach ($k in $keys) { $script:ui[$k] = '' } }
+}
+function Get-WrappedLines {
+    param([string]$Text, [int]$Width = 78, [string]$Indent = '')
+    $out = New-Object System.Collections.Generic.List[string]; $cur = ''
+    foreach ($w in ($Text -split '\s+' | Where-Object { $_ })) {
+        if ($cur) { $cand = "$cur $w" } else { $cand = "$Indent$w" }
+        if ($cand.Length -le $Width) { $cur = $cand }
+        else { if ($cur) { $out.Add($cur) }; $cur = "$Indent$w" }
+    }
+    if ($cur) { $out.Add($cur) }
+    return $out
+}
+function Write-UiRule { Write-Host ($script:ui.Rule + ('-' * $script:UiWidth) + $script:ui.Reset) }
+function Write-UiSection { param([string]$Text)
+    Write-Host ''
+    Write-Host ($script:ui.Legal + ' ' + $Text + ' ' + $script:ui.Reset); Write-UiRule }
+function Write-UiWarn { param([string]$T, [string]$I = '  ')
+    foreach ($l in (Get-WrappedLines -Text $T -Width $script:UiWidth -Indent $I)) { Write-Host ($script:ui.Warn + $l + $script:ui.Reset) } }
+function Show-LaunchNotice {
+    Write-Host ''
+    Write-Host ($script:ui.Notice + '  UNSUPPORTED - provided "AS IS", NO WARRANTY. Use at your own risk. Neither' + $script:ui.Reset)
+    Write-Host ($script:ui.Notice + '  Omnissa nor the author is liable for any damages. Full text: -Help' + $script:ui.Reset)
+    Write-Host ''
+}
+function Show-Disclaimer {
+    Write-UiSection 'LEGAL DISCLAIMER - UNSUPPORTED, USE AT YOUR OWN RISK'
+    Write-UiWarn 'This script is an UNSUPPORTED utility. It is NOT an Omnissa product or offering, and it is not covered by any Omnissa support, maintenance, or service-level agreement.'
+    Write-UiWarn 'It is provided "AS IS" and "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, express or implied, including but not limited to the implied warranties of merchantability, fitness for a particular purpose, title, and non-infringement.'
+    Write-UiWarn 'YOU USE IT ENTIRELY AT YOUR OWN RISK. You are solely responsible for validating its behaviour, for safeguarding the credentials you supply to it, and for any effect it has on your environment or data.'
+    Write-UiWarn 'TO THE MAXIMUM EXTENT PERMITTED BY LAW, NEITHER OMNISSA NOR THE AUTHOR SHALL BE LIABLE FOR ANY CLAIM, LOSS, OR DAMAGES WHATSOEVER - direct, indirect, incidental, special, exemplary, or consequential (including loss of data, revenue, or profits) - arising from or in connection with the use of, or inability to use, this script.'
+    Write-UiWarn 'Use of the Omnissa products is governed by your agreement with Omnissa; customers assume all responsibility for automated changes to them.'
+}
+
 # --- usage ---------------------------------------------------------------
 
 function Show-Usage {
+    Write-Host 'Install-AccessConnector.ps1  -  Omnissa Access Connector silent install'
+    Show-Disclaimer
 @"
 
-Install-AccessConnector.ps1  -  Omnissa Access Connector silent install
-
 USAGE
-  .\Install-AccessConnector.ps1 -InstallerPath <exe> -ConfigFilePath <json> -Services <list> [options]
+  .\Install-AccessConnector.ps1 -InstallerPath <exe> -ConfigFilePath <json>
+      -Services <list> [options]
   .\Install-AccessConnector.ps1 -Help
   .\Install-AccessConnector.ps1 ... -DryRun
 
 REQUIRED
-  -InstallerPath <path>     Full path/UNC to the versioned installer .exe (pick the build here)
+  -InstallerPath <path>     Full path/UNC to the versioned installer .exe
+                              (pick the build here)
   -ConfigFilePath <path>    Path to es-config.json from the Access console
   -Services <list>          Comma-separated, any of:
                               DirectorySyncService, UserAuthService,
                               KerberosAuthService, VirtualAppService
 
 PASSWORDS (SecureString - leave off to be prompted, input is masked)
-  -ConfigFilePassword       es-config.json password
-                              allowed: A-Z a-z 0-9  @ ! , # `$ { } ( ) _ + . < > ? *
+  -ConfigFilePassword       es-config.json password; allowed characters:
+                              A-Z a-z 0-9  @ ! , # `$ { } ( ) _ + . < > ? *
   -SslCertPassword          Kerberos SSL PFX password (only with -SslCertPath)
-  -ServiceAccountPassword   Domain account password (only with -ServiceAccount)
-                              allowed: A-Z a-z 0-9  ! ( & % @ / = ? * , . #
+  -ServiceAccountPassword   Domain account password (only with
+                              -ServiceAccount); allowed characters:
+                              A-Z a-z 0-9  ! ( & % @ / = ? * , . #
   -ProxyPassword            Proxy password (only with -ProxyUser)
 
 CERTIFICATES
-  -TrustStoreCertsPath <folder>  Folder of CA certs (PEM/CER) - loads ALL of them; no identity PFX here
-  -SslCertPath <path.pfx>        Kerberos Auth identity cert, PFX (Kerberos only)
+  -TrustStoreCertsPath <folder>  Folder of CA certs (PEM/CER) - loads ALL
+                                   of them; no identity PFX here
+  -SslCertPath <path.pfx>        Kerberos Auth identity cert, PFX
+                                   (Kerberos only)
 
 SERVICE ACCOUNT (Kerberos Auth / Virtual App)
   -ServiceAccount DOMAIN\user    Domain account to run those services
@@ -378,25 +442,31 @@ OPTIONS
   -ProxyUser <name>         switches proxy to authenticated (Basic)
   -NonProxyHosts host1|host2
   -SyslogHost host:port[,host:port]
-  -InstallerVersion <ver>   override the installer version for the version gate
-  -ForceReinstall           same version: uninstall + fresh install (reapply certs/creds)
-  -ExtraMsiProperties <str> extra MSI props appended verbatim (e.g. "AWUPLOADCERT=1")
+  -InstallerVersion <ver>   override the installer version for the
+                              version gate
+  -ForceReinstall           same version: uninstall + fresh install
+                              (reapply certs/creds)
+  -ExtraMsiProperties <str> extra MSI props appended verbatim
+                              (e.g. "AWUPLOADCERT=1")
   -SkipKeytab               skip post-install Kerberos verification (keytab +
                               setup-log + served-cert checks and remediation)
   -LogPath <folder>         FOLDER for the audit log + MSI verbose log
                               (default: working folder; created if missing)
-  -ShowInstallerUI          show the basic MSI progress UI (/qb) instead of silent (/qn)
-  -ValidateServiceAccount   live AD bind to verify the service account password
-                              (real auth attempt - wrong password can lock the account)
-  -DryRun                   run pre-flight, write audit log, print command, exit
-                              (always runs pre-flight; notes when a real run
-                              would skip or refuse this connector)
+  -ShowInstallerUI          show the basic MSI progress UI (/qb) instead of
+                              silent (/qn)
+  -ValidateServiceAccount   live AD bind to verify the service account
+                              password (real auth attempt - wrong password
+                              can lock the account)
+  -DryRun                   run pre-flight, write audit log, print command,
+                              exit (always runs pre-flight; notes when a
+                              real run would skip or refuse this connector)
   -Help                     this summary
 
 VERSION HANDLING (installed vs installer)
   older installed  -> upgrade
-  same version     -> skip (no-op); -ForceReinstall does uninstall + fresh install
-                      (a -DryRun still runs pre-flight and notes the skip)
+  same version     -> skip (no-op); -ForceReinstall does uninstall + fresh
+                      install (a -DryRun still runs pre-flight and notes
+                      the skip)
   newer installed  -> stop and log (no downgrade)
 
 SERVICES (stopped before install, started after)
@@ -416,7 +486,8 @@ PRE-FLIGHT (runs in -DryRun and real installs)
 
 NOTES
   * Version selection = point -InstallerPath at a different exe.
-  * -ServiceAccount and -SslCertPath apply only when Kerberos Auth or Virtual App is selected.
+  * -ServiceAccount and -SslCertPath apply only when Kerberos Auth or
+    Virtual App is selected.
   * The installer gets the passwords on its command line. Anything that
     records process command lines (event 4688 with command lines, Sysmon,
     endpoint security software) keeps them after the run. Run where nothing
@@ -427,6 +498,10 @@ NOTES
 "@ | Write-Host
 }
 
+# The notice comes first in every run, -Help included (after PowerShell has bound the parameters:
+# a missing required one is asked for, and a path that does not exist refused, before this).
+Initialize-UiStyle
+Show-LaunchNotice
 if ($PSCmdlet.ParameterSetName -eq 'Help') { Show-Usage; return }
 
 # --- audit + console logging ---------------------------------------------

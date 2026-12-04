@@ -4,9 +4,10 @@
     tenant, to the installer version named in the fleet file, with an optional
     Java4Shell patch step (HW-283446) and a health gate.
     Modes: SSH (any OS), WinRM (Windows), Stage (run locally or scheduled),
-    Verify (report only), RepairKeytab, RepairCertificate, Discover (draft a
-    spreadsheet). -ImportFleet turns a spreadsheet into the fleet file. Run
-    with -Help for full usage. Requires PowerShell 7.
+    Verify (report; installs nothing and changes no connector setting),
+    RepairKeytab, RepairCertificate, Discover (draft a spreadsheet).
+    -ImportFleet turns a spreadsheet into the fleet file. Run with -Help for
+    full usage. Requires PowerShell 7.
 #>
 [CmdletBinding()]
 param(
@@ -44,7 +45,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.5.3'
+$script:Version  = '1.5.4'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -253,7 +254,7 @@ function Show-Help {
     Show-Disclaimer
     Write-UiSection 'SYNOPSIS'
     Write-UiText 'Upgrades Omnissa Access Connectors one at a time per tenant, to the version of the installer named in the fleet file, and stops if a connector is not healthy afterwards. When the fleet file names a patch folder (JavaPatchDir) it also applies the Java4Shell patch (HW-283446) after the install.'
-    Write-UiText 'On connectors with the Kerberos Auth service and a PFX, an upgrade ends by putting the PFX certificate back on that service and checking that it is the one served. (The vendor installer does not carry it through an upgrade; it makes a certificate of its own.)'
+    Write-UiText 'On connectors with the Kerberos Auth service and a PFX, an upgrade ends by putting the PFX certificate back on that service and checking that it is the one served: the vendor installer does not carry it through an upgrade and makes a certificate of its own. (Not yet proven inside a real upgrade; -Mode RepairCertificate, which uses the same routine, is.)'
     Write-UiSection 'DESCRIPTION'
     Write-UiText 'Reads a fleet file (.psd1) listing tenants and their connectors. For each connector it copies the installer, the tenant config file, the trust certificates, the Kerberos PFX and the patch to local disk on the connector, then runs Invoke-ConnectorUpgradeLocal.ps1 there. That helper runs Install-AccessConnector.ps1, the vendor patch script and a health check.'
     Write-UiText 'Passwords are asked once per tenant at hidden prompts. In SSH mode they travel inside the SSH session on standard input; they are never placed on a command line by this script, in the fleet file or in a log. (The vendor installer itself receives them on its own command line on the connector and records them, base64-encoded, in its own log; that is an installer limitation. This tool replaces them with asterisks in that log after every install. A connector whose event log would keep them is refused: see NOTES.)'
@@ -271,7 +272,7 @@ function Show-Help {
     Write-UiParam 'SSH (default)' 'Runs from macOS, Linux or Windows using ssh and scp with key sign-in. Connectors without the Kerberos service: the installer runs as the SSH account. Kerberos connectors: it runs on the connector as a one-time scheduled task under a domain admin account you are asked for (see -RunAsCredential), because only a full sign-in can rebuild the keytab.'
     Write-UiParam 'WinRM' 'Runs from Windows over PowerShell remoting with a domain credential per tenant. Kerberos connectors use the same scheduled task with that sign-in, or run directly with -Authentication CredSSP. A sign-in that a connector refuses (a wrong user name or password, say) stops that tenant, and the run unless -ContinueOtherTenants, in a dry run too.'
     Write-UiParam 'Stage' 'Copies everything and writes Run-Upgrade.cmd on each connector. You then sign in to the connector as a domain admin and run it, or schedule it with -Schedule on the helper. No passwords are asked here.'
-    Write-UiParam 'Verify' 'Reports version, services and patch state for each connector over SSH. It copies only the helper script, after the same staging folder step as Stage (which checks and locks the folder, and can refuse it), and changes nothing else.'
+    Write-UiParam 'Verify' 'Reports version, services and patch state for each connector over SSH. It installs nothing and changes no connector setting, but it takes the same staging folder step as Stage first (it makes the folder when it is missing, checks and locks it, and can refuse it), then copies only the helper script into it.'
     Write-UiParam 'RepairKeytab' 'Installs nothing. On each Kerberos connector, over SSH, runs the vendor setupKerberos.ps1 as a one-time scheduled task under a domain admin account, then restarts the Kerberos service. Use it when Verify shows keytab EMPTY. With -DryRun it only tests the sign-in.'
     Write-UiParam 'Discover' 'Changes nothing and copies nothing to the connectors. Over SSH, reads each connector''s version, services, service account, syslog target, ports, proxy, install folder, FIPS mode, tenant and served Kerberos certificate, and writes a draft spreadsheet (CSV) for -ImportFleet. Only allow-listed settings leave the connector; the value of any other line, the secrets included, is never kept or sent. Hosts: -Connector (then -Tenant has no effect), else the fleet file (-Tenant filters).'
     Write-UiParam 'RepairCertificate' 'Installs nothing. On each Kerberos connector that has a PFX in the fleet file, over SSH, puts the PFX certificate on the Kerberos Auth service with the vendor installKerberosAuthService.bat -updateConfiguration, restarts that service and confirms it serves the certificate. Use it when Verify shows a certificate made by the installer: the vendor installer does not carry a PFX certificate through an upgrade. Asks for the PFX password only. With -DryRun it tests the PFX and its password and changes nothing.'
@@ -303,7 +304,7 @@ function Show-Help {
     Write-UiParam '-ErrorLog <path>' 'Error log. File or folder.'
     Write-UiParam '-Help' 'Show this help.'
     Write-UiSection 'EXAMPLES'
-    Write-UiCaption '# Report the current state of every connector (no changes)'
+    Write-UiCaption '# Report the state of every connector (no connector setting changed)'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Mode Verify `'
     Write-UiCmd '    -SshKey ~/.ssh/connector_ed25519'
     Write-Host ''
@@ -2535,7 +2536,7 @@ function Invoke-FleetImport {
     }
     Say ("Fleet file written: $target ({0} group(s), {1} connector(s))." -f $groups.Count, $nConn) 'OK'
     if ($backup) { Say "The previous fleet file is kept as $backup." }
-    Write-UiText 'Next, check it against the connectors (nothing is changed), then rehearse:'
+    Write-UiText 'Next, check it against the connectors (no connector setting is changed), then rehearse:'
     if ($shadow.Count) { Say ("[note] A run without -Fleet or -FleetConfig uses $($shadow[0]) beside this script, not the fleet.psd1 just written. Name the file as below, or rename it.") 'WARN' }
     $fl = if ($FleetConfig -or $shadow.Count) { " -FleetConfig '$target'" } elseif ($Fleet) { " -Fleet $Fleet" } else { '' }
     Write-UiCmd "pwsh ./$($script:Name)$fl -Mode Verify"

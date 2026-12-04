@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start with `-Mode Verify`: it shows what each connector looks like now and changes nothing. Then find the message you got below.
+Start with `-Mode Verify`: it shows what each connector looks like now and changes no connector setting (on each connector it only creates its staging folder if it is missing, locks it, and copies the helper script into it). Then find the message you got below.
 
 Logs to read, in order:
 

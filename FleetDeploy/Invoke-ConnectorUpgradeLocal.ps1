@@ -35,7 +35,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.5.3'
+$script:Version  = '1.5.4'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -135,7 +135,7 @@ function Show-Help {
     Show-Disclaimer
     Write-UiSection 'SYNOPSIS'
     Write-UiText 'Runs on an Access Connector server: upgrades the connector to the staged installer version, applies the Java4Shell patch (HW-283446) when the job asks for it, and checks health.'
-    Write-UiText 'After an upgrade of a connector with the Kerberos Auth service and a PFX, it also puts the PFX certificate back: the vendor installer does not carry it through an upgrade and makes a certificate of its own instead.'
+    Write-UiText 'After an upgrade of a connector with the Kerberos Auth service and a PFX, it also puts the PFX certificate back: the vendor installer does not carry it through an upgrade and makes a certificate of its own instead. (Not yet proven inside a real upgrade; -RepairCertificate, which uses the same routine, is.)'
     Write-UiSection 'DESCRIPTION'
     Write-UiText 'Reads a job file written by Invoke-AccessConnectorUpgrade.ps1, runs Install-AccessConnector.ps1 from the same folder against locally staged files, then runs the vendor Java4shellPatch.bat and confirms the connector services are running with -XX:-UseBASE64Intrinsics active.'
     Write-UiText 'The job file can also carry installer settings from the fleet file (install folder, FIPS mode, service ports, outbound proxy); they are passed to Install-AccessConnector.ps1 unchanged. A connector already installed with a different FIPS setting is refused: FIPS mode cannot be changed after install.'
@@ -147,7 +147,7 @@ function Show-Help {
     Write-UiParam '-Schedule <when>' 'With -Prompt: register a one-time scheduled task for the given local time (yyyy-MM-dd HH:mm) instead of running now. It asks for the account the job runs as (DOMAIN\user; Enter takes the signed-in account) and its Windows password, or takes -RunAsUser (and -RunAsPassword). The task runs under that account with highest privileges, so the account must be an administrator of this server. A job with the Kerberos Auth service needs a domain admin (its keytab step queries and changes Active Directory): a local account is refused, even with -SkipDomainCheck. Task Scheduler keeps that password until the task deletes itself: when the run ends, or 12 hours after that time if it has not run by then. The passwords for the job go to secrets.dat, encrypted for this server, so -Schedule works over SSH with key sign-in as well as at the console. Output: Logs\task-console_<yyyyMMdd_HHmm>.log. Refused, with nothing written: a time that has passed, a time given while an earlier scheduled run is still running, and an account the job cannot use. Before the password is asked, the staging folder (AccessConnectorUpdate only) is checked and locked to Administrators and SYSTEM, as when it was staged; a folder that is or holds a link, in which another account owns anything, or in which any account but Administrators and SYSTEM has an entry of its own, is refused, with no task registered. Not with -RunAsTask.'
     Write-UiParam '-SecretsFile <path>' 'Secrets file written by -Schedule or -RunAsUser. Deleted when read.'
     Write-UiParam '-...Password <s>' 'Four SecureString parameters, -ConfigFilePassword, -SslCertPassword, -ServiceAccountPassword and -ProxyPassword, carry the passwords when another script calls this one (WinRM mode).'
-    Write-UiParam '-VerifyOnly' 'Change nothing; report version, services and patch state.'
+    Write-UiParam '-VerifyOnly' 'Install nothing and change no connector setting; report version, services and patch state. Only this script''s own logs are written. (The orchestrator''s -Mode Verify checks and locks the staging folder before it copies this script there.)'
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when this sign-in cannot query Active Directory. The keytab is then left empty until setupKerberos.ps1 is run by a domain admin. It does not relax the account rule of -Schedule: a job with the Kerberos Auth service is still scheduled under a domain account only.'
     Write-UiParam '-AllowPasswordsInEventLog' 'Go on where this server would keep the passwords in an event log, instead of refusing (see NOTES). A yellow WARN names each such policy, the result and the audit log say the switch was used, and the passwords stay in that log: change them after the run. Off by default; no effect where neither policy is on. The orchestrator''s switch of the same name sets it in the job file.'
     Write-UiParam '-RunAsUser <acct>' 'Do the work in a one-time scheduled task under this account (a domain admin) and show its output here. Used by the SSH and WinRM modes for Kerberos connectors, because only a full sign-in can rebuild the keytab. With -RunAsPassword, or -RunAsTask to read both from standard input after the four secrets. With -Schedule: the account the scheduled job runs as (its password is asked unless -RunAsPassword is given). Before the task is registered, the staging folder (AccessConnectorUpdate only) is checked and locked again, as when it was staged; a refused folder starts nothing.'
