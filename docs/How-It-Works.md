@@ -81,6 +81,7 @@ After each connector:
 - A failed dry run: the same passwords would fail on the tenant's other connectors, so they are not tried.
 - A domain admin account that could not start the task: the other connectors are not tried, so a wrong password is not repeated against Active Directory. Since 1.5.3 with `-Parallel` and `-ParallelTenants` too (next section). With `-ContinueOtherTenants`, run one connector at a time or with `-ParallelTenants`, only that tenant stops, so a `-RunAsCredential` shared by the tenants is tried once in each.
 - A sign-in that a connector refuses over WinRM (a wrong user name or password, an account that is locked out, disabled or has an expired password, or, since 1.5.2, Negotiate's `0x8009030E`, `A specified logon session does not exist`, which it gives for an account that does not exist): that tenant's other connectors are not tried and, unless `-ContinueOtherTenants`, nothing else is started, in a dry run too. It is known before the next connector is started, so with `-Parallel` too the connectors not yet started are left alone. A connector WinRM cannot reach does not stop a dry run.
+- WinRM error `0x80090322` (wrong principal) on a connector of a group with Kerberos Auth (1.5.6): not a refused sign-in, so it does not stop the tenant. The connector's row says that the Kerberos Auth set-up holds the name WinRM signs in with, and to use SSH for that group (Engineering Notes). As for any connector not reached, a real run stops there; a dry run goes on.
 
 ### Several connectors at once: one domain admin sign-in first
 

@@ -25,7 +25,7 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
 $helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Write-Result','Add-TaskPasswordLog')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
@@ -209,7 +209,14 @@ Invoke-TestCase 'WinRM: the refused sign-in message is the one the health gate s
 $i0 = $orchText.IndexOf('# Batches:'); $i1 = $orchText.IndexOf("Write-UiSection 'SUMMARY'")
 $script:RunLoop = $null
 if ($i0 -ge 0 -and $i1 -gt $i0 -and $orchText.IndexOf('# Batches:', $i0 + 1) -lt 0) { $script:RunLoop = [scriptblock]::Create($orchText.Substring($i0, $i1 - $i0)) }
+# the words a Windows admin machine (PowerShell 7.6) gave on 2026-12-09 for WinRM to a connector with
+# Kerberos Auth Service, SEC_E_WRONG_PRINCIPAL (its line break included)
+$script:WrongPrincipalText = "WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred.`n This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified.  If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config."
 $script:WinRMError = { param([string]$HostName, [string]$Kind)
+    if ($Kind -eq 'wrongprincipal') {
+        $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server $HostName failed with the following error message : $script:WrongPrincipalText For more information, see the about_Remote_Troubleshooting Help topic.")
+        $e.ErrorCode = -2144108387
+        return [System.Management.Automation.ErrorRecord]::new($e, '-2144108387,PSSessionStateBroken', [System.Management.Automation.ErrorCategory]::OpenError, $null) }
     $msg = if ($Kind -eq 'refused') { 'Access is denied.' } else { 'WinRM cannot complete the operation. Verify that the specified computer name is valid, that the computer is accessible over the network, and that a firewall exception for the WinRM service is enabled and allows access from this computer.' }
     $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server $HostName failed with the following error message : $msg For more information, see the about_Remote_Troubleshooting Help topic.")
     $e.ErrorCode = $(if ($Kind -eq 'refused') { 5 } else { 53 })
@@ -225,8 +232,9 @@ $script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun
         'ended' { @("[10:00:01] [INFO ] checks on $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Message = 'not started' })))) }
         default { @("[10:00:01] [INFO ] checks on $HostName", '[10:00:02] [INFO ] The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.', "[10:09:00] [OK   ] upgraded $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $ok; Message = '' })))) }
     } }
-function Invoke-RunLoop { param([hashtable]$Fail = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{})
-    # $Fail: host -> 'refused' or 'unreachable', the error New-PSSession gives for it. $Kept: host ->
+function Invoke-RunLoop { param([string]$Services = '', [hashtable]$Fail = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{})
+    # $Services: the groups' Services ('' for none named). $Fail: host -> 'refused', 'unreachable' or
+    # 'wrongprincipal', the error New-PSSession gives for it. $Kept: host ->
     # the event logs its result names (PasswordsInEventLog, -AllowPasswordsInEventLog).
     # $Task: host -> 'started' (default), 'refused' or 'ended', what the helper does there with the
     # domain admin account ($script:HelperLines)
@@ -234,7 +242,7 @@ function Invoke-RunLoop { param([hashtable]$Fail = @{}, [bool]$DryRun = $true, [
     # SSH prompt), 'shared' one for both (-RunAsCredential), 'signin' the WinRM sign-in reused
     if (-not $script:RunLoop) { throw "the start loop was not found in the orchestrator (between '# Batches:' and the summary)" }
     $Mode = $LoopMode; $Authentication = 'Negotiate'; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'; $Reapply = $false
-    $t1 = @{ Name = 'TENANT1' }; $t2 = @{ Name = 'TENANT2' }
+    $t1 = @{ Name = 'TENANT1'; Services = $Services }; $t2 = @{ Name = 'TENANT2'; Services = $Services }
     $plan = [System.Collections.Generic.List[object]]::new()
     foreach ($p in @(@($t1, 'connector1.example.local'), @($t1, 'connector2.example.local'), @($t2, 'connector3.example.local'), @($t2, 'connector4.example.local'))) { $plan.Add([pscustomobject]@{ Tenant = $p[0]; Host = $p[1]; SshUser = 'administrator' }) }
     $planTenants = [System.Collections.Generic.List[object]]::new(); $planTenants.Add($t1); $planTenants.Add($t2)
@@ -310,6 +318,48 @@ Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops
     Assert-Equal $r.Stops 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.' 'real run, first not reached: the stop'
     $r = Invoke-RunLoop -Fail @{ 'connector2.example.local' = 'refused' } -DryRun $false
     Assert-Equal $r.Status 'Success,Error,Skipped,Skipped' 'real run, second refused: statuses'
+}
+Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): recognised as a string, an exception and an ErrorRecord, not as a refused sign-in' {
+    $tx = { param([string]$Message, [int]$Code) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; $e }
+    $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+    $seen = "Connecting to remote server connector1.example.local failed with the following error message : $script:WrongPrincipalText For more information, see the about_Remote_Troubleshooting Help topic."
+    $yes = [ordered]@{
+        'the message as a string'                  = $seen
+        'the message in a transport exception'     = (& $tx $seen -2144108387)
+        'the message in an ErrorRecord'            = (& $rec (& $tx $seen -2144108387) '-2144108387,PSSessionStateBroken')
+        'ErrorCode -2146893022, other words'       = (& $tx 'Connecting to remote server failed.' -2146893022)
+        'HRESULT 0x80090322 on an inner exception' = [Exception]::new('outer', [System.Runtime.InteropServices.COMException]::new('failed', -2146893022))
+        'only the code, upper case'                = 'The following error with error code 0X80090322 occurred while using Kerberos authentication.'
+        'in ErrorDetails'                          = $(& { $r = & $rec ([Exception]::new('failed')) 'x,PSSessionOpenFailed'; $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new($seen); $r })
+    }
+    foreach ($k in $yes.Keys) {
+        Assert-True (Test-WinRMWrongPrincipal $yes[$k]) "not taken as wrong principal: $k"
+        Assert-True (-not (Test-WinRMSignInRefused $yes[$k])) "taken as a refused sign-in: $k"
+    }
+    $no = [ordered]@{
+        'logon session does not exist' = 'WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist.'
+        'access denied'                = (& $rec (& $tx 'Access is denied.' 5) 'AccessDenied,PSSessionOpenFailed')
+        'name not resolved'            = (& $tx 'The WinRM client cannot process the request because the server name cannot be resolved.' -2144108103)
+        'no logon servers'             = (& $tx 'WinRM cannot process the request. The following error with errorcode 0x80090311 occurred while using Kerberos authentication: There are currently no logon servers available to service the logon request.' -2144108387)
+        'nothing'                      = $null
+    }
+    foreach ($k in $no.Keys) { Assert-True (-not (Test-WinRMWrongPrincipal $no[$k])) "taken as wrong principal: $k" }
+    $m = Get-WinRMWrongPrincipalMessage 'connector1.example.local'
+    foreach ($w in 'connector1.example.local by its name (0x80090322', 'HTTP/connector1.example.local', 'Kerberos Auth Service', 'Use -Mode SSH', 'Nothing was changed on connector1.example.local.') { Assert-True ($m.Contains($w)) "the message lacks '$w': $m" }
+    Assert-True (-not ($m -like 'Could not sign in to * over WinRM as *')) 'the message would stop the tenant as a refused sign-in'
+}
+Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): named for a group with KerberosAuthService, the error as it is otherwise; neither stops a dry run' {
+    $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin'
+    Assert-Equal $r.Tried $script:All4 'Kerberos Auth, dry run: connectors tried'
+    Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'Kerberos Auth, dry run: statuses'
+    Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'Kerberos Auth: the row'
+    Assert-Equal $r.Stops '' 'Kerberos Auth: a dry run stopped'
+    $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'wrongprincipal' }
+    Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'no Kerberos Auth, dry run: statuses'
+    Assert-True ($r.Rows[0].Message -like 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request.*0x80090322*') "no Kerberos Auth: the row keeps its own error: $($r.Rows[0].Message)"
+    $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin' -DryRun $false
+    Assert-Equal $r.Tried 'connector1.example.local' 'Kerberos Auth, real run: connectors tried'
+    Assert-Equal $r.Stops 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.' 'Kerberos Auth, real run: the stop'
 }
 Invoke-TestCase 'WinRM health gate with -Parallel and -ParallelTenants: a refused sign-in leaves the connectors not yet started alone' {
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -Parallel $true

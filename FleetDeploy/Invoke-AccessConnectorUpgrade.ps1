@@ -45,7 +45,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.5.5'
+$script:Version  = '1.5.6'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -278,7 +278,7 @@ function Show-Help {
     Write-UiText 'The installer, config file, certificates and PFX are looked for beside the folder this script is run from. When a tenant''s files are not there, the run stops before anything is contacted and the error names another copy of the folder that has them, with the cd command to use. Other copies are looked for on every mounted volume (macOS) or drive (Windows): at this folder''s own path, and at each path listed under StagingFolders in the fleet file.'
     Write-UiSection 'MODES'
     Write-UiParam 'SSH (default)' 'Runs from macOS, Linux or Windows using ssh and scp with key sign-in. Connectors without the Kerberos service: the installer runs as the SSH account. Kerberos connectors: it runs on the connector as a one-time scheduled task under a domain admin account you are asked for (see -RunAsCredential), because only a full sign-in can rebuild the keytab.'
-    Write-UiParam 'WinRM' 'Runs from Windows over PowerShell remoting with a domain credential per tenant. Kerberos connectors use the same scheduled task with that sign-in, or run directly with -Authentication CredSSP. A sign-in that a connector refuses (a wrong user name or password, say) stops that tenant, and the run unless -ContinueOtherTenants, in a dry run too.'
+    Write-UiParam 'WinRM' 'Runs from Windows over PowerShell remoting with a domain credential per tenant. Kerberos connectors use the same scheduled task with that sign-in, or run directly with -Authentication CredSSP. A sign-in that a connector refuses (a wrong user name or password, say) stops that tenant, and the run unless -ContinueOtherTenants, in a dry run too. On connectors with Kerberos Auth Service WinRM can fail with 0x80090322 (wrong principal); the run then says why: use SSH for those.'
     Write-UiParam 'Stage' 'Copies everything and writes Run-Upgrade.cmd on each connector. You then sign in to the connector as a domain admin and run it, or schedule it with -Schedule on the helper. No passwords are asked here.'
     Write-UiParam 'Verify' 'Reports version, services and patch state for each connector over SSH. It installs nothing and changes no connector setting, but it takes the same staging folder step as Stage first (it makes the folder when it is missing, checks and locks it, and can refuse it), then copies only the helper script into it.'
     Write-UiParam 'RepairKeytab' 'Installs nothing. On each Kerberos connector, over SSH, runs the vendor setupKerberos.ps1 as a one-time scheduled task under a domain admin account, then restarts the Kerberos service. Use it when Verify shows keytab EMPTY. With -DryRun it only tests the sign-in.'
@@ -785,6 +785,38 @@ function Test-WinRMSignInRefused { param($Failure)
     }
     foreach ($t in $texts) { if ($t -match $words) { return $true } }
     return $false }
+function Test-WinRMWrongPrincipal { param($Failure)
+    # True when a WinRM session (New-PSSession) could not be opened because of SEC_E_WRONG_PRINCIPAL
+    # (0x80090322): Kerberos made the ticket for an account other than the one the connector's
+    # WinRM service runs as (the computer). Seen on 2026-12-09 on connectors with Kerberos Auth
+    # Service: the vendor's Kerberos set-up maps HTTP/<host>, the name WinRM asks a ticket for, to
+    # an Active Directory user account of its own. Not a refused sign-in: the account and password
+    # were not judged. $Failure is an ErrorRecord, an exception or a message.
+    if ($null -eq $Failure) { return $false }
+    # 0x80090322 as a signed 32-bit HRESULT (-2146893022) and as the same bits read unsigned
+    $codes = @(-2146893022, 2148074274)
+    $texts = [System.Collections.Generic.List[string]]::new()
+    $ex = $null
+    if ($Failure -is [System.Management.Automation.ErrorRecord]) {
+        if ($Failure.ErrorDetails -and $Failure.ErrorDetails.Message) { $texts.Add([string]$Failure.ErrorDetails.Message) }
+        $ex = $Failure.Exception
+    }
+    elseif ($Failure -is [System.Exception]) { $ex = $Failure }
+    else { $texts.Add([string]$Failure) }
+    for ($i = 0; $ex -and $i -lt 10; $i++) {
+        if ($ex -is [System.Management.Automation.Remoting.PSRemotingTransportException] -and ([long]$ex.ErrorCode -in $codes)) { return $true }
+        if ([long]$ex.HResult -in $codes) { return $true }
+        $texts.Add([string]$ex.Message)
+        $ex = $ex.InnerException
+    }
+    foreach ($t in $texts) { if ($t -match '0x80090322') { return $true } }
+    return $false }
+function Get-WinRMWrongPrincipalMessage { param([string]$HostName)
+    # What a run says for 0x80090322 on a connector of a group with KerberosAuthService.
+    return ("WinRM could not sign in to $HostName by its name (0x80090322, wrong principal): Kerberos made the ticket " +
+        "for another account. This connector's group has Kerberos Auth Service, whose set-up gives the name " +
+        "HTTP/$HostName to an Active Directory account of its own, the name WinRM uses, so the connector's WinRM " +
+        "service cannot read the ticket. Use -Mode SSH for this group. Nothing was changed on $HostName.") }
 function Get-WinRMSignInReason { param($Failure)
     # The connector's own reason in a failed New-PSSession, without the remoting boilerplate.
     $m = ''
@@ -3250,6 +3282,8 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
     try { $session = New-PSSession -ComputerName $X.Host -Credential $cred -Authentication $Authentication -ErrorAction Stop }
     catch {
         if (Test-WinRMSignInRefused $_) { throw (Protect-Text ("Could not sign in to $($X.Host) over WinRM as $($cred.UserName): " + (Get-WinRMSignInReason $_))) }
+        # Not a refused sign-in (the health gate does not stop on it): named, with the way round it.
+        if (($t.Services -match 'KerberosAuthService') -and (Test-WinRMWrongPrincipal $_)) { throw (Protect-Text (Get-WinRMWrongPrincipalMessage $X.Host)) }
         throw
     }
     try {

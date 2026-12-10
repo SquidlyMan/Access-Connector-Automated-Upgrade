@@ -68,9 +68,9 @@ Each one installs Microsoft's own package after checking it against the SHA-256 
 
 3. **Add your files to it.** The installer goes in `Installers`, each tenant's `es-config.json` in `Configs`, the Kerberos `.pfx` in `ChildCerts`, and any CA certificates the connectors must trust in `TrustedCerts`. If your connector version needs Omnissa's Java4Shell patch, unzip it into `Installers\Java4shellPatch` (section 6, step 5). **It worked when** every file is in its folder. (Section 6)
 
-4. **Open a way in to each connector.** Choose one route (section 3 compares them). Proven so far: SSH from a Mac admin machine, and WinRM from a Windows admin machine to connectors without Kerberos Auth. Not yet proven: SSH from a Windows or Linux admin machine, and WinRM to connectors with Kerberos Auth (`docs/Validation-Record.md`).
+4. **Open a way in to each connector.** Choose one route (section 3 compares them). Proven so far: SSH from a Mac admin machine, and WinRM from a Windows admin machine to connectors without Kerberos Auth. **Connectors with Kerberos Auth need SSH:** in testing, WinRM could not sign in to them (section 5.2). Not yet proven: SSH from a Windows or Linux admin machine (`docs/Validation-Record.md`).
 - **SSH** (recommended): every part of the tool works over it. It is built for a Mac, Linux or Windows admin machine. Make one SSH key on the admin machine (section 4.3), then turn on OpenSSH Server on each connector and let that key in. `Prerequisites\Install-OpenSSHServer.ps1` does the connector's part in one step: run it elevated on each connector with your public key, or on several connectors at once from a Windows admin machine (built, not yet run that way; section 4, "The quick way"). For every connector in one organizational unit (OU), `Deploy-OpenSSH-GPO.ps1` does it through Group Policy (Implementation Guide, section 4). **It worked when** `ssh administrator@connector1.example.local hostname` prints the server's name without asking for a password (section 4.6).
-- **WinRM**: from a Windows admin machine only, when SSH is not allowed. Upgrades and clean installs work; the report, discovery and repair modes do not (section 5). **It worked when** `Test-WSMan connector1.example.local` answers.
+- **WinRM**: from a Windows admin machine only, when SSH is not allowed. Upgrades and clean installs work; the report, discovery and repair modes do not (section 5), and connectors with Kerberos Auth could not be reached this way in testing (section 5.2). **It worked when** `Test-WSMan connector1.example.local` answers.
 
 5. **Tell the tool about your connectors: the fleet file.** Open a terminal, go to the `FleetDeploy` folder and type `pwsh` (on Windows, `pwsh -ExecutionPolicy Bypass` if your policy blocks scripts run from a share; for a downloaded ZIP, see section 6). Type this step's commands, and those of the later steps, at its prompt. Then, depending on your starting point:
 - **Connectors already installed, SSH open:** let the tool read them into a spreadsheet. It changes nothing on them. Then open the spreadsheet it writes and fill in anything its `Notes` column says is missing (section 7.2):
@@ -191,7 +191,7 @@ The connectors themselves need only what the Omnissa installer needs, plus Windo
 | Logs copied back to one folder | Yes | No, they stay on the connector | No |
 | Set-up work | Enable OpenSSH Server on each connector (one script, section 4) | Usually none on domain-joined servers | Same as SSH |
 
-**Recommendation:** use SSH if you can. Every mode works over it, and it is the route with the most testing. Use WinRM when policy does not allow SSH on the servers; you can still upgrade and clean install, but you lose the report, discovery and repair modes. You can mix the two: WinRM for upgrades and SSH on a few servers for the repair modes.
+**Recommendation:** use SSH if you can. Every mode works over it, and it is the route with the most testing. Use WinRM when policy does not allow SSH on the servers; you can still upgrade and clean install, but you lose the report, discovery and repair modes. Connectors with Kerberos Auth need SSH (section 5.2). You can mix the two: WinRM for upgrades and SSH on a few servers for the repair modes.
 
 ## 4. Stand up SSH on a Windows server
 
@@ -444,7 +444,9 @@ Everything else works over WinRM: building the fleet file from a spreadsheet (`-
 
 ### 5.2 Kerberos Auth connectors over WinRM
 
-Kerberos Auth connectors are upgraded through a one-time scheduled task under the sign-in you give, or directly with `-Authentication CredSSP` if you have CredSSP set up. Neither has been proven in testing yet; WinRM mode has been proven on connectors without Kerberos Auth.
+**Use SSH for connectors with Kerberos Auth.** In testing, WinRM could not sign in to them at all: the run ends for each with error `0x80090322` (wrong principal), before anything is copied or changed. The Kerberos Auth set-up registers the connector's web service names (`HTTP/<name>`) on an Active Directory account of its own, and those are the names WinRM asks Kerberos for, so the connector's WinRM service cannot read the ticket it is given. Since 1.5.6 the run says so for each such connector of a group with `KerberosAuthService`. The tool does not stop the group for it: no account or password was refused.
+
+In WinRM mode the tool is built to upgrade Kerberos Auth connectors through a one-time scheduled task under the sign-in you give, or directly with `-Authentication CredSSP`. Neither has run, because the sign-in itself fails. Engineering Notes, "WinRM cannot sign in to a Kerberos Auth connector by its name", lists what has not been tried.
 
 ## 6. Build the staging folder
 
@@ -838,6 +840,7 @@ The exit code is 0 when every selected connector succeeded and 1 otherwise, so a
 | "signed in to <host> over SSH, but could not prepare C:\ProgramData\AccessConnectorUpdate" (before 1.5.3 "could not create"; or, from the sign-in check, "could not run Windows PowerShell there") | SSH works, but the account is not an administrator on that connector, or Windows PowerShell did not start there; the message ends with the connector's own error. Use an account in its local Administrators group. When the message names items "owned by an account other than ..." or links, the staging folder was refused; see the next row. |
 | "could not prepare C:\ProgramData\AccessConnectorUpdate ...: items in it are owned by ...", "... it holds links ..." or "... it was replaced by a link ..." (over SSH or WinRM, since 1.5.3; a refusal not yet seen on a connector) | Another account may have changed what is in the staging folder, so nothing was copied (Security). Rename the folder or delete it, keeping a copy of its `KeytabBackup` and `CertBackup` folders if you need them, and stage again: the tool makes it anew. Troubleshooting has the details. |
 | "Could not sign in to <host> over WinRM as <account>" | The connector refused the account: a wrong name or password, an account that is locked out or disabled, or not an administrator there. An account that does not exist can show as error `0x8009030e`, "A specified logon session does not exist" (counted as a refusal since 1.5.2). That group stops there, and the whole run unless `-ContinueOtherTenants`, in a dry run too. Retype it as `DOMAIN\name`. |
+| "WinRM could not sign in to <host> by its name (0x80090322, wrong principal)" | The connector runs Kerberos Auth, whose set-up holds the name WinRM signs in with (section 5.2). Nothing was changed there. Upgrade that group with `-Mode SSH`. |
 | "Files this run needs are missing" | A file named in the fleet file is not in the staging folder. The message lists each one, and names another copy of the folder if one has them. |
 | `DryRunFailed` | Read the lines above it: a wrong PFX or service account password, or an invalid configuration file. Nothing was changed. |
 | "Could not start the task as ..." | The domain admin account name or password was wrong. Nothing was changed. (Since 1.5.3, when it goes on "could not lock ... to Administrators and SYSTEM", the helper refused the staging folder just before the task: see the rows on the staging folder above.) |
@@ -940,7 +943,7 @@ Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
 - A connector server can be the admin machine once PowerShell 7 is installed on it. Install or update it there at the console or by Remote Desktop: `Install-PowerShell7.ps1` refuses to run over SSH (section 13). If that server is also in the fleet file, the tool reaches it through its own SSH server, like any other connector. That has not been tried: do that connector last, on its own with `-Connector`, or from another machine.
 - On Linux, the message that names another copy of the staging folder finds only copies listed as full paths under `StagingFolders` in the fleet file. On macOS it also looks under `/Volumes`, and on Windows on every drive.
 
-**Tested:** every SSH mode, from a Mac. WinRM upgrades, from a Windows machine. Not yet proven: the SSH modes from a Windows or Linux admin machine, and a connector server running the tool against itself. Of the PowerShell 7 scripts in `Prerequisites`, the Mac one has run with `--dry-run` only, and the Windows one with `-CheckOnly` only: version 1.0.0 stopped at the release lookup that 1.0.1 fixes, and 1.0.1, through `Install-PowerShell7.cmd` under Windows PowerShell 5.1, found the release and ended with exit code 0; neither has installed PowerShell 7 yet, and the versions that ship now (1.0.2, and 2.1.2 for the Mac) have not run (Validation Record).
+**Tested:** every SSH mode, from a Mac. WinRM upgrades, from a Windows machine, of connectors without Kerberos Auth; connectors with Kerberos Auth need SSH (section 5.2). Not yet proven: the SSH modes from a Windows or Linux admin machine, and a connector server running the tool against itself. Of the PowerShell 7 scripts in `Prerequisites`, the Mac one has run with `--dry-run` only, and the Windows one with `-CheckOnly` only: version 1.0.0 stopped at the release lookup that 1.0.1 fixes, and 1.0.1, through `Install-PowerShell7.cmd` under Windows PowerShell 5.1, found the release and ended with exit code 0; neither has installed PowerShell 7 yet, and the versions that ship now (1.0.2, and 2.1.2 for the Mac) have not run (Validation Record).
 
 ### 14.2 SSH is not allowed on the connector servers
 
@@ -956,7 +959,7 @@ Test-WSMan connector1.example.local
 ```
 
 3. Write the fleet file by hand or from the spreadsheet template (section 7 or 7.1). Discover cannot read the connectors for you, because it needs SSH.
-4. Rehearse, then run, one tenant at a time. After the passwords, the tool asks for the sign-in to that tenant's connectors, headed "Domain admin sign-in for tenant TENANT1 connectors". For a group without Kerberos Auth, a domain account that is an administrator on the connectors is enough. For a Kerberos Auth group it must be a domain admin, because the upgrade runs under it.
+4. Rehearse, then run, one tenant at a time. After the passwords, the tool asks for the sign-in to that tenant's connectors, headed "Domain admin sign-in for tenant TENANT1 connectors". For a group without Kerberos Auth, a domain account that is an administrator on the connectors is enough. For a Kerberos Auth group it must be a domain admin, because the upgrade runs under it; but in testing WinRM could not sign in to Kerberos Auth connectors at all (section 5.2), so allow SSH on those servers (14.3).
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -Mode WinRM -Tenant TENANT1 -DryRun
@@ -973,7 +976,7 @@ Test-WSMan connector1.example.local
 - To type the sign-in once for every tenant instead of once per tenant, add `-Credential (Get-Credential)`.
 - A sign-in that a connector refuses ("Could not sign in to <host> over WinRM as ...") stops the run at that connector, in a dry run too, so a wrong password is not tried on every connector (section 13).
 
-**Tested:** WinRM upgrades of three connectors without Kerberos Auth, one at a time, and a WinRM dry run of three connectors without Kerberos Auth with version 1.5.1 (`DryRunPassed`, the operator's report). With version 1.5.2, a WinRM dry run with an account that does not exist stopped at the first connector (`0x8009030e`) and did not try the other two; 1.5.1 had tried every connector. Not yet proven: Kerberos Auth connectors over WinRM (section 5.2), a real WinRM upgrade with version 1.4.0 of the tool or later, and the stop at the first connector for a wrong password for a real account.
+**Tested:** WinRM upgrades of three connectors without Kerberos Auth, one at a time, and a WinRM dry run of three connectors without Kerberos Auth with version 1.5.1 (`DryRunPassed`, the operator's report). With version 1.5.2, a WinRM dry run with an account that does not exist stopped at the first connector (`0x8009030e`) and did not try the other two; 1.5.1 had tried every connector. With version 1.5.5, a WinRM dry run of three connectors without Kerberos Auth passed (`DryRunPassed`), and one of two Kerberos Auth connectors failed on both with `0x80090322` before anything was changed (section 5.2). Not yet proven: a real WinRM upgrade with version 1.4.0 of the tool or later, and the stop at the first connector for a wrong password for a real account.
 
 ### 14.3 Some connectors allow SSH, others only WinRM
 

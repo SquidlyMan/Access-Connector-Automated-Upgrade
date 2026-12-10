@@ -94,6 +94,14 @@ A check of "the file exists and is not empty" passes on that 6-byte file. A usab
 
 Consequence: if Kerberos Auth is later removed from a connector, that user account and its service principal names remain. Disable the account.
 
+### WinRM cannot sign in to a Kerberos Auth connector by its name
+
+**Observed** on 2026-12-09, from a Windows admin machine (PowerShell 7.6), a WinRM dry run of a group of two Kerberos Auth connectors: neither session opened. Both gave `The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred`, followed by Windows' usual advice about TrustedHosts. The same machine had just run a WinRM dry run on three connectors without Kerberos Auth with no trouble.
+
+`0x80090322` is `SEC_E_WRONG_PRINCIPAL`: the Kerberos ticket was made for an account other than the one the service that received it runs as. WinRM asks for a ticket to `HTTP/<fully qualified name>`. On these connectors the vendor Kerberos set-up had registered that name, and `HTTP/<name>`, on its own user account (the section above; on one of them `conf\krb5-setup.log` shows the mapping). The domain controller therefore made the ticket for that user, and the connector's WinRM service, which runs as the computer, could not read it. No account or password was judged, so this is not a refused sign-in; the tool does not stop the group for it.
+
+Consequences: upgrade connectors with Kerberos Auth over SSH, which does not use that name (SSH signs in with a key, and the work runs as a scheduled task under the domain admin account on the connector). Since 1.5.6 a WinRM run names this cause for a connector of a group with `KerberosAuthService`. Not tried: `-Authentication CredSSP`; connecting by IP address with a TrustedHosts entry (NTLM, without the server identity check); `IncludePortInSPN` in the session options, which asks for `HTTP/<name>:<port>` and would need that name registered on the computer account; and whether the vendor set-up needs the host names at all when users reach Kerberos Auth through a load balancer's name.
+
 ### Console health does not prove the keytab
 
 **Observed.** The Access console showed Kerberos Auth as active and green on connectors whose keytab was 6 bytes. `/eks/health` and the console tell you the service is up, not that Kerberos sign-in will work.

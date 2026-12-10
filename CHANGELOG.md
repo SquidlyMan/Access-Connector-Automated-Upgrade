@@ -2,6 +2,14 @@
 
 Versions are those of `Invoke-AccessConnectorUpgrade.ps1` and `Invoke-ConnectorUpgradeLocal.ps1`, which are released together, and since 1.5.5 of `Install-AccessConnector.ps1` too.
 
+## 1.5.6 - 2026-12-09
+
+WinRM and Kerberos Auth connectors: found in the lab, named by the tool, documented.
+
+- **WinRM to a Kerberos Auth connector: the cause named (a change in what the run says).** In the lab on 2026-12-09, a WinRM dry run could not open a session to either connector of a Kerberos Auth group: error `0x80090322` (`SEC_E_WRONG_PRINCIPAL`), before anything was copied or changed. The vendor Kerberos set-up registers `HTTP/<name>` and `HTTP/<fully qualified name>` on an Active Directory user account of its own, and those are the names WinRM asks Kerberos for, so the ticket is made for that user and the connector's WinRM service, which runs as the computer, cannot read it. For a connector of a group with `KerberosAuthService`, the run now gives `WinRM could not sign in to <host> by its name (0x80090322, wrong principal)`, with the cause and `Use -Mode SSH for this group. Nothing was changed on <host>.`, in place of Windows' advice about TrustedHosts. It is recognised by the code `0x80090322` in the message, by the transport error code or an exception's HResult (`-2146893022`, or `2148074274` unsigned). It is not a refused sign-in: the health gate does not stop the group for it, as before (a real run still stops at a connector that did not finish healthy). For a group without Kerberos Auth the error is shown as before.
+- **Documents:** WinRM mode is for connectors without Kerberos Auth; Kerberos Auth connectors need SSH (README, Getting Started 3, 5.2, 13 and 14.2, the orchestrator's `-Help` for `-Mode WinRM`, Engineering Notes "WinRM cannot sign in to a Kerberos Auth connector by its name"). The Validation Record and the README's status take in the lab runs of 1.5.5 on 2026-12-08 and 2026-12-09.
+- `Invoke-AccessConnectorUpgrade.ps1`, `Invoke-ConnectorUpgradeLocal.ps1` and `Install-AccessConnector.ps1` 1.5.6. The helper and the wrapper change only their version. No `Prerequisites` script changes.
+
 ## 1.5.5 - 2026-12-04
 
 The scripts brought up to the author's script standards: help in sections with worked examples, the disclaimer in red in `-Help` and the yellow notice first on every run, append-only audit and error logs named by switches, passwords masked everywhere, and switches that contradict each other or have no effect named before the work starts. What a run does is 1.5.4's, except where a bullet below says so. The install wrapper now carries the tool's version. `Install-OpenSSHServer.ps1` 1.0.4, `Deploy-OpenSSH-GPO.ps1` 1.0.1, `Install-PowerShell7.ps1` and `Install-PowerShell7.cmd` 1.0.2 and `install-powershell7-macos.sh` 2.1.2 ship with it. Every new path is built and tested offline, not yet run on a connector or server (Validation Record).
