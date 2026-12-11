@@ -25,7 +25,7 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMKerberosNote','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
 $helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Write-Result','Add-TaskPasswordLog')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
@@ -560,17 +560,20 @@ Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): named for a gr
         Assert-True ($r.Rows[0].Message.Contains('HTTP/CONNECTOR1.Example.Local ')) "letter case, real=${real}: the name is not kept in the row: $($r.Rows[0].Message)"
     }
 }
-Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): the message word for word (1.5.6 as first built; it is not reworded)' {
+Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): the message word for word (reworded 2026-12-11: the cause as the likely one, with the setspn check)' {
     # The start loop cases compare a row with what Get-WinRMWrongPrincipalMessage itself returns,
     # so they follow any rewording, and the case 'recognised as a string, an exception and an
     # ErrorRecord' holds five fragments. Here every word is
-    # held: a change to the message (the cause, the way round it, 'Nothing was changed') has to
-    # change this case too.
-    Assert-Equal (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'WinRM could not sign in to connector1.example.local by its name (0x80090322, wrong principal): Kerberos made the ticket for another account. This connector''s group has Kerberos Auth Service, whose set-up gives the name HTTP/connector1.example.local to an Active Directory account of its own, the name WinRM uses, so the connector''s WinRM service cannot read the ticket. Use -Mode SSH for this group. Nothing was changed on connector1.example.local.' 'the message'
-    # the host is the one given, in each of its three places
+    # held: a change to the message (the cause, the check, the way round it, 'Nothing was
+    # changed') has to change this case too.
+    Assert-Equal (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'WinRM could not sign in to connector1.example.local by its name (0x80090322, wrong principal): Kerberos made the ticket for another account. Likely cause: this connector''s group has Kerberos Auth Service, and its set-up gives the name HTTP/connector1.example.local, the name WinRM asks for, to an Active Directory account of its own. To check, run setspn -Q HTTP/connector1.example.local on a domain machine: it names the account that holds the name. Use -Mode SSH for this group. Nothing was changed on connector1.example.local.' 'the message'
+    # the host is the one given, in each of its four places (the sign-in, the name, the check, nothing changed)
     $m = Get-WinRMWrongPrincipalMessage 'connector2.example.local'
-    Assert-Equal ([regex]::Matches($m, 'connector2\.example\.local').Count) 3 "the host given, in the message: $m"
+    Assert-Equal ([regex]::Matches($m, 'connector2\.example\.local').Count) 4 "the host given, in the message: $m"
+    Assert-True ($m.Contains('setspn -Q HTTP/connector2.example.local on a domain machine')) "the check does not name the host given: $m"
     Assert-True ($m -notmatch 'connector1') "another host in the message: $m"
+    # the cause is not stated as fact any more
+    Assert-True ($m -notmatch 'cannot read the ticket|whose set-up gives') "the earlier wording, which stated the cause as fact: $m"
 }
 Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): a neighbouring security code is not taken for it, as text or as a number' {
     $tx = { param([string]$Message, [int]$Code) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; $e }
@@ -791,16 +794,16 @@ Invoke-TestCase 'WinRM error-log line (1.5.6): one line of key=value pairs with 
     $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
     # the 0x80090322 stand-in of the start loop cases: its text has a line break and double spaces
     $d = Get-WinRMFailureDetail -Failure (& $script:WinRMError 'connector1.example.local' 'wrongprincipal') -HostName 'connector1.example.local' -Authentication 'Negotiate'
-    Assert-Equal $d ('host=connector1.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 id=-2144108387,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config. For more information, see the about_Remote_Troubleshooting Help topic."') 'the 0x80090322 stand-in'
+    Assert-Equal $d ('host=connector1.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport=none id=-2144108387,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config. For more information, see the about_Remote_Troubleshooting Help topic."') 'the 0x80090322 stand-in'
     Assert-True ($script:WrongPrincipalText -match '\n' -and $script:WrongPrincipalText -match '  ') 'the stand-in text no longer has a line break and double spaces to fold'
     # a refused sign-in under another -Authentication value
-    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec (& $tx 'Access is denied.' 5) 'AccessDenied,PSSessionOpenFailed') -HostName 'connector2.example.local' -Authentication 'Kerberos') 'host=connector2.example.local auth=Kerberos type=System.Management.Automation.Remoting.PSRemotingTransportException code=5 codeHex=0x00000005 hresult=-2146233087 hresultHex=0x80131501 id=AccessDenied,PSSessionOpenFailed inner=0 message="Access is denied."' 'a refused sign-in'
+    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec (& $tx 'Access is denied.' 5) 'AccessDenied,PSSessionOpenFailed') -HostName 'connector2.example.local' -Authentication 'Kerberos') 'host=connector2.example.local auth=Kerberos type=System.Management.Automation.Remoting.PSRemotingTransportException code=5 codeHex=0x00000005 hresult=-2146233087 hresultHex=0x80131501 transport=none id=AccessDenied,PSSessionOpenFailed inner=0 message="Access is denied."' 'a refused sign-in'
     # an inner exception with a code of its own; an exception without an ErrorCode has none
-    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new('outer', [System.Runtime.InteropServices.COMException]::new('failed', -2146893022))) -HostName 'c1' -Authentication 'CredSSP') 'host=c1 auth=CredSSP type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=1 inner1.type=System.Runtime.InteropServices.COMException inner1.code=-2146893022 inner1.codeHex=0x80090322 inner1.hresult=-2146893022 inner1.hresultHex=0x80090322 message=outer' 'an inner exception'
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new('outer', [System.Runtime.InteropServices.COMException]::new('failed', -2146893022))) -HostName 'c1' -Authentication 'CredSSP') 'host=c1 auth=CredSSP type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 transport=none id=none inner=1 inner1.type=System.Runtime.InteropServices.COMException inner1.code=-2146893022 inner1.codeHex=0x80090322 inner1.hresult=-2146893022 inner1.hresultHex=0x80090322 inner1.transport=none message=outer' 'an inner exception'
     # five inner exceptions: all counted, the first three given
     $deep = [Exception]::new('e5'); foreach ($n in 4..0) { $deep = [InvalidOperationException]::new("e$n", $deep) }
     $d = Get-WinRMFailureDetail -Failure $deep -HostName 'c1' -Authentication 'Default'
-    Assert-True ($d.StartsWith('host=c1 auth=Default type=System.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 id=none inner=5 inner1.type=System.InvalidOperationException ') -and $d.EndsWith(' inner3.hresultHex=0x80131509 message=e0')) "five inner exceptions: $d"
+    Assert-True ($d.StartsWith('host=c1 auth=Default type=System.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 transport=none id=none inner=5 inner1.type=System.InvalidOperationException ') -and $d.EndsWith(' inner3.hresultHex=0x80131509 inner3.transport=none message=e0')) "five inner exceptions: $d"
     Assert-True ($d -match ' inner3\.type=' -and $d -notmatch 'inner4\.') "not the first three inner exceptions: $d"
     # twelve inner exceptions: counted to ten and no further, the first three given
     $deep = [Exception]::new('e12'); foreach ($n in 11..0) { $deep = [InvalidOperationException]::new("e$n", $deep) }
@@ -808,13 +811,13 @@ Invoke-TestCase 'WinRM error-log line (1.5.6): one line of key=value pairs with 
     Assert-True ($d -match ' id=none inner=10 inner1\.type=System\.InvalidOperationException ' -and $d -match ' inner3\.type=' -and $d -notmatch 'inner4\.' -and $d.EndsWith(' message=e0')) "twelve inner exceptions: $d"
     # a value with white space is quoted, a double quote in it becomes a single quote ('), a line break a space
     $d = Get-WinRMFailureDetail -Failure (& $rec (& $tx "The server said `"no`".`r`n   Try again." 0) 'two words,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate'
-    Assert-True ($d.EndsWith(' code=0 codeHex=0x00000000 hresult=-2146233087 hresultHex=0x80131501 id="two words,PSSessionOpenFailed" inner=0 message="The server said ''no''. Try again."')) "quoting: $d"
+    Assert-True ($d.EndsWith(' code=0 codeHex=0x00000000 hresult=-2146233087 hresultHex=0x80131501 transport=none id="two words,PSSessionOpenFailed" inner=0 message="The server said ''no''. Try again."')) "quoting: $d"
     # a value with a double quote and no white space is in double quotes too, its quote a single quote
-    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec ([Exception]::new('plain')) 'a"b,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id="a''b,PSSessionOpenFailed" inner=0 message=plain' 'a double quote and no white space'
+    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec ([Exception]::new('plain')) 'a"b,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 transport=none id="a''b,PSSessionOpenFailed" inner=0 message=plain' 'a double quote and no white space'
     # an error code outside the signed 32-bit range is written as it is, with no hex form (made up: an
     # exception given an ErrorCode of its own; no error of New-PSSession is known to have such a code)
     $long = [Exception]::new('a long code'); $long | Add-Member -NotePropertyName ErrorCode -NotePropertyValue ([long]2148074274)
-    Assert-Equal (Get-WinRMFailureDetail -Failure $long -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=2148074274 codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=0 message="a long code"' 'a code beyond 32 bits'
+    Assert-Equal (Get-WinRMFailureDetail -Failure $long -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=2148074274 codeHex=none hresult=-2146233088 hresultHex=0x80131500 transport=none id=none inner=0 message="a long code"' 'a code beyond 32 bits'
     # A code that is not a whole number is written as it is too, never as the number a cast would
     # make of it (2 of 2.5, 1 of True, 65 of the letter A, 0 of an empty text, 53 of '0x35'); a
     # whole number of any number type, or as text that reads back as that number (' 53 ',
@@ -828,30 +831,30 @@ Invoke-TestCase 'WinRM error-log line (1.5.6): one line of key=value pairs with 
         @{ Code = '053'; Want = 'code=053 codeHex=none' }, @{ Code = '+53'; Want = 'code=+53 codeHex=none' }, @{ Code = '5.0'; Want = 'code=5.0 codeHex=none' })
     foreach ($c in $codes) {
         $odd = [Exception]::new('an odd code'); $odd | Add-Member -NotePropertyName ErrorCode -NotePropertyValue $c.Code
-        Assert-Equal (Get-WinRMFailureDetail -Failure $odd -HostName 'c1' -Authentication 'Negotiate') "host=c1 auth=Negotiate type=System.Exception $($c.Want) hresult=-2146233088 hresultHex=0x80131500 id=none inner=0 message=`"an odd code`"" "an error code of type $($c.Code.GetType().Name), '$($c.Code)'"
+        Assert-Equal (Get-WinRMFailureDetail -Failure $odd -HostName 'c1' -Authentication 'Negotiate') "host=c1 auth=Negotiate type=System.Exception $($c.Want) hresult=-2146233088 hresultHex=0x80131500 transport=none id=none inner=0 message=`"an odd code`"" "an error code of type $($c.Code.GetType().Name), '$($c.Code)'"
     }
     $words = [Exception]::new('a code in words'); $words | Add-Member -NotePropertyName ErrorCode -NotePropertyValue 'E_FAIL 42'
-    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new('outer', $words)) -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=1 inner1.type=System.Exception inner1.code="E_FAIL 42" inner1.codeHex=none inner1.hresult=-2146233088 inner1.hresultHex=0x80131500 message=outer' 'a code in words, on an inner exception'
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new('outer', $words)) -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 transport=none id=none inner=1 inner1.type=System.Exception inner1.code="E_FAIL 42" inner1.codeHex=none inner1.hresult=-2146233088 inner1.hresultHex=0x80131500 inner1.transport=none message=outer' 'a code in words, on an inner exception'
     # three inner exceptions of three types: inner1, inner2 and inner3 are the first, the second and the third
     $d = Get-WinRMFailureDetail -Failure ([InvalidOperationException]::new('outer', [ArgumentException]::new('a', [FormatException]::new('f', [TimeoutException]::new('t'))))) -HostName 'c1' -Authentication 'Negotiate'
-    Assert-Equal $d 'host=c1 auth=Negotiate type=System.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 id=none inner=3 inner1.type=System.ArgumentException inner1.code=none inner1.codeHex=none inner1.hresult=-2147024809 inner1.hresultHex=0x80070057 inner2.type=System.FormatException inner2.code=none inner2.codeHex=none inner2.hresult=-2146233033 inner2.hresultHex=0x80131537 inner3.type=System.TimeoutException inner3.code=none inner3.codeHex=none inner3.hresult=-2146233083 inner3.hresultHex=0x80131505 message=outer' 'three inner exceptions of three types'
+    Assert-Equal $d 'host=c1 auth=Negotiate type=System.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 transport=none id=none inner=3 inner1.type=System.ArgumentException inner1.code=none inner1.codeHex=none inner1.hresult=-2147024809 inner1.hresultHex=0x80070057 inner1.transport=none inner2.type=System.FormatException inner2.code=none inner2.codeHex=none inner2.hresult=-2146233033 inner2.hresultHex=0x80131537 inner2.transport=none inner3.type=System.TimeoutException inner3.code=none inner3.codeHex=none inner3.hresult=-2146233083 inner3.hresultHex=0x80131505 inner3.transport=none message=outer' 'three inner exceptions of three types'
     # An ErrorRecord whose exception has an inner one, as a transport error may have (made up):
     # type, code and hresult are those of the exception New-PSSession gave, not of the innermost
     # one, which follows as inner1.
     $te = [System.Management.Automation.Remoting.PSRemotingTransportException]::new('Connecting to remote server c1 failed.', [System.Runtime.InteropServices.COMException]::new('inner', -2146893022)); $te.ErrorCode = -2144108387
-    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec $te '-2144108387,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 id=-2144108387,PSSessionOpenFailed inner=1 inner1.type=System.Runtime.InteropServices.COMException inner1.code=-2146893022 inner1.codeHex=0x80090322 inner1.hresult=-2146893022 inner1.hresultHex=0x80090322 message="Connecting to remote server c1 failed."' 'a record whose exception has an inner one'
+    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec $te '-2144108387,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport=none id=-2144108387,PSSessionOpenFailed inner=1 inner1.type=System.Runtime.InteropServices.COMException inner1.code=-2146893022 inner1.codeHex=0x80090322 inner1.hresult=-2146893022 inner1.hresultHex=0x80090322 inner1.transport=none message="Connecting to remote server c1 failed."' 'a record whose exception has an inner one'
     # white space at the ends of a value is dropped, and a value of only white space is none
-    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new("  The session ended.`r`n")) -HostName ' c1 ' -Authentication "Negotiate`t") 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=0 message="The session ended."' 'white space at the ends of a value'
-    Assert-Equal (Get-WinRMFailureDetail -Failure " `t`r`n " -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none id=none inner=0 message=none' 'a text of only white space'
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new("  The session ended.`r`n")) -HostName ' c1 ' -Authentication "Negotiate`t") 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 transport=none id=none inner=0 message="The session ended."' 'white space at the ends of a value'
+    Assert-Equal (Get-WinRMFailureDetail -Failure " `t`r`n " -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none transport=none id=none inner=0 message=none' 'a text of only white space'
     # inside a value, a tab, a form feed and a no-break space are white space too: each run of
     # them, mixed or not, becomes one space
-    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new("a`tb`fc" + [char]0x00A0 + "d`t`te")) -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=0 message="a b c d e"' 'a tab, a form feed and a no-break space inside a value'
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new("a`tb`fc" + [char]0x00A0 + "d`t`te")) -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 transport=none id=none inner=0 message="a b c d e"' 'a tab, a form feed and a no-break space inside a value'
     # anything else: a line, not an error
-    Assert-Equal (Get-WinRMFailureDetail -Failure 'only a message' -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none id=none inner=0 message="only a message"' 'a message'
-    Assert-Equal (Get-WinRMFailureDetail -Failure $null -HostName '' -Authentication '') 'host=none auth=none type=none code=none codeHex=none hresult=none hresultHex=none id=none inner=0 message=none' 'nothing'
+    Assert-Equal (Get-WinRMFailureDetail -Failure 'only a message' -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none transport=none id=none inner=0 message="only a message"' 'a message'
+    Assert-Equal (Get-WinRMFailureDetail -Failure $null -HostName '' -Authentication '') 'host=none auth=none type=none code=none codeHex=none hresult=none hresultHex=none transport=none id=none inner=0 message=none' 'nothing'
     foreach ($odd in @(1, 2), @{ a = 1 }, [Exception]::new($null), (& $rec ([Exception]::new('x')) '')) {
         $d = $null; try { $d = Get-WinRMFailureDetail -Failure $odd -HostName 'c1' -Authentication 'Negotiate' } catch { throw "it threw for $($odd.GetType().Name): $($_.Exception.Message)" }
-        Assert-True ($d -match '^host=c1 auth=Negotiate type=\S+ code=\S+ codeHex=\S+ hresult=\S+ hresultHex=\S+ id=\S+ inner=0 message=' -and $d -notmatch '[\r\n]') "an odd input: $d"
+        Assert-True ($d -match '^host=c1 auth=Negotiate type=\S+ code=\S+ codeHex=\S+ hresult=\S+ hresultHex=\S+ transport=\S+ id=\S+ inner=0 message=' -and $d -notmatch '[\r\n]') "an odd input: $d"
     }
 }
 Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): one [winrm] line per failed session on each of the three paths (a refused sign-in, 0x80090322 named, any other error), before the row''s own entry; rows, statuses and stops as without an error log; no account name in it; the connector named as the fleet file gives it (letter case kept)' {
@@ -884,7 +887,7 @@ Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): one [winrm
         Assert-Equal $r.Rows[0].Message 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.' 'refused: the row'
         $d = @(& $detail $f)
         Assert-Equal $d.Count 1 'refused: [winrm] lines'
-        Assert-Equal $d[0] 'host=connector1.example.local auth=Kerberos type=System.Management.Automation.Remoting.PSRemotingTransportException code=5 codeHex=0x00000005 hresult=-2146233087 hresultHex=0x80131501 id=AccessDenied,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : Access is denied. For more information, see the about_Remote_Troubleshooting Help topic."' 'refused: the line'
+        Assert-Equal $d[0] 'host=connector1.example.local auth=Kerberos type=System.Management.Automation.Remoting.PSRemotingTransportException code=5 codeHex=0x00000005 hresult=-2146233087 hresultHex=0x80131501 transport=none id=AccessDenied,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : Access is denied. For more information, see the about_Remote_Troubleshooting Help topic."' 'refused: the line'
         Assert-True ($d[0] -notmatch 'EXAMPLE\\|\badmin\b') "refused: the line names the account: $($d[0])"
         $own = & $at $f '^\S+ \[ERROR\] \[upgrade\] connector1\.example\.local: Could not sign in to connector1\.example\.local over WinRM as EXAMPLE\\admin: Access is denied\.$'
         Assert-True ($own -gt (& $at $f ' \[winrm\] host=connector1\.example\.local ')) "refused: the row's own entry is missing, or not after the [winrm] line (line $own)"
@@ -906,7 +909,7 @@ Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): one [winrm
         Assert-Equal $d.Count 2 '0x80090322: [winrm] lines'
         foreach ($n in 1, 2) {
             $l = $d[$n - 1]
-            Assert-True ($l.StartsWith("host=connector$n.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 id=-2144108387,PSSessionOpenFailed inner=0 message=`"Connecting to remote server connector$n.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if ")) "0x80090322: line ${n}: $l"
+            Assert-True ($l.StartsWith("host=connector$n.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport=none id=-2144108387,PSSessionOpenFailed inner=0 message=`"Connecting to remote server connector$n.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if ")) "0x80090322: line ${n}: $l"
             Assert-True ($l -notmatch 'EXAMPLE\\|\badmin\b') "0x80090322: line $n names the account: $l"
             $own = & $at $f ('^\S+ \[ERROR\] \[upgrade\] connector' + $n + '\.example\.local: WinRM could not sign in to connector' + $n + '\.example\.local by its name \(0x80090322, wrong principal\)')
             Assert-True ($own -gt (& $at $f (' \[winrm\] host=connector' + $n + '\.example\.local '))) "0x80090322: the own entry of row $n is missing, or not after its [winrm] line (line $own)"
@@ -919,7 +922,7 @@ Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): one [winrm
         & $same $r (Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'unreachable' } -Auth 'CredSSP') 'not reached'
         $d = @(& $detail $f)
         Assert-Equal $d.Count 1 'not reached: [winrm] lines'
-        Assert-Equal $d[0] 'host=connector1.example.local auth=CredSSP type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108250 codeHex=0x80338126 hresult=-2146233087 hresultHex=0x80131501 id=WinRMOperationTimeout,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot complete the operation. Verify that the specified computer name is valid, that the computer is accessible over the network, and that a firewall exception for the WinRM service is enabled and allows access from this computer. For more information, see the about_Remote_Troubleshooting Help topic."' 'not reached: the line'
+        Assert-Equal $d[0] 'host=connector1.example.local auth=CredSSP type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108250 codeHex=0x80338126 hresult=-2146233087 hresultHex=0x80131501 transport=none id=WinRMOperationTimeout,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot complete the operation. Verify that the specified computer name is valid, that the computer is accessible over the network, and that a firewall exception for the WinRM service is enabled and allows access from this computer. For more information, see the about_Remote_Troubleshooting Help topic."' 'not reached: the line'
         $own = & $at $f '^\S+ \[ERROR\] \[upgrade\] connector1\.example\.local: Connecting to remote server connector1\.example\.local failed with the following error message : WinRM cannot complete the operation\.'
         Assert-True ($own -gt (& $at $f ' \[winrm\] host=connector1\.example\.local ')) "not reached: the row's own entry is missing, or not after the [winrm] line (line $own)"
         $after = & $next $f ' \[winrm\] host=connector1\.example\.local '
@@ -1068,7 +1071,7 @@ Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): a [winrm] 
             Assert-Equal $r.Rows[0].Message 'The session could not be made (made up).' "not a transport error, $kind run: the row"
             $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[winrm\] ' })
             Assert-Equal $d.Count 1 "not a transport error, $kind run: [winrm] lines"
-            Assert-True ($d[0] -cmatch '^\S+ \[ERROR\] \[winrm\] host=connector1\.example\.local auth=Negotiate type=System\.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 id=InvalidOperation,PSSessionOpenFailed inner=0 message="The session could not be made \(made up\)\."$') "not a transport error, $kind run: the line: $($d[0])"
+            Assert-True ($d[0] -cmatch '^\S+ \[ERROR\] \[winrm\] host=connector1\.example\.local auth=Negotiate type=System\.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 transport=none id=InvalidOperation,PSSessionOpenFailed inner=0 message="The session could not be made \(made up\)\."$') "not a transport error, $kind run: the line: $($d[0])"
         }
         # And for no other: a session that did open has no such line, also when the copy to the
         # connector, the start of the helper or the collection of its result fails after it. That
@@ -1220,23 +1223,478 @@ Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): a register
             Assert-True ($d[0] -match ' id=<\*{8}>,PSSessionOpenFailed ' -and $d[0] -match 'The password <\*{8}> was not taken\.') "password ${n}: not masked whole in the id and in the text: $($d[0])"
             Assert-True ($r.Rows[0].Message -notmatch 'Pa55|word-') "password ${n}: it is in the row: $($r.Rows[0].Message)"
         }
-        # The finished line is masked once more when it is written (Write-ErrorEntry, as every
-        # entry). Made up to show it: a password with one space in it, and a text that holds it
-        # with a line break where the space is, so that it is found only after the fold. Only the
-        # [winrm] line is checked here: the failure's own entry in the same log, the row and the
-        # screen do not mask this made-up password (each masks the text as it is, before its
-        # lines are joined or split, and finds a password only as it was registered).
+        # A password with one space in it, and a text that holds it with a line break and an
+        # indent where the space is (made up). Since 2026-12-11 Protect-Text finds a password
+        # whose white space was changed, so the [winrm] line, the failure's own entry in the same
+        # log, the row and the screen all mask it (before, only the [winrm] line did, once it was
+        # folded).
         $script:SecretValues.Clear(); Register-Secret 'Pa55 word-one-space'
         $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server connector1.example.local failed with the following error message : The password <Pa55`r`n   word-one-space> was not taken.")
         $f = Join-Path $w 'errors-folded.log'
-        $null = Invoke-RunLoop -Fail @{ 'connector1.example.local' = [System.Management.Automation.ErrorRecord]::new($e, 'X,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null) } -ErrorLog $f
+        $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = [System.Management.Automation.ErrorRecord]::new($e, 'X,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null) } -ErrorLog $f
         $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[ERROR\] \[winrm\] ' })
         Assert-Equal $d.Count 1 'found after the fold: [winrm] lines'
         Assert-True ($d[0] -match 'The password <\*{8}> was not taken\.' -and $d[0] -notmatch 'Pa55|word-') "found after the fold: the finished line is not masked: $($d[0])"
+        $text = Get-Content -Raw -LiteralPath $f
+        Assert-True ($text -notmatch 'Pa55|word-') "line break and indent: the password, or a part of it, is in the error log: $text"
+        Assert-True ($text -cmatch '\[ERROR\] \[upgrade\] connector1\.example\.local: [^\r\n]*The password <\*{8}> was not taken\.') "line break and indent: the failure's own entry is not masked: $text"
+        Assert-True ($r.Rows[0].Message -match 'The password <\*{8}> was not taken\.' -and $r.Rows[0].Message -notmatch 'Pa55|word-') "line break and indent: the row is not masked: $($r.Rows[0].Message)"
+        foreach ($s in $r.Said) { Assert-True ($s -notmatch 'Pa55|word-') "line break and indent: the password is on the screen: $s" }
         # the builder by itself gives the value masked, whatever is done with its line afterwards
         $script:SecretValues.Clear(); Register-Secret 'Pa55"word-with-a-quote'
-        Assert-Equal (Get-WinRMFailureDetail -Failure 'it said Pa55"word-with-a-quote here' -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none id=none inner=0 message="it said ******** here"' 'the builder by itself'
+        Assert-Equal (Get-WinRMFailureDetail -Failure 'it said Pa55"word-with-a-quote here' -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none transport=none id=none inner=0 message="it said ******** here"' 'the builder by itself'
     } finally { $script:SecretValues.Clear(); Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM error-log line (transport= added 2026-12-11): WinRM''s own transport message (TransportMessage) right after the codes, folded, quoted and masked as every value; none when the exception has no such property or it is empty; for inner exceptions too; in the real start loop the [winrm] line has it, and the row and the screen are as before' {
+    # Made up: no failed New-PSSession has been seen with its TransportMessage. PowerShell's
+    # transport exception has the property, settable, and empty unless set.
+    $tx = { param([string]$Message, [int]$Code, $Transport) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; if ($null -ne $Transport) { $e.TransportMessage = [string]$Transport }; $e }
+    $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+    Assert-True ([System.Management.Automation.Remoting.PSRemotingTransportException]::new('x').PSObject.Properties['TransportMessage']) 'the transport exception has no TransportMessage, so the cases below test nothing'
+    # WinRM's text, with a line break, two spaces and a double quote in it
+    $wt = "WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred.`r`n  Run `"winrm help config`"."
+    $d = Get-WinRMFailureDetail -Failure (& $rec (& $tx 'Connecting to remote server c1 failed.' -2144108387 $wt) '-2144108387,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate'
+    Assert-Equal $d 'host=c1 auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport="WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. Run ''winrm help config''." id=-2144108387,PSSessionOpenFailed inner=0 message="Connecting to remote server c1 failed."' 'a transport message'
+    # one word: no quotes
+    Assert-True ((Get-WinRMFailureDetail -Failure (& $tx 'm' 5 'Denied.') -HostName 'c1' -Authentication 'Negotiate').Contains(' hresultHex=0x80131501 transport=Denied. id=none ')) 'a transport message of one word'
+    # none: a transport exception whose TransportMessage is not set, is empty or only white space; an exception of another type
+    foreach ($o in @(@{ W = 'not set'; E = (& $tx 'm' 5 $null) }, @{ W = 'empty'; E = (& $tx 'm' 5 '') }, @{ W = 'only white space'; E = (& $tx 'm' 5 " `t`r`n ") }, @{ W = 'another type'; E = [InvalidOperationException]::new('m') })) {
+        $d = Get-WinRMFailureDetail -Failure $o.E -HostName 'c1' -Authentication 'Negotiate'
+        Assert-True ($d -cmatch ' hresultHex=0x[0-9A-F]{8} transport=none id=none inner=0 message=m$') "transport, $($o.W): $d"
+    }
+    # inner exceptions: each has its own transport= after its codes (inner1 a transport exception
+    # with a message, inner2 one without, inner3 of another type)
+    $i3 = [FormatException]::new('third'); $i2 = [System.Management.Automation.Remoting.PSRemotingTransportException]::new('second', $i3); $i1 = [System.Management.Automation.Remoting.PSRemotingTransportException]::new('first', $i2); $i1.TransportMessage = 'The WinRM client cannot process the request.'; $i1.ErrorCode = 53
+    $d = Get-WinRMFailureDetail -Failure ([InvalidOperationException]::new('outer', $i1)) -HostName 'c1' -Authentication 'Negotiate'
+    Assert-Equal $d 'host=c1 auth=Negotiate type=System.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 transport=none id=none inner=3 inner1.type=System.Management.Automation.Remoting.PSRemotingTransportException inner1.code=53 inner1.codeHex=0x00000035 inner1.hresult=-2146233087 inner1.hresultHex=0x80131501 inner1.transport="The WinRM client cannot process the request." inner2.type=System.Management.Automation.Remoting.PSRemotingTransportException inner2.code=0 inner2.codeHex=0x00000000 inner2.hresult=-2146233087 inner2.hresultHex=0x80131501 inner2.transport=none inner3.type=System.FormatException inner3.code=none inner3.codeHex=none inner3.hresult=-2146233033 inner3.hresultHex=0x80131537 inner3.transport=none message=outer' 'inner exceptions'
+    # masked: a registered password in it, also with its white space changed, on the exception and on an inner one
+    try {
+        $script:SecretValues.Clear(); Register-Secret ('Pa55' + '  ' + 'word-in-transport')
+        foreach ($in in ('Pa55' + '  ' + 'word-in-transport'), "Pa55`r`n    word-in-transport", "Pa55`tword-in-transport") {
+            $d = Get-WinRMFailureDetail -Failure (& $tx 'outer' 5 "The password <$in> was refused.") -HostName 'c1' -Authentication 'Negotiate'
+            Assert-True ($d.Contains(' transport="The password <********> was refused." ') -and $d -notmatch 'Pa55|word-') "masked in transport=: $d"
+            $d = Get-WinRMFailureDetail -Failure ([Exception]::new('outer', (& $tx 'inner' 5 "The password <$in> was refused."))) -HostName 'c1' -Authentication 'Negotiate'
+            Assert-True ($d.Contains(' inner1.transport="The password <********> was refused." ') -and $d -notmatch 'Pa55|word-') "masked in inner1.transport=: $d"
+        }
+    } finally { $script:SecretValues.Clear() }
+    # in the real start loop: the 0x80090322 stand-in and a connector not reached, each with WinRM's
+    # text as its transport message; the [winrm] line has it, the rows and the screen are as
+    # without it, in a dry run and a real run
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+        foreach ($kind in 'wrongprincipal', 'unreachable') {
+            foreach ($real in $false, $true) {
+                $s = & $script:WinRMError 'connector1.example.local' $kind
+                $s.Exception.TransportMessage = $(if ($kind -eq 'wrongprincipal') { $script:WrongPrincipalText } else { 'WinRM cannot complete the operation.' })
+                $f = Join-Path $w "$kind-$real.log"
+                $with = Invoke-RunLoop -Services $k -RunAsKind 'signin' -Fail @{ 'connector1.example.local' = $s } -DryRun (-not $real) -ErrorLog $f
+                $plain = Invoke-RunLoop -Services $k -RunAsKind 'signin' -Fail @{ 'connector1.example.local' = $kind } -DryRun (-not $real) -ErrorLog (Join-Path $w "$kind-$real-plain.log")
+                $line = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[ERROR\] \[winrm\] ' })
+                Assert-Equal $line.Count 1 "$kind, real=${real}: [winrm] lines"
+                $want = ' transport="' + (($s.Exception.TransportMessage -replace '\s+', ' ').Trim()) + '" id='
+                Assert-True ($line[0].Contains(' hresultHex=0x80131501' + $want)) "$kind, real=${real}: the transport message is not right after the codes: $($line[0])"
+                Assert-Equal ($line[0] -creplace '^\S+ \[ERROR\] \[winrm\] ', '') (Get-WinRMFailureDetail -Failure $s -HostName 'connector1.example.local' -Authentication 'Negotiate') "$kind, real=${real}: the whole line"
+                Assert-Equal ((@($with.Rows | ForEach-Object { $_.Message }) -join "`n") + '|' + $with.Status + '|' + $with.Stops) ((@($plain.Rows | ForEach-Object { $_.Message }) -join "`n") + '|' + $plain.Status + '|' + $plain.Stops) "$kind, real=${real}: rows, statuses and stops"
+                Assert-Equal ($with.Said -join "`n") ($plain.Said -join "`n") "$kind, real=${real}: the screen"
+                foreach ($x in $with.Said) { Assert-True ($x -notmatch 'transport=') "$kind, real=${real}: the line is on the screen: $x" }
+            }
+        }
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'masking (2026-12-11): a password that holds white space is masked where that white space was changed (folded to one space, a tab, a line break and an indent, cut off its ends), by the Protect-Text and Register-Secret of each of the three scripts; a password whose pieces lie inside another password, as typed or with its white space changed, never leaves a part of that other one shown, in either order of registration; characters that mean something in a regular expression are taken as they are; one with fewer than 4 characters that are not white space is found only as typed, and one of only white space not at all, so neither hides ordinary text (the run''s own messages included)' {
+    # Every password here is made up at run time. Each script's own Protect-Text and
+    # Register-Secret are loaded by themselves (the case that compares the three texts would
+    # also catch a difference).
+    $sp = ' '
+    foreach ($src in @(@{ N = 'orchestrator'; A = $oast }, @{ N = 'helper'; A = $hast }, @{ N = 'wrapper'; A = $wast })) {
+        $fn = $src.A.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Protect-Text' }, $true)
+        Assert-True $fn "the $($src.N) has no Protect-Text"
+        $rs = $src.A.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Register-Secret' }, $true)
+        Assert-True $rs "the $($src.N) has no Register-Secret"
+        $n = $src.N
+        & {
+            . ([scriptblock]::Create($fn.Extent.Text))
+            . ([scriptblock]::Create($rs.Extent.Text))
+            try {
+                # the core of a password with its white space replaced by $Ws
+                $vary = { param([string]$S, [string]$Ws) ($S.Trim() -split '\s+') -join $Ws }
+                $pws = @(('Pa55' + $sp + $sp + 'word-two-spaces'), ('Pa55' + "`t" + 'word-a-tab'), ('Pa55' + "`r`n" + 'word-a-line-break'), ($sp + 'Pa55' + $sp + 'word-spaces-round-it' + $sp), ('Pa55' + $sp + 'two' + $sp + $sp + $sp + 'gaps'))
+                foreach ($pw in $pws) {
+                    $script:SecretValues.Clear(); Register-Secret $pw
+                    $label = ($pw -replace "`r", '\r' -replace "`n", '\n' -replace "`t", '\t')
+                    $texts = @("said <$pw> here", ('said <' + $pw.Trim() + '> here'))
+                    foreach ($ws in ' ', "`t", "`r`n    ", "`n`t", '   ', ("`r`n" + $sp + $sp)) { $texts += ('said <' + (& $vary $pw $ws) + '> here') }
+                    foreach ($t in $texts) {
+                        $m = Protect-Text $t
+                        Assert-Equal $m 'said <********> here' "${n}, password '$label', text '$($t -replace "`r", '\r' -replace "`n", '\n' -replace "`t", '\t')'"
+                    }
+                    # at the very start and end of a text, and twice in one text
+                    Assert-Equal (Protect-Text (& $vary $pw ' ')) '********' "${n}, password '$label': the whole text, folded"
+                    Assert-Equal (Protect-Text ((& $vary $pw "`t") + ' / ' + (& $vary $pw "`n  "))) '******** / ********' "${n}, password '$label': twice"
+                    # not a password: the same pieces with other text between them
+                    $other = ($pw.Trim() -split '\s+') -join ' x '
+                    Assert-Equal (Protect-Text "said <$other> here") "said <$other> here" "${n}, password '$label': other text between its pieces"
+                }
+                # characters that mean something in a regular expression ('.', '*', '(', '$1', a backslash), in a password with white space
+                $script:SecretValues.Clear()
+                $meta = 'P.5*(' + $sp + $sp + 'x$1\y'
+                Register-Secret $meta
+                Assert-Equal (Protect-Text 'a P.5*( x$1\y b') 'a ******** b' "${n}: regular-expression characters, folded"
+                Assert-Equal (Protect-Text "a P.5*(`r`n  x`$1\y b") 'a ******** b' "${n}: regular-expression characters, a line break"
+                foreach ($t in 'a PA5*( x$1\y b', 'a P.55( x$1\y b', 'a P.5*( x$1y b', 'a P.5*( x1\y b', 'a P.5*(x$1\y b') { Assert-Equal (Protect-Text $t) $t "${n}: taken as a pattern, '$t' was masked" }
+                # the replacement is the same eight asterisks, never what '$1' would put there
+                Assert-Equal (Protect-Text ('[' + $meta + ']')) '[********]' "${n}: as registered"
+                # longest first: a password that holds another, with its white space changed, is masked whole
+                $script:SecretValues.Clear(); Register-Secret ('Pa55' + $sp + $sp + 'word'); Register-Secret ('Pa55' + $sp + $sp + 'word' + $sp + $sp + 'more')
+                Assert-Equal (Protect-Text "x Pa55 word`tmore y") 'x ******** y' "${n}: the longer password, folded, masked whole"
+                # Two passwords where the pieces of one lie inside the other (as typed, or with its
+                # white space changed), the first of each pair as long as the other or longer as
+                # typed, through white space of its own: in either order of registration the other
+                # is masked whole, as typed and with its white space changed. With the list kept by
+                # full length, the first one's looser search would run first and leave the other's
+                # end shown ('********1', '********-longer').
+                $pairs = @(
+                    @(('foo' + $sp + $sp + 'bar'), ('foo' + $sp + 'bar1')),
+                    @(($sp + $sp + $sp + $sp + 'Summer' + $sp + '2026'), ('Summer' + $sp + '2026!x')),
+                    @(('Pa55' + ($sp * 10) + 'word'), ('Pa55' + $sp + 'word-longer')),
+                    @(('Spring' + $sp + $sp + 'Rain'), ('Spring' + $sp + 'Rain!')),
+                    @(('Blue' + ($sp * 8) + 'Sky1'), ('Blue' + $sp + 'Sky1-Extra')))
+                foreach ($pr in $pairs) {
+                    foreach ($order in @(@($pr[0], $pr[1]), @($pr[1], $pr[0]))) {
+                        $script:SecretValues.Clear(); foreach ($pw in $order) { Register-Secret $pw }
+                        $label = ($order -join ' + ')
+                        $other = $pr[1]
+                        foreach ($t in @($other, ($other -replace ' ', '  '), ($other -replace ' ', "`t"), ($other -replace ' ', "`r`n    "))) {
+                            Assert-Equal (Protect-Text "said <$t> here") 'said <********> here' "${n}: registered '$label', text '$($t -replace "`r", '\r' -replace "`n", '\n' -replace "`t", '\t')'"
+                        }
+                        Assert-Equal (Protect-Text ('said <' + $pr[0] + '> here')) 'said <********> here' "${n}: registered '$label', the first as typed"
+                    }
+                }
+                # The list: longest first by the characters that are not white space, then by full
+                # length; once each; one of only white space last
+                $script:SecretValues.Clear(); foreach ($pw in ('foo' + $sp + $sp + 'bar'), 'abcd', ('foo' + $sp + 'bar1'), '   ', ($sp + 'foobar'), 'foobar') { Register-Secret $pw }
+                Assert-Equal ($script:SecretValues -join '|') ('foo bar1|foo  bar|' + $sp + 'foobar|foobar|abcd|   ') "${n}: the order of the list"
+                # Fewer than 4 characters that are not white space: masked only as registered, never
+                # with its white space changed, so it hides no ordinary text; one of only white space
+                # not at all. The run's own messages are among that text: the stop after a refused
+                # WinRM sign-in or run-as task, and the wait for the task, read them (two letters
+                # and two spaces, as 'n  t', would otherwise hide 'n t' in 'sign in to').
+                $script:SecretValues.Clear(); Register-Secret ('a b' + $sp); Register-Secret ($sp + $sp + 'cd'); Register-Secret ('    '); Register-Secret ($sp + 'ab' + $sp + 'c')
+                foreach ($t in "grab a`tbite", 'a  b c', "x`tcd y", 'abcd', "a    b`tc", "x ab`tc y", 'x ab  c y') { Assert-Equal (Protect-Text $t) $t "${n}: a password with fewer than 4 characters that are not white space, or one of only white space, hid ordinary text in '$t'" }
+                Assert-Equal (Protect-Text 'x a b y') 'x ********y' "${n}: a short trimmed password is still masked as registered (4 characters)"
+                Assert-Equal (Protect-Text 'x ab c y') 'x******** y' "${n}: 3 characters that are not white space, still masked as registered"
+                $msgs = @('Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.', 'Could not start the task as EXAMPLE\admin: The user name or password is incorrect.', 'The work is running on this server as a scheduled task under EXAMPLE\admin.', 'transport=none id=none inner=0')
+                foreach ($pw in ('n' + $sp + $sp + 't'), ('t' + $sp + $sp + 't'), ('s' + $sp + $sp + 'a'), ('e' + $sp + $sp + 'i'), ('as' + "`t" + 'a')) {
+                    $script:SecretValues.Clear(); Register-Secret $pw
+                    foreach ($t in $msgs) { Assert-Equal (Protect-Text $t) $t "${n}: password '$($pw -replace "`t", '\t')' hid part of '$t'" }
+                    Assert-Equal (Protect-Text "x${pw}y") 'x********y' "${n}: password '$($pw -replace "`t", '\t')' as typed"
+                }
+                # 4 characters that are not white space: found with its white space changed
+                $script:SecretValues.Clear(); Register-Secret ($sp + 'ab' + $sp + 'cd')
+                Assert-Equal (Protect-Text "x ab`tcd y") 'x ******** y' "${n}: 4 characters that are not white space, a tab"
+                $script:SecretValues.Clear(); Register-Secret ('a' + $sp + 'b' + $sp + 'c' + $sp + 'd')
+                Assert-Equal (Protect-Text "x a  b`tc`r`n d y") 'x ******** y' "${n}: 4 one-character pieces, white space changed"
+                # nothing registered, an empty text, $null: unchanged
+                $script:SecretValues.Clear()
+                Assert-Equal (Protect-Text "a  b`tc") "a  b`tc" "${n}: nothing registered"
+                Assert-Equal (Protect-Text '') '' "${n}: an empty text"
+            } finally { $script:SecretValues.Clear() }
+        }
+    }
+}
+Invoke-TestCase 'masking (2026-12-11): a refused WinRM sign-in whose WinRM text holds a password with two spaces, a tab, or a line break and an indent where its space is: masked on the screen, in the row (the CSV and the summary), in the failure''s own error-log entry and in the [winrm] line (its message and its transport message), in a dry run and a real run; and in the audit line''s detail' {
+    # Made up: no WinRM error is known to hold a password. Before 2026-12-11 the reason of a
+    # refused sign-in was folded before it was masked, so such a password stayed in the row and
+    # on the screen.
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    $sp = ' '
+    $keep = @{ AuditPath = $script:AuditPath; AuditWritten = $script:AuditWritten; RunConcluded = $script:RunConcluded; Supplied = $script:Supplied; Started = $script:Started; Name = $script:Name; Version = $script:Version; AuditAccounts = $script:AuditAccounts }
+    try {
+        # Bit: a part of the password that must be nowhere. The last: a password whose trimmed
+        # form is under 4 characters, as typed in the text, so that only masking before the fold
+        # finds it.
+        $shapes = @(
+            @{ Pw = ('Pa55' + $sp + $sp + 'word-two-spaces'); In = ('Pa55' + $sp + $sp + 'word-two-spaces'); Bit = 'Pa55|word-' },
+            @{ Pw = ('Pa55' + $sp + $sp + 'word-two-spaces'); In = ('Pa55' + $sp + 'word-two-spaces'); Bit = 'Pa55|word-' },
+            @{ Pw = ('Pa55' + "`t" + 'word-a-tab'); In = ('Pa55' + "`t" + 'word-a-tab'); Bit = 'Pa55|word-' },
+            @{ Pw = ('Pa55' + $sp + 'word-one-space'); In = ('Pa55' + "`r`n    " + 'word-one-space'); Bit = 'Pa55|word-' },
+            @{ Pw = ('Pq7' + $sp + $sp); In = ('Pq7' + $sp + $sp); Bit = 'Pq7' })
+        $n = 0
+        foreach ($o in $shapes) {
+            foreach ($real in $false, $true) {
+                $n++
+                $script:SecretValues.Clear(); Register-Secret $o.Pw
+                $winrm = "Access is denied for <$($o.In)>."
+                $text = "Connecting to remote server connector1.example.local failed with the following error message : $winrm`r`n  For more information, see the about_Remote_Troubleshooting Help topic."
+                $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($text); $e.ErrorCode = 5; $e.TransportMessage = $winrm
+                $rec = [System.Management.Automation.ErrorRecord]::new($e, 'AccessDenied,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null)
+                $rec.ErrorDetails = [System.Management.Automation.ErrorDetails]::new("[connector1.example.local] $text")
+                $f = Join-Path $w "errors$n.log"
+                $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = $rec } -DryRun (-not $real) -ErrorLog $f
+                $p = "shape $n (real=$real)"
+                # refused, so the tenant and the run stop as before
+                Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' "${p}: statuses"
+                Assert-Equal $r.Stops $script:Stop1 "${p}: the stop"
+                # the row, which is the CSV's Message and the summary's line (the summary masks it once more)
+                Assert-Equal $r.Rows[0].Message 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied for <********>.' "${p}: the row"
+                Assert-Equal (Protect-Text $r.Rows[0].Message) $r.Rows[0].Message "${p}: the summary line"
+                # the screen (the failure's own entry is said there)
+                Assert-True (@($r.Said | Where-Object { $_ -like 'connector1.example.local: Could not sign in to * Access is denied for <`*`*`*`*`*`*`*`*>.' }).Count -eq 1) "${p}: the failure is not on the screen, masked: $($r.Said -join ' | ')"
+                foreach ($s in $r.Said) { Assert-True ($s -notmatch $o.Bit) "${p}: the password is on the screen: $s" }
+                # the error log: nowhere in it; its own entry and the [winrm] line masked
+                $all = Get-Content -Raw -LiteralPath $f
+                Assert-True ($all -notmatch $o.Bit) "${p}: the password, or a part of it, is in the error log: $all"
+                Assert-True ($all -cmatch '\[ERROR\] \[upgrade\] connector1\.example\.local: Could not sign in to connector1\.example\.local over WinRM as EXAMPLE\\admin: Access is denied for <\*{8}>\.') "${p}: the failure's own entry: $all"
+                $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[ERROR\] \[winrm\] ' })
+                Assert-Equal $d.Count 1 "${p}: [winrm] lines"
+                Assert-True ($d[0].Contains(' transport="Access is denied for <********>." ') -and $d[0].Contains(': Access is denied for <********>. For more information')) "${p}: the [winrm] line: $($d[0])"
+            }
+        }
+        # The audit line's detail (the orchestrator's own Write-AuditEntry, by its text): a detail
+        # is folded to one line, so it is masked before that. A run's detail can hold an error's
+        # text (Stop-Run gives its message; an unexpected error gives the exception's).
+        $wa = $oast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Write-AuditEntry' }, $true)
+        Assert-True $wa 'the orchestrator has no Write-AuditEntry'
+        $m = 0
+        foreach ($o in $shapes) {
+            $m++
+            & {
+                . ([scriptblock]::Create($wa.Extent.Text))
+                $Mode = 'WinRM'; $DryRun = $true
+                $script:SecretValues.Clear(); Register-Secret $o.Pw
+                $script:AuditPath = Join-Path $w "audit$m.log"; $script:AuditWritten = $false; $script:RunConcluded = $false
+                $script:Supplied = [System.Collections.Generic.HashSet[string]]::new(); $script:Started = Get-Date; $script:Name = 'Invoke-AccessConnectorUpgrade.ps1'; $script:Version = 'test'
+                $script:AuditAccounts = [System.Collections.Generic.List[string]]::new()
+                Write-AuditEntry -Outcome FAILED -Stage 'unexpected' -Detail ("Could not sign in to connector1.example.local over WinRM: Access is denied for <$($o.In)>.`r`n  Try again.")
+                $line = @(Get-Content -LiteralPath $script:AuditPath)[-1]
+                Assert-True ($line -notmatch $o.Bit) "audit shape ${m}: the password is in the audit line: $line"
+                Assert-True ($line.EndsWith(' detail="Could not sign in to connector1.example.local over WinRM: Access is denied for <********>. Try again."')) "audit shape ${m}: the detail: $line"
+            }
+        }
+    } finally {
+        $script:SecretValues.Clear()
+        foreach ($k in $keep.Keys) { Set-Variable -Scope Script -Name $k -Value $keep[$k] }
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+Invoke-TestCase 'masking order (2026-12-11, by the syntax tree of the three scripts): Protect-Text is never given a text that was trimmed, folded, split or had text replaced in the same expression, and neither is a function that masks what it is given (Say, Write-ErrorEntry, Write-AuditEntry, Write-Audit, Stop-Run, Write-RemoteLine); an error''s text (an exception message, ErrorDetails, the failing line, the call stack) is changed only after it is masked; and every fold of white space masks first, except in Discover, which asks no password' {
+    $isPT = { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Protect-Text' }
+    $fnOf = { param($n) $p = $n; while ($p -and $p -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $p = $p.Parent }; if ($p) { $p.Name } else { '<main>' } }
+    $changes = { param($n, [string[]]$Members) ($n -is [System.Management.Automation.Language.BinaryExpressionAst] -and "$($n.Operator)" -match 'replace$|split$') -or ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and "$($n.Member.Extent.Text)" -in $Members) }
+    # Discover reads connectors with no password asked or registered, so nothing there is masked
+    $discover = @('Invoke-ConnectorDiscovery', 'ConvertTo-DiscoveredRows')
+    $bad = [System.Collections.Generic.List[string]]::new(); $calls = 0; $folds = 0; $sinkCalls = 0
+    $sinks = @('Say', 'Write-ErrorEntry', 'Write-AuditEntry', 'Write-Audit', 'Stop-Run', 'Write-RemoteLine')
+    foreach ($src in @(@{ N = 'orchestrator'; A = $oast }, @{ N = 'helper'; A = $hast }, @{ N = 'wrapper'; A = $wast })) {
+        foreach ($c in $src.A.FindAll($isPT, $true)) {
+            $calls++
+            foreach ($el in @($c.CommandElements | Select-Object -Skip 1)) {
+                if ($el.Find({ param($n) & $changes $n @('Trim', 'TrimEnd', 'TrimStart', 'Split', 'Replace') }, $true)) { $bad.Add("$($src.N) line $($c.Extent.StartLineNumber) ($(& $fnOf $c)), changed before it is masked: $($c.Extent.Text)") }
+            }
+        }
+        # The functions that mask what they are given: a text changed in their arguments is changed
+        # before it is masked, unless what is changed was masked first. The one exception, a text
+        # the wrapper builds itself from versions and fixed words, holds no password.
+        $fixed = @("`$installAction.TrimEnd('.')")
+        foreach ($c in $src.A.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -in $sinks }, $true)) {
+            if ((& $fnOf $c) -in $discover) { continue }
+            $sinkCalls++
+            foreach ($el in @($c.CommandElements | Select-Object -Skip 1)) {
+                foreach ($h in @($el.FindAll({ param($n) & $changes $n @('Trim', 'TrimEnd', 'TrimStart', 'Split', 'Replace') }, $true))) {
+                    $target = $(if ($h -is [System.Management.Automation.Language.BinaryExpressionAst]) { $h.Left } else { $h.Expression })
+                    if ($target.Find($isPT, $true) -or $h.Extent.Text -in $fixed) { continue }
+                    # one inside a call of Protect-Text is reported above
+                    $q = $h.Parent; $under = $false
+                    while ($q -and $q -ne $c) { if (& $isPT $q) { $under = $true; break }; $q = $q.Parent }
+                    if (-not $under) { $bad.Add("$($src.N) line $($h.Extent.StartLineNumber) ($(& $fnOf $c)), changed before $($c.GetCommandName()) masks it: $($h.Extent.Text)") }
+                }
+            }
+        }
+        foreach ($n in $src.A.FindAll({ param($x) & $changes $x @('Trim', 'TrimEnd', 'TrimStart', 'Substring', 'Split', 'Replace') }, $true)) {
+            if ((& $fnOf $n) -in $discover) { continue }
+            $target = $(if ($n -is [System.Management.Automation.Language.BinaryExpressionAst]) { $n.Left } else { $n.Expression })
+            if ($target.Extent.Text -match '\.Exception\.Message|InvocationInfo\.Line|ScriptStackTrace|ErrorDetails\.Message' -and -not $target.Find($isPT, $true)) { $bad.Add("$($src.N) line $($n.Extent.StartLineNumber) ($(& $fnOf $n)), an error's text changed before it is masked: $($n.Extent.Text)") }
+        }
+        foreach ($b in $src.A.FindAll({ param($x) $x -is [System.Management.Automation.Language.BinaryExpressionAst] -and "$($x.Operator)" -match 'replace$' -and $x.Right.Extent.Text -match "^@?\(?'\\s\+',\s*' '" }, $true)) {
+            $folds++
+            if ((& $fnOf $b) -in $discover) { continue }
+            if (-not $b.Left.Find($isPT, $true)) { $bad.Add("$($src.N) line $($b.Extent.StartLineNumber) ($(& $fnOf $b)), white space folded before it is masked: $($b.Extent.Text)") }
+        }
+    }
+    Assert-True ($calls -ge 30 -and $folds -ge 15 -and $sinkCalls -ge 300) "too few calls of Protect-Text ($calls), folds ($folds) or calls of the functions that mask ($sinkCalls) were found, so the lines above prove little"
+    Assert-Equal ($bad -join ' || ') '' 'text changed before it is masked'
+}
+Invoke-TestCase 'masking order (2026-12-11): the first SSH step''s message is masked before it is cut to 500 characters, each line the connector wrote is masked before it is trimmed, the staging folder step''s answer before it is trimmed, and an error record ssh passed on is masked once decoded and its elements put together, before it is split into lines' {
+    try {
+        $c = [pscustomobject]@{ Host = 'connector1.example.local'; SshUser = 'administrator' }
+        $script:SecretValues.Clear(); Register-Secret 'Pa55word-in-a-long-message'
+        # the password across the 500th character: cut first, its first part would stay
+        $m = Get-SshStepError -Conn $c -Result ([pscustomobject]@{ ExitCode = 1; Lines = @(); Errors = @(('x' * 490) + ' Pa55word-in-a-long-message tail'); TimedOut = $false }) -What 'create X'
+        Assert-True ($m -notmatch 'Pa55|word-in' -and $m.Contains(' ********')) "cut, then masked: $m"
+        # ssh not reached: the same
+        $m = Get-SshStepError -Conn $c -Result ([pscustomobject]@{ ExitCode = 255; Lines = @(); Errors = @(('y' * 495) + ' Pa55word-in-a-long-message'); TimedOut = $false }) -What 'create X'
+        Assert-True ($m -notmatch 'Pa55|word-in') "ssh not reached, cut, then masked: $m"
+        # a password with a short trimmed core and white space at its end, at the end of a line that is trimmed
+        $script:SecretValues.Clear(); Register-Secret ('Pq7' + '  ')
+        $m = Get-SshStepError -Conn $c -Result ([pscustomobject]@{ ExitCode = 1; Lines = @(); Errors = @('it said Pq7  '); TimedOut = $false }) -What 'create X'
+        Assert-True ($m -notmatch 'Pq7' -and $m.EndsWith('it said ********')) "trimmed, then masked: $m"
+        # the same at the end of a line the connector wrote on standard output, which is trimmed
+        $m = Get-SshStepError -Conn $c -Result ([pscustomobject]@{ ExitCode = 1; Lines = @('it said Pq7  ', 'and more'); Errors = @(); TimedOut = $false }) -What 'create X'
+        Assert-True ($m -notmatch 'Pq7' -and $m.Contains('it said ******** / and more')) "a line on standard output, trimmed, then masked: $m"
+        # the staging folder step's answer, at its end (the answer is trimmed)
+        & {
+            function Invoke-SshPs { param($Conn, [string]$ScriptText, [int]$TimeoutSec, [switch]$ViaInput) [pscustomobject]@{ ExitCode = 0; Lines = @('STAGE_FOLDER: refused for Pq7  '); Errors = @(); TimedOut = $false } }
+            function Get-StageFolderScript { '' }
+            $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'; $SshKey = ''; $runAs = @{}
+            $e = $null
+            try { Send-PayloadSsh -Conn $c -T @{ Name = 'TENANT1' } } catch { $e = $_.Exception.Message }
+            Assert-True ($e -and $e -notmatch 'Pq7' -and $e.Contains(': refused for ********. Nothing was copied.')) "the staging folder step's answer, trimmed, then masked: $e"
+        }
+        # a CLIXML error record that holds a password with a line break and an indent where its space is
+        $script:SecretValues.Clear(); Register-Secret 'Pa55 word-in-a-record'
+        $x = "#< CLIXML`r`n" + '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">it said Pa55_x000D__x000A_    word-in-a-record there_x000D__x000A_</S></Objs>' + "`r`n"
+        $out = @(ConvertFrom-RemoteErrorText $x)
+        Assert-Equal ($out -join ' / ') 'it said ******** there' 'a record: masked before it is split'
+        # the same password split across two elements at its space, as Windows PowerShell writes a
+        # long line it wraps; and the next element of the record still on a line of its own
+        $x2 = "#< CLIXML`r`n" + '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">it said Pa55 _x000D__x000A_</S><S S="Error">word-in-a-record there_x000D__x000A_</S><S S="Error">At line:1 char:1_x000D__x000A_</S><S S="Error">no line break</S><S S="Error">next</S></Objs>' + "`r`n"
+        Assert-Equal (@(ConvertFrom-RemoteErrorText $x2) -join ' / ') 'it said ******** there / no line break / next' 'a record split across two elements: masked once they are put together'
+        $script:SecretValues.Clear()
+        Assert-Equal (@(ConvertFrom-RemoteErrorText $x2) -join ' / ') 'it said Pa55 / word-in-a-record there / no line break / next' 'nothing registered: each element on a line of its own, as before'
+        # an ssh line with the short password at its end, trimmed
+        $script:SecretValues.Clear(); Register-Secret ('Pq7' + '  ')
+        Assert-Equal (@(ConvertFrom-RemoteErrorText "ssh: it said Pq7  `r`n") -join ' / ') 'ssh: it said ********' 'an ssh line: masked before it is trimmed'
+        # nothing registered: as before
+        $script:SecretValues.Clear()
+        Assert-Equal (@(ConvertFrom-RemoteErrorText $x) -join ' / ') 'it said Pa55 / word-in-a-record there' 'nothing registered: the record as before'
+    } finally { $script:SecretValues.Clear() }
+}
+# The orchestrator's part from the line after its '-Mode WinRM needs Windows' stop (this suite
+# runs where that stop would end a WinRM run) to the end of the prompts for passwords and accounts
+# ('$results = ...'): the notes before the plan, the plan, the SSH sign-in check, YES and the
+# prompts. Invoke-PromptPart runs it with stand-ins that note each call, in order (Events):
+# 'say:<level>:<text>' for Say, 'warn:<text>' for Write-UiWarn, 'section:<text>' for a heading,
+# 'yes' for the YES prompt, 'cred:<message>' for an account prompt, 'secret:<prompt>' for a
+# password prompt, 'stop:<message>' for Stop-Run (which throws). Two changes to its text, made
+# by its syntax tree: [Console]::IsInputRedirected reads $false (the suite's own input may be
+# redirected), and an exit statement throws (it would end the suite).
+$script:PromptPart = $null
+$j0 = $orchText.IndexOf("if (`$Mode -eq 'WinRM' -and -not `$IsWindows) { Stop-Run ")
+if ($j0 -ge 0 -and $orchText.IndexOf("if (`$Mode -eq 'WinRM' -and -not `$IsWindows) { Stop-Run ", $j0 + 1) -lt 0) {
+    $j0 = $orchText.IndexOf("`n", $j0) + 1
+    $j1 = $orchText.IndexOf("`n`$results = [System.Collections.Generic.List[object]]::new()`n", $j0)
+    if ($j1 -gt $j0) {
+        $pt = $orchText.Substring($j0, $j1 - $j0)
+        $ptAst = [scriptblock]::Create($pt).Ast
+        $swap = @(@($ptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExitStatementAst] }, $true) | ForEach-Object { @{ At = $_.Extent.StartOffset; End = $_.Extent.EndOffset; Text = "throw 'EXIT'" } }) +
+            @($ptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.MemberExpressionAst] -and $n.Extent.Text -eq '[Console]::IsInputRedirected' }, $true) | ForEach-Object { @{ At = $_.Extent.StartOffset; End = $_.Extent.EndOffset; Text = '$false' } }))
+        foreach ($s in @($swap | Sort-Object { $_.At } -Descending)) { $pt = $pt.Substring(0, $s.At) + $s.Text + $pt.Substring($s.End) }
+        $script:PromptPart = [scriptblock]::Create($pt)
+    }
+}
+function Invoke-PromptPart { param([string]$PartMode = 'WinRM', [object[]]$Groups, [bool]$DryRun = $true, [string]$Auth = 'Negotiate', [bool]$WithYes = $false)
+    # $Groups: the selected fleet groups (hashtables with Name, Services, Installer, ConfigFile and,
+    # for a Kerberos group, Pfx), two connectors each, connector1 to connector<2n>.example.local.
+    # $planTenants keeps the first group of each name, as the orchestrator's does.
+    if (-not $script:PromptPart) { throw "the part between the WinRM stop and the end of the prompts was not found in the orchestrator" }
+    $Mode = $PartMode; $Authentication = $Auth; $Yes = $WithYes; $Parallel = $false; $ParallelTenants = $false; $SkipDomainCheck = $false
+    $Credential = $null; $RunAsCredential = $null; $Connector = $null; $SshKey = ''; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'
+    $FleetConfig = 'fleet.psd1'; $fleetWhy = 'a test'
+    $plan = [System.Collections.Generic.List[object]]::new(); $planTenants = [System.Collections.Generic.List[object]]::new()
+    $c = 0
+    foreach ($g in $Groups) { if ($planTenants.Name -notcontains $g.Name) { $planTenants.Add($g) }; foreach ($i in 1, 2) { $c++; $plan.Add([pscustomobject]@{ Tenant = $g; Host = "connector$c.example.local"; SshUser = 'administrator' }) } }
+    $events = [System.Collections.Generic.List[string]]::new()
+    # a made-up password, new at each prompt
+    $pw = { $s = [securestring]::new(); foreach ($ch in ('made-up-' + [guid]::NewGuid().ToString('N').Substring(0, 12)).ToCharArray()) { $s.AppendChar($ch) }; $s }
+    function Say { param([string]$Message, [string]$Level = 'INFO') $events.Add("say:${Level}:$Message") }
+    function Write-UiWarn { param([string]$T, [string]$I) $events.Add("warn:$T") }
+    function Write-UiSection { param([string]$Text) $events.Add("section:$Text") }
+    function Read-UiConfirm { param([string]$Prompt) $events.Add('yes'); 'YES' }
+    function Read-UiSecret { param([string]$Prompt) $events.Add('secret:' + $Prompt.Trim()); & $pw }
+    function Read-UiCredential { param([string]$Message) $events.Add("cred:$Message"); [pscredential]::new('EXAMPLE\admin', (& $pw)) }
+    function Stop-Run { param([string]$Message, [string]$Stage) $events.Add("stop:$Message"); throw "Stop-Run: $Message" }
+    function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record, [switch]$LogOnly) $events.Add("error:$Message") }
+    function Write-UiBlank { }
+    function Write-Host { param($Object, [switch]$NoNewline) }
+    function Get-HangingLines { param([string]$Text, [int]$Hang, [int]$Width) $Text }
+    function Format-TenantOptions { param($T) '' }
+    function Add-AuditAccount { param([string]$Role, [string]$Name) }
+    function Invoke-SshPs { param($Conn, [string]$ScriptText, [int]$TimeoutSec, [switch]$ViaInput) [pscustomobject]@{ ExitCode = 0; Lines = @('signin-ok'); Errors = @(); TimedOut = $false } }
+    $keepEnv = $env:AC_UPGRADE_RUNAS_SYSTEM; $stopped = ''
+    try {
+        Remove-Item -LiteralPath Env:AC_UPGRADE_RUNAS_SYSTEM -ErrorAction SilentlyContinue
+        try { . $script:PromptPart } catch { $stopped = $_.Exception.Message }
+    } finally { if ($null -ne $keepEnv) { $env:AC_UPGRADE_RUNAS_SYSTEM = $keepEnv }; $script:SecretValues.Clear() }
+    $ev = @($events)
+    $first = { param([string]$Like) for ($i = 0; $i -lt $ev.Count; $i++) { if ($ev[$i] -like $Like) { return $i } }; -1 }
+    $prompts = @(for ($i = 0; $i -lt $ev.Count; $i++) { if ($ev[$i] -like 'cred:*' -or $ev[$i] -like 'secret:*') { $i } })
+    [pscustomobject]@{ Events = $ev; Stopped = $stopped
+        Notes = @($ev | Where-Object { $_ -like 'say:*:`[note`] -Mode WinRM:*' } | ForEach-Object { $_ -replace '^say:[A-Z]+:', '' })
+        NoteLevels = @($ev | Where-Object { $_ -like 'say:*:`[note`] -Mode WinRM:*' } | ForEach-Object { ($_ -split ':')[1] })
+        LastNote = $(for ($i = $ev.Count - 1; $i -ge 0; $i--) { if ($ev[$i] -like 'say:*:`[note`] -Mode WinRM:*') { $i; break } }) -as [int]
+        Yes = (& $first 'yes'); FirstPrompt = $(if ($prompts.Count) { $prompts[0] } else { -1 }); Prompts = $prompts.Count
+        Creds = @($ev | Where-Object { $_ -like 'cred:*' }).Count } }
+Invoke-TestCase '-Mode WinRM note (2026-12-11): a group with Kerberos Auth Service gets a note, word for word, before the plan, before YES and before the first account or password prompt, in a dry run and a real run; once for each such group, in plan order, a second group of the same name included; for every -Authentication value; never for -Mode SSH or a group without it; it stops nothing' {
+    $k = @{ Name = 'TENANT1'; Services = 'DirectorySyncService,UserAuthService,KerberosAuthService,VirtualAppService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json'; Pfx = 'ChildCerts/connector.pfx' }
+    $nok = @{ Name = 'TENANT2'; Services = 'DirectorySyncService,UserAuthService,VirtualAppService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json' }
+    $k3 = @{ Name = 'TENANT3'; Services = 'kerberosauthservice,UserAuthService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json' }
+    # word for word, with the group's name
+    $want1 = '[note] -Mode WinRM: TENANT1 has Kerberos Auth Service. WinRM may not be able to sign in to its connectors by name (0x80090322): the Kerberos set-up can give the name WinRM asks for to an account of its own. If so, each of its connectors the run tries fails at the sign-in, with nothing changed on it. -Mode SSH is the proven route for such a group.'
+    Assert-Equal (Get-WinRMKerberosNote 'TENANT1') $want1 'the note'
+    Assert-Equal (Get-WinRMKerberosNote 'TENANT3') ($want1 -replace 'TENANT1', 'TENANT3') 'the note names the group given'
+    # a dry run and a real run (asked YES), the Kerberos group first or second
+    foreach ($order in @(@($k, $nok), @($nok, $k))) {
+        foreach ($real in $false, $true) {
+            $p = "groups $(($order | ForEach-Object { $_.Name }) -join ','), real=$real"
+            $r = Invoke-PromptPart -Groups $order -DryRun (-not $real)
+            Assert-Equal $r.Stopped '' "${p}: the part stopped"
+            Assert-Equal ($r.Notes -join ' || ') $want1 "${p}: the notes"
+            Assert-Equal ($r.NoteLevels -join ',') 'WARN' "${p}: the note's level"
+            Assert-True ($r.LastNote -lt (& { for ($i = 0; $i -lt $r.Events.Count; $i++) { if ($r.Events[$i] -like 'section:PLAN - mode WinRM*') { return $i } }; 99999 })) "${p}: the note is not before the plan: $($r.Events -join ' | ')"
+            Assert-True ($r.FirstPrompt -gt $r.LastNote) "${p}: the note is not before the first account or password prompt: $($r.Events -join ' | ')"
+            Assert-Equal $r.Creds 2 "${p}: the WinRM sign-in was not asked for each group (the note stopped something)"
+            if ($real) { Assert-True ($r.Yes -gt $r.LastNote -and $r.Yes -lt $r.FirstPrompt) "${p}: the note is not before YES, or YES not before the prompts: $($r.Events -join ' | ')" }
+            else { Assert-Equal $r.Yes -1 "${p}: a dry run asked YES" }
+        }
+    }
+    # with -Yes a real run asks no YES; the note still comes before the prompts
+    $r = Invoke-PromptPart -Groups @($k, $nok) -DryRun $false -WithYes $true
+    Assert-True ($r.Notes.Count -eq 1 -and $r.Yes -eq -1 -and $r.FirstPrompt -gt $r.LastNote) "-Yes: $($r.Events -join ' | ')"
+    # two groups with Kerberos Auth (Services in other letter case for the second): two notes, in plan order, both before YES and the prompts
+    $r = Invoke-PromptPart -Groups @($k, $nok, $k3) -DryRun $false
+    Assert-Equal ($r.Notes -join ' || ') ($want1 + ' || ' + ($want1 -replace 'TENANT1', 'TENANT3')) 'two Kerberos groups: the notes'
+    Assert-True ($r.Yes -gt $r.LastNote -and $r.FirstPrompt -gt $r.LastNote) "two Kerberos groups: a note after YES or a prompt: $($r.Events -join ' | ')"
+    Assert-Equal $r.Creds 3 'two Kerberos groups: the sign-in of each group'
+    # two groups of one name (a fleet file written by hand can hold them), only the second with
+    # Kerberos Auth: its note is still said, once, as the start loop names the cause for its
+    # connectors (the plan's list of groups keeps only the first of each name)
+    $dupA = @{ Name = 'TENANT1'; Services = 'DirectorySyncService,UserAuthService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json' }
+    $r = Invoke-PromptPart -Groups @($dupA, $k)
+    Assert-Equal ($r.Notes -join ' || ') $want1 'two groups of one name, the second with Kerberos Auth: the notes'
+    Assert-True ($r.Stopped -eq '' -and $r.FirstPrompt -gt $r.LastNote) "two groups of one name: $($r.Stopped) $($r.Events -join ' | ')"
+    # Services written as a list, as the start loop's test takes it
+    $kl = @{ Name = 'TENANT4'; Services = @('DirectorySyncService', 'KerberosAuthService'); Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json' }
+    $r = Invoke-PromptPart -Groups @($kl)
+    Assert-Equal ($r.Notes -join ' || ') ($want1 -replace 'TENANT1', 'TENANT4') 'Services as a list'
+    # every -Authentication value
+    foreach ($a in 'Negotiate', 'Kerberos', 'Default', 'CredSSP') {
+        foreach ($real in $false, $true) {
+            $r = Invoke-PromptPart -Groups @($k, $nok) -Auth $a -DryRun (-not $real)
+            Assert-Equal ($r.Notes -join ' || ') $want1 "-Authentication $a, real=${real}: the notes"
+            Assert-True ($r.Stopped -eq '' -and $r.FirstPrompt -gt $r.LastNote) "-Authentication $a, real=${real}: $($r.Stopped) $($r.Events -join ' | ')"
+        }
+    }
+    # none: a WinRM run of groups without Kerberos Auth; an SSH run of a Kerberos group (dry and real)
+    $r = Invoke-PromptPart -Groups @($nok)
+    Assert-True ($r.Stopped -eq '' -and $r.Notes.Count -eq 0 -and $r.Prompts -gt 0) "WinRM, no Kerberos group: $($r.Events -join ' | ')"
+    foreach ($real in $false, $true) {
+        $r = Invoke-PromptPart -PartMode 'SSH' -Groups @($k, $k3) -DryRun (-not $real)
+        Assert-Equal $r.Stopped '' "SSH, real=${real}: the part stopped"
+        Assert-Equal $r.Notes.Count 0 "SSH, real=${real}: a WinRM note in an SSH run"
+        Assert-True (@($r.Events | Where-Object { $_ -match '0x80090322|WinRM may not' }).Count -eq 0) "SSH, real=${real}: WinRM named: $($r.Events -join ' | ')"
+        Assert-True ($r.Prompts -gt 0) "SSH, real=${real}: no prompt reached, so the lines above prove little"
+    }
 }
 Invoke-TestCase 'WinRM error-log line (1.5.6): a line that cannot be written, or cannot be built, changes nothing and is left out without a word: each of the three paths ends as without it, and the next session that fails in the same run still gets its line; the function that writes the line, run by itself, says nothing and writes nothing when the line cannot be built or written, also under ErrorActionPreference Continue with a real write that fails' {
     $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
@@ -1843,6 +2301,29 @@ Invoke-TestCase 'domain admin account with -Parallel over SSH: the first connect
     Assert-Equal $r.Tried 'connector1.example.local,connector2.example.local' 'ended, then refused: connectors tried'
     Assert-Equal $r.Waited 'connector1.example.local,connector2.example.local' 'ended, then refused: connectors waited for'
     Assert-Equal $r.Status 'DryRunFailed,Error,Skipped,Skipped' 'ended, then refused: statuses'
+}
+Invoke-TestCase 'masking and the run''s stops (2026-12-11): with a password registered whose pieces are one or two letters with white space between them (n, two spaces, t; s, two spaces, a), a refused WinRM sign-in still stops the run (also a real one with -Parallel), a run-as task that cannot be started still stops it, and the first connector under a domain admin account is still waited for until its task has started' {
+    # The stops and the wait read the run's own messages after they are masked. Made-up
+    # passwords. Were the looser search run for these, 'n t' in 'sign in to' and 's a' in
+    # 'as a' would be masked, and nothing would stop.
+    $sp = ' '
+    try {
+        foreach ($pw in ('n' + $sp + $sp + 't'), ('t' + $sp + $sp + 't'), ('s' + $sp + $sp + 'a'), ('in' + "`t" + 'o')) {
+            $l = ($pw -replace "`t", '\t')
+            $script:SecretValues.Clear(); Register-Secret $pw
+            $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' }
+            Assert-Equal ($r.Status + ' | ' + $r.Stops) ('Error,Skipped,Skipped,Skipped | ' + $script:Stop1) "'$l', WinRM refused, dry run"
+            Assert-True ($r.Rows[0].Message -like 'Could not sign in to connector1.example.local over WinRM as *') "'$l', WinRM refused: the row: $($r.Rows[0].Message)"
+            $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun $false -Parallel $true
+            Assert-Equal ($r.Tried + ' | ' + $r.Status) 'connector1.example.local | Error,Skipped,Skipped,Skipped' "'$l', WinRM refused, real, -Parallel"
+            $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Task @{ 'connector1.example.local' = 'refused' }
+            Assert-Equal ($r.Tried + ' | ' + $r.Stops) ('connector1.example.local | ' + $script:StopTask) "'$l', the task refused over SSH"
+            $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'refused' }
+            Assert-Equal $r.Tried 'connector1.example.local' "'$l', the task refused over WinRM, -Parallel: connectors tried"
+            $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true
+            Assert-Equal ($r.Tried + ' | ' + $r.Waited + ' | ' + $r.Status) ($script:All4 + ' | connector1.example.local,connector3.example.local | DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed') "'$l', the wait for the task"
+        }
+    } finally { $script:SecretValues.Clear() }
 }
 Invoke-TestCase 'domain admin account with -Parallel over SSH: a helper that ends before its task proves nothing, so the next connector under the account is waited for too' {
     $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -Task @{ 'connector1.example.local' = 'ended' }
@@ -3190,12 +3671,22 @@ Invoke-TestCase '-Help of both FleetDeploy scripts: -AllowPasswordsInEventLog, t
         Assert-True ($h -match '\.\\Invoke-ConnectorUpgradeLocal\.ps1 -Prompt -AllowPasswordsInEventLog|-SshKey ~/\.ssh/connector_ed25519 -AllowPasswordsInEventLog') "${n}: no worked example"
     }
 }
-Invoke-TestCase '-Help of the orchestrator (1.5.6): -Mode WinRM names 0x80090322 on connectors with Kerberos Auth Service, and LOGGING the [winrm] line of the error log' {
+Invoke-TestCase '-Help of the orchestrator (1.5.6): -Mode WinRM names 0x80090322 on connectors with Kerberos Auth Service, the likely cause and the note before anything is asked; CredSSP is marked never tried, with Microsoft''s caution, and is no longer an example; LOGGING: the [winrm] line with the transport message, and masking where white space was changed' {
     $h = (@(& pwsh -NoLogo -NoProfile -File $script -Help 2>&1 | ForEach-Object { [string]$_ }) -join "`n") -replace '\s*\n\s*', ' '
-    foreach ($want in 'On connectors with Kerberos Auth Service WinRM can fail with 0x80090322 (wrong principal); the run then says why: use SSH for those.',
-        'In -Mode WinRM, each session that could not be opened also gets one line in the error log, marked [winrm], before the failure''s own entry: the error as PowerShell gave it, as key=value pairs (the connector, the -Authentication value used, the exception type, the transport error code and the HResult as number and 0x hex, the error id, inner exceptions, and the error''s message on one line, which holds WinRM''s own text inside PowerShell''s "Connecting to remote server ..." sentence). It is there for a problem report, so that one WinRM failure can be told from another by more than its text. It is written only there, never on screen, and only in a run with -ErrorLog: use that switch in WinRM mode, to have the line when a session fails. The tool does not add the account''s name to the line. It does not remove a name that WinRM''s own text holds either, and the line always names the connector: replace host, domain and account names in it before you send it to anyone.') {
+    foreach ($want in 'On connectors with Kerberos Auth Service WinRM can fail with 0x80090322 (wrong principal); the run then names the likely cause and how to check it. Use SSH for those. A run that selects such a group says so in a note before anything is asked.',
+        'Kerberos connectors use the same scheduled task with that sign-in. (-Authentication CredSSP would run them directly instead, but it has never been tried with this tool: see -Authentication.)',
+        'WinRM only: Negotiate (default), Kerberos, CredSSP or Default. CredSSP has never been tried with this tool. It delegates your credentials to each connector; in Microsoft''s words, "CredSSP caches credentials on the remote server" and "You should enable CredSSP only in the most trusted environments."',
+        '# Dry run from Windows over WinRM (a tenant without Kerberos Auth) .\Invoke-AccessConnectorUpgrade.ps1 -Mode WinRM -Tenant TENANT2 -DryRun',
+        'Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector, also where the white space inside one was changed (two spaces made one, a tab, a line break and an indent). A password shorter than 4 characters, or of only white space, is masked only in those installer logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.',
+        'In -Mode WinRM, each session that could not be opened also gets one line in the error log, marked [winrm], before the failure''s own entry: the error as PowerShell gave it, as key=value pairs (the connector, the -Authentication value used, the exception type, the transport error code and the HResult as number and 0x hex, WinRM''s own transport message, the error id, inner exceptions, and the error''s message on one line, which holds WinRM''s own text inside PowerShell''s "Connecting to remote server ..." sentence). It is there for a problem report, so that one WinRM failure can be told from another by more than its text. It is written only there, never on screen, and only in a run with -ErrorLog: use that switch in WinRM mode, to have the line when a session fails. The tool does not add the account''s name to the line. It does not remove a name that WinRM''s own text holds either, and the line always names the connector: replace host, domain and account names in it before you send it to anyone.') {
         Assert-True ($h.Contains($want)) "the help has no '$want'"
     }
+    # CredSSP is no example any more (it was the help's only WinRM example, a whole-fleet run), and
+    # the examples still hold at least four runnable commands
+    $ex = $h.Substring($h.IndexOf(' EXAMPLES ')); $ex = $ex.Substring(0, $ex.IndexOf(' OUTPUT '))
+    Assert-True ($ex -notmatch 'CredSSP' -and $h -notmatch 'Whole fleet from Windows over WinRM') "CredSSP is still an example: $ex"
+    Assert-True ([regex]::Matches($ex, '[./\\]Invoke-AccessConnectorUpgrade\.ps1 ').Count -ge 4) "fewer than four runnable examples: $ex"
+    Assert-True ($h -notmatch 'the run then says why') 'the help still says the run gives the cause as fact'
 }
 Invoke-TestCase 'helper: -Schedule with -RunAsTask is refused before anything is asked or written' {
     $hp = Join-Path $fd 'Invoke-ConnectorUpgradeLocal.ps1'

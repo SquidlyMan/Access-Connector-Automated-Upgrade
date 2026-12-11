@@ -47,8 +47,10 @@
     the log folder (see -LogPath), alongside the MSI verbose log, and adds one
     line to an append-only audit log (-AuditLog). Errors are also written to an
     error log (-ErrorLog), made at the first error. Passwords are masked in all
-    of them. After a real run, the passwords the vendor installer recorded in
-    its MSI and uninstall logs (base64-encoded) are replaced with asterisks.
+    of them (one shorter than 4 characters, or of only white space, only in the
+    MSI and uninstall logs). After a real run, the passwords the vendor
+    installer recorded in its MSI and uninstall logs (base64-encoded) are
+    replaced with asterisks.
 
     Version handling: the installed connector version (from the uninstall
     registry) is compared to the installer version (from -InstallerVersion, or
@@ -609,7 +611,7 @@ function Show-Help {
     Write-UiText 'In -LogPath, for each run: AccessConnector_Audit_<stamp>.log, this run''s own log (the settings, every check and step, the result; a dry run''s "DRY RUN note:" line, which the fleet helper reads); AccessConnector_MSI_<stamp>.log, the vendor installer''s verbose log; AccessConnector_Uninstall_<stamp>.log with -ForceReinstall; run-keytab_<stamp>.ps1 and keytab-console_<stamp>.log when the keytab is made.'
     Write-UiText 'Audit log (-AuditLog; default Install-AccessConnector-audit.log in -LogPath): one key=value line per run on every exit path, appended, never truncated; its header line is written once. It holds the time, user, host, script, version, outcome (SUCCESS or FAILED), stage, mode, action, installed and installer versions, services, the service account''s name, exit code, this run''s own log, duration and, for a failure, the first error.'
     Write-UiText 'Error log (-ErrorLog; default Install-AccessConnector-errors.log in -LogPath): made at the first error only; each error with its time and stage, and for an unhandled error the line and stack trace.'
-    Write-UiText 'No log, and no line on screen, holds a password: every message is masked. The vendor installer itself records the passwords it was given, base64-encoded, in its MSI and uninstall logs; after a real run this script replaces them there with asterisks and says how many.'
+    Write-UiText 'Every message, on screen and in every log, is masked: a password is replaced with asterisks, also where the white space inside it was changed (two spaces made one, a tab, a line break). A password shorter than 4 characters, or of only white space, is masked only in the vendor installer''s logs below, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space. The vendor installer itself records the passwords it was given, base64-encoded, in its MSI and uninstall logs; after a real run this script replaces them there with asterisks and says how many.'
     Write-UiSection 'VERSION HANDLING'
     Write-UiText 'The installed version (uninstall registry) against the installer''s (-InstallerVersion, else its file name, else its file details):'
     Write-UiParam 'Not installed' 'Fresh install.'
@@ -714,18 +716,36 @@ if ($Help) {
 
 function Register-Secret { param([string]$Value)
     # Every password is kept, whatever its length, so that the installer logs are cleaned of it,
-    # one of only white space too. The list is kept longest first, so a password that contains
-    # another is masked whole.
+    # one of only white space too. The list is kept longest first, by the characters that are
+    # not white space, then by full length: a password that contains another, as typed or with
+    # its white space changed, comes before it, so it is masked whole.
     if ([string]::IsNullOrEmpty($Value) -or $script:SecretValues.Contains($Value)) { return }
+    $n = ($Value -replace '\s', '').Length
     $i = 0
-    while ($i -lt $script:SecretValues.Count -and $script:SecretValues[$i].Length -ge $Value.Length) { $i++ }
+    while ($i -lt $script:SecretValues.Count) {
+        $o = $script:SecretValues[$i]; $on = ($o -replace '\s', '').Length
+        if ($on -lt $n -or ($on -eq $n -and $o.Length -lt $Value.Length)) { break }
+        $i++ }
     $script:SecretValues.Insert($i, $Value) }
 function Protect-Text { param([string]$Text)
-    # Masks every password of 4 characters or more. A shorter one, or one of only white space,
-    # would hide ordinary text wherever it occurs, so it is masked only in the vendor installer's
-    # logs, where Protect-InstallerLog finds it by its encoded forms.
+    # Masks every password of 4 characters or more, in the order Register-Secret keeps them. One
+    # that holds white space and 4 or more characters that are not is also found where that
+    # white space was changed (two spaces folded to one, a tab, a line break and an indent, or
+    # cut off its ends): by the pieces between its white space, in order, with any run of white
+    # space between them. A shorter password, or one of only white space, would hide ordinary
+    # text wherever it occurs, so it is masked only in the vendor installer's logs, where
+    # Protect-InstallerLog finds it by its encoded forms; for the same reason one with fewer
+    # than 4 characters that are not white space is found only as typed. Mask a text before it
+    # is folded, trimmed, cut or split.
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
-    foreach ($sv in $script:SecretValues) { if ($sv.Length -ge 4 -and $sv.Trim()) { $Text = $Text.Replace($sv, '********') } }
+    foreach ($sv in $script:SecretValues) {
+        if ($sv.Length -lt 4 -or -not $sv.Trim()) { continue }
+        $Text = $Text.Replace($sv, '********')
+        if ($sv -match '\s' -and ($sv -replace '\s', '').Length -ge 4) {
+            $parts = foreach ($p in ($sv.Trim() -split '\s+')) { if ($p) { [regex]::Escape($p) } }
+            $Text = [regex]::Replace($Text, (@($parts) -join '\s+'), '********')
+        }
+    }
     return $Text }
 function Resolve-LogPath { param([string]$Value, [string]$DefaultName)
     # A file, or a folder (an existing one, or a path ending in \ or /) for the default name.
@@ -754,7 +774,8 @@ function Write-ErrorEntry { param([string]$Message, [string[]]$Detail)
         $stamp = (Get-Date).ToString('o')
         $st = ''; if ($script:Stage) { $st = " [$($script:Stage)]" }
         $lines = @("$stamp [ERROR]$st $m")
-        foreach ($d in @($Detail)) { if ($d) { foreach ($dl in ([string]$d -split "`r?`n")) { if ($dl.Trim()) { $lines += ("$stamp [TRACE]   " + (Protect-Text $dl.TrimEnd())) } } } }
+        # each detail masked before it is split into lines and trimmed
+        foreach ($d in @($Detail)) { if ($d) { foreach ($dl in ((Protect-Text ([string]$d)) -split "`r?`n")) { if ($dl.Trim()) { $lines += ("$stamp [TRACE]   " + $dl.TrimEnd()) } } } }
         if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value ("# $($script:Name) error log - created $stamp") -ErrorAction Stop }
         Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value $lines -ErrorAction Stop
     } catch { Write-LogWarning $script:ErrorPath $_ } }
@@ -776,7 +797,8 @@ function Write-AuditEntry { param([string]$Outcome, [int]$Exit, [string]$Detail)
         $f['exit'] = $Exit
         if ($script:AuditLogPath -and (Test-Path -LiteralPath $script:AuditLogPath)) { $f['runLog'] = $script:AuditLogPath }
         $f['durationSec'] = [math]::Round(((Get-Date) - $script:Started).TotalSeconds, 1)
-        if ($Detail) { $f['detail'] = (Protect-Text ($Detail -replace '\s+', ' ')).Trim() }
+        # masked before its white space is folded
+        if ($Detail) { $f['detail'] = ((Protect-Text $Detail) -replace '\s+', ' ').Trim() }
         $line = ($f.GetEnumerator() | ForEach-Object { $v = Protect-Text ([string]$_.Value)
             if ($v -match '[\s"]') { '{0}="{1}"' -f $_.Key, ($v -replace '"', "'") } else { '{0}={1}' -f $_.Key, $v } }) -join ' '
         if (-not (Test-Path -LiteralPath $script:AuditPath)) { Add-Content -LiteralPath $script:AuditPath -Encoding utf8 -Value ("# $($script:Name) audit log - append only - created " + (Get-Date).ToString('o')) -ErrorAction Stop }
@@ -1906,7 +1928,7 @@ catch {
     # The run's own log keeps both lines as before; the error log also gets the line and statement.
     $err = $_
     $at = @()
-    if ($err.InvocationInfo -and $err.InvocationInfo.ScriptLineNumber) { $at += ('at ' + $err.InvocationInfo.ScriptLineNumber + ': ' + ([string]$err.InvocationInfo.Line).Trim()) }
+    if ($err.InvocationInfo -and $err.InvocationInfo.ScriptLineNumber) { $at += ('at ' + $err.InvocationInfo.ScriptLineNumber + ': ' + (Protect-Text ([string]$err.InvocationInfo.Line)).Trim()) }
     if ($err.ScriptStackTrace) { $at += [string]$err.ScriptStackTrace }
     Write-Audit -Level ERROR -Message "Unhandled error: $($err.Exception.Message)" -ErrorDetail $at
     if ($err.ScriptStackTrace) { Write-Audit -Level ERROR -Message $err.ScriptStackTrace -NoErrorLog }
