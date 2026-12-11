@@ -381,6 +381,7 @@ function Show-Help {
     Write-UiText '-Mode Verify: exit code 1 when a connector could not be read or its line is red (a service not running, the Kerberos keytab empty or missing, or, for a group with a Pfx, a certificate that is not a proper one), with an error-log entry for each red connector naming what is red. Yellow lines (nothing installed, a Java process without the patch flag) keep exit code 0.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome, under a header line written once when the file is made. It names the accounts used on the connectors (accounts=, for example ssh:administrator,runas:EXAMPLE\admin; names only, never a password). Error log (-ErrorLog): the detail of each failure, appended; for an error the script did not expect, also its line, statement and call stack. Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector; a password shorter than 4 characters only in those installer logs, because anywhere else it cannot be told from ordinary text.'
+    Write-UiText 'In -Mode WinRM, each session that could not be opened also gets one line in the error log, marked [winrm], before the failure''s own entry: the error as PowerShell gave it, as key=value pairs (the connector, the -Authentication value used, the exception type, the transport error code and the HResult as number and 0x hex, the error id, inner exceptions, and the error''s message on one line, which holds WinRM''s own text inside PowerShell''s "Connecting to remote server ..." sentence). It is there for a problem report, so that one WinRM failure can be told from another by more than its text. It is written only there, never on screen, and only in a run with -ErrorLog: use that switch in WinRM mode, to have the line when a session fails. The tool does not add the account''s name to the line. It does not remove a name that WinRM''s own text holds either, and the line always names the connector: replace host, domain and account names in it before you send it to anyone.'
     Write-UiText 'With -AuditLog every run writes its line, also a run refused before it starts (a wrong -Mode, or Windows PowerShell 5.1). An error the script did not expect ends with outcome=FAILED and stage=unexpected, and exit code 1; a run stopped by Ctrl+C still writes its line, with outcome=FAILED and stage=interrupted. -Help writes no log.'
     Write-UiText 'With -AllowPasswordsInEventLog the audit line has allowPasswordsInEventLog=True, and its detail names each connector where a policy below was on (passwordsInEventLog=); the helper''s audit line on such a connector names the policies.'
     Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
@@ -828,6 +829,70 @@ function Get-WinRMSignInReason { param($Failure)
     $m = $m -replace '^Connecting to remote server \S+ failed with the following error message ?: ?', ''
     $m = $m -replace '\s*For more information, see the about_Remote_Troubleshooting Help topic\.?$', ''
     return $m.Trim() }
+function Get-WinRMFailureDetail { param($Failure, [string]$HostName, [string]$Authentication)
+    # The error a failed New-PSSession gave, as it was, in one line of key=value pairs for the
+    # error log (values written as the audit line writes them; 'none' where there is none): the
+    # connector, the -Authentication value the run used, the exception's full type name, its
+    # transport error code (ErrorCode) and its HResult, each as the number and as 0x hex, the
+    # error id (FullyQualifiedErrorId), the type and codes of up to three inner exceptions, and
+    # the exception's message with its white space folded (for New-PSSession, WinRM's own text
+    # inside PowerShell's 'Connecting to remote server ...' sentence). Why: for a refused
+    # sign-in, and for 0x80090322 on a group with Kerberos Auth, the run shows its own message,
+    # and the row of any other failure keeps the text only, so without this line the type, the
+    # codes and the id are kept nowhere. The account and its password are not given to it; the
+    # registered passwords are read only to mask each value. $Failure is an ErrorRecord, an
+    # exception or a message.
+    $pairs = [System.Collections.Generic.List[string]]::new()
+    # Each value is masked before its white space is folded and a double quote in it is turned
+    # into a single quote: after that, a password that holds a double quote, a tab or two spaces
+    # in a row would no longer be found (Write-ErrorEntry masks the finished line once more).
+    $add = { param([string]$Key, $Value)
+        $v = ((Protect-Text ([string]$Value)) -replace '\s+', ' ').Trim()
+        if (-not $v) { $v = 'none' }
+        if ($v -match '[\s"]') { $pairs.Add(('{0}="{1}"' -f $Key, ($v -replace '"', "'"))) } else { $pairs.Add("$Key=$v") } }
+    # A code as the number and as the eight hex digits Windows and its documents write it in.
+    # Only a whole number in the signed 32-bit range gets both, also when it is given as a text
+    # that reads back as that number (' 53 '). Anything else (a number outside that range, the
+    # same bits read unsigned included, a number with a fraction, True, or a text such as '053',
+    # '0x35' or 'E_FAIL 42') is written as it is, with no hex form: the cast would fail, or make
+    # a number of it (2 of 2.5, 1 of True, 0 of an empty text) that the error did not give.
+    $addCode = { param([string]$Key, $Code)
+        $n = $null
+        if ($null -ne $Code) { try { $n = [int]$Code; if ([string]$n -ne ([string]$Code).Trim()) { $n = $null } } catch { $n = $null } }
+        if ($null -eq $n) { & $add $Key $Code; & $add ($Key + 'Hex') '' }
+        else { & $add $Key $n; & $add ($Key + 'Hex') ('0x{0:X8}' -f $n) } }
+    # one exception: its type, its ErrorCode (a transport exception has one, and so have some
+    # others, a COM error for one) and its HResult
+    $addException = { param([string]$Prefix, $One)
+        & $add ($Prefix + 'type') $One.GetType().FullName
+        & $addCode ($Prefix + 'code') $(if ($One.PSObject.Properties['ErrorCode']) { $One.ErrorCode })
+        & $addCode ($Prefix + 'hresult') $One.HResult }
+    $ex = $null; $id = ''; $text = ''
+    if ($Failure -is [System.Management.Automation.ErrorRecord]) { $ex = $Failure.Exception; $id = [string]$Failure.FullyQualifiedErrorId }
+    elseif ($Failure -is [System.Exception]) { $ex = $Failure }
+    else { $text = [string]$Failure }
+    & $add 'host' $HostName
+    & $add 'auth' $Authentication
+    if ($ex) { $text = [string]$ex.Message; & $addException '' $ex }
+    else { & $add 'type' ''; & $addCode 'code' $null; & $addCode 'hresult' $null }
+    & $add 'id' $id
+    # inner exceptions: how many there are (counted to ten), then the first three
+    $inner = @(); $next = $(if ($ex) { $ex.InnerException })
+    for ($i = 0; $next -and $i -lt 10; $i++) { $inner += $next; $next = $next.InnerException }
+    & $add 'inner' $inner.Count
+    for ($i = 0; $i -lt $inner.Count -and $i -lt 3; $i++) { & $addException "inner$($i + 1)." $inner[$i] }
+    & $add 'message' $text
+    return ($pairs -join ' ') }
+function Write-WinRMFailureDetail { param($Failure, [string]$HostName, [string]$Authentication)
+    # Get-WinRMFailureDetail's line, to the error log only (stage 'winrm'): nothing on the screen,
+    # nothing in the summary, and nothing at all in a run without -ErrorLog. It never throws: a
+    # line that cannot be built or written must not change how the failed session itself ends.
+    # 'Stop' here, whatever the caller's preference: a write that fails (Add-Content) is an error
+    # that does not stop the command, and under 'Continue' it would pass the catch below and
+    # reach the screen.
+    $ErrorActionPreference = 'Stop'
+    if (-not $script:ErrorPath) { return }
+    try { Write-ErrorEntry (Get-WinRMFailureDetail -Failure $Failure -HostName $HostName -Authentication $Authentication) 'winrm' -LogOnly } catch { } }
 function Copy-ScpTo { param($Conn, [string[]]$LocalFiles, [string]$RemoteDir)
     $dest = (Get-SshTarget $Conn) + ':' + ($RemoteDir -replace '\\', '/') + '/'
     & scp -q @(Get-SshBaseArgs) @LocalFiles $dest 2>$null
@@ -3281,6 +3346,10 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
     $cred = $creds[$t.Name]
     try { $session = New-PSSession -ComputerName $X.Host -Credential $cred -Authentication $Authentication -ErrorAction Stop }
     catch {
+        # First the error as New-PSSession gave it, to the error log only: of the three cases
+        # below, two put it in the run's own words and the third passes on its text alone. It
+        # changes nothing else.
+        Write-WinRMFailureDetail -Failure $_ -HostName $X.Host -Authentication $Authentication
         if (Test-WinRMSignInRefused $_) { throw (Protect-Text ("Could not sign in to $($X.Host) over WinRM as $($cred.UserName): " + (Get-WinRMSignInReason $_))) }
         # Not a refused sign-in (the health gate does not stop on it): named, with the way round it.
         if (($t.Services -match 'KerberosAuthService') -and (Test-WinRMWrongPrincipal $_)) { throw (Protect-Text (Get-WinRMWrongPrincipalMessage $X.Host)) }

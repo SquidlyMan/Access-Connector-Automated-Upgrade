@@ -25,7 +25,7 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
 $helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Write-Result','Add-TaskPasswordLog')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
@@ -41,6 +41,10 @@ if ($pe.Count -or $he.Count -or $we.Count -or $notFound.Count) { "FAIL load: " +
 . ([scriptblock]::Create((@($defs.Values) -join "`n")))
 $script:SecretValues = [System.Collections.Generic.List[string]]::new()
 $orchText = [IO.File]::ReadAllText($orch)
+# The orchestrator's own Write-ErrorEntry, by its text: Invoke-RunLoop loads it only where a case
+# asks for it (-ErrorLog, or -NoErrorLog for a run without the switch), so every other case keeps
+# its stand-in.
+$script:ErrorEntryText = [string]($oast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-ErrorEntry' }, $true)).Extent.Text
 $helperText = [IO.File]::ReadAllText($helper)
 $wrapperText = [IO.File]::ReadAllText($wrapper)
 
@@ -205,22 +209,47 @@ Invoke-TestCase 'WinRM: the refused sign-in message is the one the health gate s
 # remoting (New-PSSession and what follows it), the result of each connector and the screen.
 # Errors are made up in the shape PowerShell remoting gives them. In SSH mode a stand-in replaces
 # the ssh process (its output is the helper's, made up per connector), and the real
-# Complete-ConnectorRun reads it. Two groups of two connectors.
+# Complete-ConnectorRun reads it. Two groups of two connectors (more where a case asks).
 $i0 = $orchText.IndexOf('# Batches:'); $i1 = $orchText.IndexOf("Write-UiSection 'SUMMARY'")
 $script:RunLoop = $null
+# The orchestrator's other screen functions, by name (Write-UiText, Write-UiBlank and the rest;
+# the start loop itself uses only Write-UiSection of them). Invoke-RunLoop makes a stand-in of
+# each that notes its call: without one, a call from the start loop would fail here, and a catch
+# round it would hide that.
+$script:UiOthers = @($oast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -like 'Write-Ui*' -and $n.Name -ne 'Write-UiSection' }, $true) | ForEach-Object { $_.Name } | Select-Object -Unique)
 if ($i0 -ge 0 -and $i1 -gt $i0 -and $orchText.IndexOf('# Batches:', $i0 + 1) -lt 0) { $script:RunLoop = [scriptblock]::Create($orchText.Substring($i0, $i1 - $i0)) }
 # the words a Windows admin machine (PowerShell 7.6) gave on 2026-12-09 for WinRM to a connector with
-# Kerberos Auth Service, SEC_E_WRONG_PRINCIPAL (its line break included)
+# Kerberos Auth Service, SEC_E_WRONG_PRINCIPAL (its line break included), as noted from that run.
+# Only the words were kept. In the stand-in below the transport error code, -2144108387, is
+# ASSUMED until a lab run records the real one (since 1.5.6 the error log keeps it, stage
+# 'winrm'). The error id and ErrorDetails are in the shape PowerShell's source gives a failed
+# New-PSSession: the code (a name for some codes) and ',PSSessionOpenFailed', and '[<host>] '
+# before the message; the stand-ins for a refused sign-in and a connector not reached have
+# ErrorDetails in that shape too, and a refused sign-in's reason is read from them. (Before, the
+# id ended ',PSSessionStateBroken', which is Invoke-Command's. Whether the cause is named does
+# not depend on the id or the category: the case '0x80090322 in the real start loop (1.5.6):
+# named for a group with KerberosAuthService' runs this error under that id, under 'x' and under
+# two other categories. The [winrm] line only writes the id down.)
 $script:WrongPrincipalText = "WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred.`n This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified.  If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config."
 $script:WinRMError = { param([string]$HostName, [string]$Kind)
     if ($Kind -eq 'wrongprincipal') {
         $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server $HostName failed with the following error message : $script:WrongPrincipalText For more information, see the about_Remote_Troubleshooting Help topic.")
         $e.ErrorCode = -2144108387
-        return [System.Management.Automation.ErrorRecord]::new($e, '-2144108387,PSSessionStateBroken', [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+        $r = [System.Management.Automation.ErrorRecord]::new($e, '-2144108387,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null)
+        $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new("[$HostName] " + $e.Message)
+        return $r }
     $msg = if ($Kind -eq 'refused') { 'Access is denied.' } else { 'WinRM cannot complete the operation. Verify that the specified computer name is valid, that the computer is accessible over the network, and that a firewall exception for the WinRM service is enabled and allows access from this computer.' }
     $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server $HostName failed with the following error message : $msg For more information, see the about_Remote_Troubleshooting Help topic.")
-    $e.ErrorCode = $(if ($Kind -eq 'refused') { 5 } else { 53 })
-    [System.Management.Automation.ErrorRecord]::new($e, $(if ($Kind -eq 'refused') { 'AccessDenied,PSSessionOpenFailed' } else { 'WinRMOperationTimeout,PSSessionOpenFailed' }), [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+    # Not reached: the code PowerShell's source gives the error id 'WinRMOperationTimeout' for,
+    # -2144108250 (0x80338126, ERROR_WSMAN_SENDDATA_CANNOT_COMPLETE). Before 2026-12-10 the code
+    # here was 53, which that source names 'NetworkPathNotFound'. The pair is read in the source,
+    # not taken from a failure. The health gate case runs this error under that earlier pair, and
+    # under 'x' with another code and category, and gets the same rows and stops (the [winrm] line
+    # writes the code and the id down).
+    $e.ErrorCode = $(if ($Kind -eq 'refused') { 5 } else { -2144108250 })
+    $r = [System.Management.Automation.ErrorRecord]::new($e, $(if ($Kind -eq 'refused') { 'AccessDenied,PSSessionOpenFailed' } else { 'WinRMOperationTimeout,PSSessionOpenFailed' }), [System.Management.Automation.ErrorCategory]::OpenError, $null)
+    $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new("[$HostName] " + $e.Message)
+    $r }
 $script:TaskRefusedText = 'Could not start the task as EXAMPLE\admin: The user name or password is incorrect.'
 $script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun)
     # the helper's output on a connector, as the start loop reads it: 'started' (the task started
@@ -232,33 +261,69 @@ $script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun
         'ended' { @("[10:00:01] [INFO ] checks on $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Message = 'not started' })))) }
         default { @("[10:00:01] [INFO ] checks on $HostName", '[10:00:02] [INFO ] The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.', "[10:09:00] [OK   ] upgraded $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $ok; Message = '' })))) }
     } }
-function Invoke-RunLoop { param([string]$Services = '', [hashtable]$Fail = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{})
-    # $Services: the groups' Services ('' for none named). $Fail: host -> 'refused', 'unreachable' or
-    # 'wrongprincipal', the error New-PSSession gives for it. $Kept: host ->
-    # the event logs its result names (PasswordsInEventLog, -AllowPasswordsInEventLog).
+function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$Fail = @{}, [hashtable]$Later = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{}, [string]$Auth = 'Negotiate', [string]$ErrorLog = '', [bool]$NoErrorLog = $false, [string]$WriteFails = '', [string]$FirstHost = 'connector1.example.local', [int]$PerGroup = 2)
+    # $Services: the groups' Services ('' for none named; a text, or a list as a fleet file written
+    # by hand may hold). $Services2: the second group's (TENANT2) Services, when it is given; then
+    # $Services is the first group's only. $Fail: host -> 'refused', 'unreachable' or
+    # 'wrongprincipal', the error New-PSSession gives for it, or an ErrorRecord, thrown as it is.
+    # $Later: host -> 'copy', 'start' or 'collect', the step that fails there after its session
+    # did open (the copy to the connector, in WinRM and in SSH mode; in WinRM mode also the start
+    # of the helper, or the collection of its result: the stand-in for Complete-ConnectorRun
+    # throws).
+    # $Kept: host -> the event logs its result names (PasswordsInEventLog, -AllowPasswordsInEventLog).
+    # $Auth: the run's -Authentication value.
+    # $FirstHost: the name of the first connector of the plan (TENANT1), as a fleet file gives it.
+    # $PerGroup: the connectors in each of the two groups (two unless given): connector1 (named
+    # as $FirstHost gives it) to connector<2 x $PerGroup>.example.local, the first half TENANT1.
+    # The error log: a stand-in that keeps nothing, unless $ErrorLog names a file (the
+    # orchestrator's own Write-ErrorEntry then writes it, as in a run with -ErrorLog) or
+    # $NoErrorLog is set (its own Write-ErrorEntry as in a run without the switch). With either,
+    # every write the error log makes is noted (Written in the result; what is watched is
+    # Add-Content, the one command Write-ErrorEntry writes with), and one of a line that matches
+    # $WriteFails fails, as a log that cannot be written would.
+    # The screen: the start loop says its messages through Say (Said in the result), prints its
+    # headings through Write-UiSection (Headings) and a connector's lines through Write-RemoteLine
+    # (Shown); all three are stand-ins here that keep the text. Screen is whatever else came out:
+    # a call of another of the orchestrator's screen functions ($script:UiOthers), as
+    # '<its name>: <what it was given>'; anything on PowerShell's own streams (Write-Host, a
+    # warning, an error that did not stop the loop, and output of the loop's own statements), as
+    # '<its type>: <its text>'; and text written straight to the console ([Console]::Out and
+    # [Console]::Error, both pointed at a buffer while the loop runs), as 'Console: <the text>'.
+    # The start loop uses none of these, so Screen is empty. Not seen: a progress display,
+    # $Host.UI and Out-Host; nor output of a function whose result the loop assigns
+    # (Start-ConnectorRun, and so whatever it calls while a session is opened), which that
+    # assignment takes, here as in a real run.
     # $Task: host -> 'started' (default), 'refused' or 'ended', what the helper does there with the
     # domain admin account ($script:HelperLines)
     # $RunAsKind: '' no domain admin account (no Kerberos Auth), 'tenant' one per tenant (typed at the
-    # SSH prompt), 'shared' one for both (-RunAsCredential), 'signin' the WinRM sign-in reused
+    # SSH prompt), 'shared' one for both (-RunAsCredential), 'signin' the WinRM sign-in reused;
+    # given to both groups, also when $Services2 gives them different Services
     if (-not $script:RunLoop) { throw "the start loop was not found in the orchestrator (between '# Batches:' and the summary)" }
-    $Mode = $LoopMode; $Authentication = 'Negotiate'; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'; $Reapply = $false
-    $t1 = @{ Name = 'TENANT1'; Services = $Services }; $t2 = @{ Name = 'TENANT2'; Services = $Services }
+    $Mode = $LoopMode; $Authentication = $Auth; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'; $Reapply = $false
+    $t1 = @{ Name = 'TENANT1'; Services = $Services }; $t2 = @{ Name = 'TENANT2'; Services = $(if ($PSBoundParameters.ContainsKey('Services2')) { $Services2 } else { $Services }) }
     $plan = [System.Collections.Generic.List[object]]::new()
-    foreach ($p in @(@($t1, 'connector1.example.local'), @($t1, 'connector2.example.local'), @($t2, 'connector3.example.local'), @($t2, 'connector4.example.local'))) { $plan.Add([pscustomobject]@{ Tenant = $p[0]; Host = $p[1]; SshUser = 'administrator' }) }
+    $hosts = @($FirstHost) + @(2..(2 * $PerGroup) | ForEach-Object { "connector$_.example.local" })
+    for ($n = 0; $n -lt $hosts.Count; $n++) { $plan.Add([pscustomobject]@{ Tenant = $(if ($n -lt $PerGroup) { $t1 } else { $t2 }); Host = $hosts[$n]; SshUser = 'administrator' }) }
     $planTenants = [System.Collections.Generic.List[object]]::new(); $planTenants.Add($t1); $planTenants.Add($t2)
     $acct = [pscustomobject]@{ UserName = 'EXAMPLE\admin' }   # Start-ConnectorRun reads only the name
     $secrets = @{ TENANT1 = @{}; TENANT2 = @{} }; $creds = @{ TENANT1 = $acct; TENANT2 = $acct }; $runAs = @{}
     if ($RunAsKind) { foreach ($tn in 'TENANT1', 'TENANT2') { $runAs[$tn] = @{ User = 'EXAMPLE\admin'; Password = $null; Key = $(switch ($RunAsKind) { 'tenant' { "tenant:$tn" } 'shared' { 'RunAsCredential' } default { '' } }) } } }
     $results = [System.Collections.Generic.List[object]]::new(); $haltedTenants = @{}; $haltAll = $false
     $tried = [System.Collections.Generic.List[string]]::new(); $said = [System.Collections.Generic.List[string]]::new(); $shown = [System.Collections.Generic.List[string]]::new()
+    $headings = [System.Collections.Generic.List[string]]::new(); $other = [System.Collections.Generic.List[string]]::new()
+    $written = [System.Collections.Generic.List[string]]::new()   # the file of each write, with a real error log
     $events = [System.Collections.Generic.List[string]]::new()   # SSH: 'start:<host>' when its helper is started, 'task:<host>' when its line saying the task started is read
     $centralLog = [IO.Path]::GetTempPath(); $stamp = 'test'   # Complete-ConnectorRun: the folder exists, and nothing is copied into it
     function New-PSSession { param($ComputerName, $Credential, $Authentication)
         $tried.Add([string]$ComputerName)
-        if ($Fail.ContainsKey([string]$ComputerName)) { throw (& $script:WinRMError ([string]$ComputerName) $Fail[[string]$ComputerName]) }
+        if ($Fail.ContainsKey([string]$ComputerName)) {
+            $f = $Fail[[string]$ComputerName]
+            if ($f -is [System.Management.Automation.ErrorRecord]) { throw $f }
+            throw (& $script:WinRMError ([string]$ComputerName) $f) }
         [pscustomobject]@{ ComputerName = $ComputerName } }
-    function Send-PayloadWinRM { param($Session, $T, $X) }
+    function Send-PayloadWinRM { param($Session, $T, $X) if ([string]$Later[[string]$X.Host] -eq 'copy') { throw 'the copy to the connector failed (made up)' } }
     function Invoke-Command { param($Session, [switch]$AsJob, $ArgumentList, $ScriptBlock)
+        if ([string]$Later[[string]$Session.ComputerName] -eq 'start') { throw 'the helper could not be started (made up)' }
         $o = [string]$Task[[string]$Session.ComputerName]
         [pscustomobject]@{ ComputerName = [string]$Session.ComputerName; State = $(if ($o -eq 'ended') { 'Completed' } else { 'Running' }) } }
     function Receive-Job { param($Job, [switch]$Keep, [switch]$Wait, [switch]$AutoRemoveJob)
@@ -267,13 +332,14 @@ function Invoke-RunLoop { param([string]$Services = '', [hashtable]$Fail = @{}, 
     function Remove-PSSession { param($Session) }
     if ($LoopMode -eq 'WinRM') {
         function Complete-ConnectorRun { param($H)
+            if ([string]$Later[[string]$H.X.Host] -eq 'collect') { throw 'the result could not be collected (made up)' }
             if ([string]$Task[[string]$H.X.Host] -eq 'refused') { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = $script:TaskRefusedText } }
             $o = [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' }); Before = $null; After = $null; InstallerExit = 0; PatchExit = 0; Message = '' }
             if ($Kept.ContainsKey([string]$H.X.Host)) { $o | Add-Member -NotePropertyName PasswordsInEventLog -NotePropertyValue @($Kept[[string]$H.X.Host]) }
             $o }
     }
     # SSH: the ssh process, its output the helper's
-    function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, $Also) }
+    function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, $Also) if ([string]$Later[[string]$Conn.Host] -eq 'copy') { throw 'the copy to the connector failed (made up)' } }
     function ConvertTo-PlainText { param($Secure) '' }
     function Start-SshHelperProcess { param($Conn, [string]$Command)
         $tried.Add([string]$Conn.Host)
@@ -290,15 +356,33 @@ function Invoke-RunLoop { param([string]$Services = '', [hashtable]$Fail = @{}, 
     function Copy-ScpFrom { param($Conn, $RemoteDir, $LocalDir) $false }
     function Write-RemoteLine { param([string]$Line) $shown.Add($Line) }
     function Format-State { param($S) 'state' }
-    function Write-UiSection { param([string]$Text) }
+    function Write-UiSection { param([string]$Text) $headings.Add([string]$Text) }
     function Say { param([string]$Message, [string]$Level) $said.Add([string]$Message) }
-    function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) }
-    . $script:RunLoop
-    [pscustomobject]@{ Tried = (@($tried) -join ','); Status = (@($results | ForEach-Object { $_.Status }) -join ','); Rows = @($results); Stops = (@($said | Where-Object { $_ -like 'Stopping:*' }) -join ' | ')
+    foreach ($n in $script:UiOthers) { . ([scriptblock]::Create("function $n { `$other.Add('${n}: ' + (@(`$args) -join ' ')) }")) }
+    if ($ErrorLog -or $NoErrorLog) {
+        if (-not $script:ErrorEntryText) { throw 'Write-ErrorEntry was not found in the orchestrator' }
+        . ([scriptblock]::Create($script:ErrorEntryText))
+        function Add-Content { param([string]$LiteralPath, $Value, $Encoding)
+            foreach ($v in @($Value)) { if ($WriteFails -and ([string]$v -match $WriteFails)) { throw "the stand-in could not write to $LiteralPath" } }
+            $written.Add($LiteralPath)
+            Microsoft.PowerShell.Management\Add-Content -LiteralPath $LiteralPath -Value $Value -Encoding $Encoding }
+    }
+    else { function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) } }
+    # $script:ErrorPath is what Write-WinRMFailureDetail and the real Write-ErrorEntry read; put back after the run
+    $keepLog = @{ ErrorPath = $script:ErrorPath; Name = $script:Name; Out = [Console]::Out; Error = [Console]::Error }
+    $console = [IO.StringWriter]::new()
+    try {
+        $script:ErrorPath = $(if ($ErrorLog) { $ErrorLog } else { $null }); $script:Name = 'Invoke-AccessConnectorUpgrade.ps1'
+        [Console]::SetOut($console); [Console]::SetError($console)
+        $came = @(. $script:RunLoop *>&1)
+    } finally { [Console]::SetOut($keepLog.Out); [Console]::SetError($keepLog.Error); $script:ErrorPath = $keepLog.ErrorPath; $script:Name = $keepLog.Name }
+    $screen = @($other) + @($came | ForEach-Object { $(if ($null -eq $_) { 'null' } else { $_.GetType().Name }) + ': ' + [string]$_ })
+    if ($console.ToString()) { $screen += 'Console: ' + $console.ToString().TrimEnd() }
+    [pscustomobject]@{ Tried = (@($tried) -join ','); Status = (@($results | ForEach-Object { $_.Status }) -join ','); Rows = @($results); Stops = (@($said | Where-Object { $_ -like 'Stopping:*' }) -join ' | '); Said = @($said); Headings = @($headings); Screen = $screen; Written = @($written)
         Waited = (@($said | Where-Object { $_ -like 'Waiting until *' } | ForEach-Object { ($_ -split ' ')[2] }) -join ','); Shown = @($shown); Events = (@($events) -join ','); Kept = (@($passwordsKept | ForEach-Object { $_.Host + '=' + (@($_.Logs) -join '+') }) -join ',') } }
 $script:All4 = 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local'
 $script:Stop1 = 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other connectors.'
-Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops the tenant and the run, in a dry run too; a connector not reached stops only a real run' {
+Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops the tenant and the run, in a dry run too (its reason read from ErrorDetails, or from the exception when there are none); a connector not reached stops only a real run, under each error id, code and category tried' {
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' }
     Assert-Equal $r.Tried 'connector1.example.local' 'dry run, first refused: connectors tried'
     Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' 'dry run, first refused: statuses'
@@ -318,19 +402,82 @@ Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops
     Assert-Equal $r.Stops 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.' 'real run, first not reached: the stop'
     $r = Invoke-RunLoop -Fail @{ 'connector2.example.local' = 'refused' } -DryRun $false
     Assert-Equal $r.Status 'Success,Error,Skipped,Skipped' 'real run, second refused: statuses'
+    # the refused stand-in has ErrorDetails in the shape PowerShell's source gives a failed
+    # New-PSSession; without them the reason is read from the exception's own text, and the row
+    # and the stop are the same
+    $s = & $script:WinRMError 'connector1.example.local' 'refused'
+    Assert-Equal $s.ErrorDetails.Message ('[connector1.example.local] ' + $s.Exception.Message) 'the refused stand-in has no ErrorDetails in the shape PowerShell gives them'
+    $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = [System.Management.Automation.ErrorRecord]::new($s.Exception, 'AccessDenied,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+    Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' 'refused, no ErrorDetails: statuses'
+    Assert-Equal $r.Rows[0].Message 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.' 'refused, no ErrorDetails: the row'
+    Assert-Equal $r.Stops $script:Stop1 'refused, no ErrorDetails: the stop'
+    # ErrorDetails that differ from the exception's text: the reason is read from them
+    $d = & $script:WinRMError 'connector1.example.local' 'refused'
+    $d.ErrorDetails = [System.Management.Automation.ErrorDetails]::new('[connector1.example.local] Connecting to remote server connector1.example.local failed with the following error message : The user name or password is incorrect. For more information, see the about_Remote_Troubleshooting Help topic.')
+    $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = $d }
+    Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' 'refused, ErrorDetails other than the exception: statuses'
+    Assert-Equal $r.Rows[0].Message 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: The user name or password is incorrect.' 'refused, ErrorDetails other than the exception: the row'
+    # Not reached, under the error id and code of the stand-in before 2026-12-10 (53,
+    # 'NetworkPathNotFound') and under the id 'x' with another code and the category
+    # NotSpecified: the same connectors tried, statuses, rows and stops as with the stand-in's own
+    # (WinRMOperationTimeout, -2144108250, OpenError), in a dry run and a real run
+    $u = & $script:WinRMError 'connector1.example.local' 'unreachable'
+    foreach ($o in @(@{ Code = 53; Id = 'NetworkPathNotFound,PSSessionOpenFailed'; Cat = 'OpenError' }, @{ Code = -2144108103; Id = 'x'; Cat = 'NotSpecified' })) {
+        $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($u.Exception.Message); $e.ErrorCode = $o.Code
+        $other = [System.Management.Automation.ErrorRecord]::new($e, $o.Id, [System.Management.Automation.ErrorCategory]$o.Cat, $null); $other.ErrorDetails = $u.ErrorDetails
+        foreach ($real in $false, $true) {
+            $want = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'unreachable' } -DryRun (-not $real)
+            $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = $other } -DryRun (-not $real)
+            $sum = { param($R) "$($R.Tried) / $($R.Status) / $($R.Stops) / " + (@($R.Rows | ForEach-Object { $_.Message }) -join ' | ') }
+            Assert-Equal (& $sum $r) (& $sum $want) "not reached, code $($o.Code), id $($o.Id), category $($o.Cat), real=${real}"
+        }
+    }
 }
-Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): recognised as a string, an exception and an ErrorRecord, not as a refused sign-in' {
+Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): recognised as a string, an exception and an ErrorRecord (by the code in a text, by the transport error code, or by an HResult, each on any of the first ten exceptions of a chain, tried at every depth from 0 to 9, and none of the three at depth 10; in an ErrorRecord also when its ErrorDetails do not hold it), not as a refused sign-in' {
     $tx = { param([string]$Message, [int]$Code) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; $e }
     $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
     $seen = "Connecting to remote server connector1.example.local failed with the following error message : $script:WrongPrincipalText For more information, see the about_Remote_Troubleshooting Help topic."
     $yes = [ordered]@{
         'the message as a string'                  = $seen
         'the message in a transport exception'     = (& $tx $seen -2144108387)
-        'the message in an ErrorRecord'            = (& $rec (& $tx $seen -2144108387) '-2144108387,PSSessionStateBroken')
+        'the message in an ErrorRecord'            = (& $rec (& $tx $seen -2144108387) '-2144108387,PSSessionOpenFailed')
         'ErrorCode -2146893022, other words'       = (& $tx 'Connecting to remote server failed.' -2146893022)
         'HRESULT 0x80090322 on an inner exception' = [Exception]::new('outer', [System.Runtime.InteropServices.COMException]::new('failed', -2146893022))
         'only the code, upper case'                = 'The following error with error code 0X80090322 occurred while using Kerberos authentication.'
         'in ErrorDetails'                          = $(& { $r = & $rec ([Exception]::new('failed')) 'x,PSSessionOpenFailed'; $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new($seen); $r })
+    }
+    # Made up: an ErrorRecord whose ErrorDetails repeat a text without the code, as PowerShell
+    # gives them ('[<host>] ' before the message), while its exception has the number: the
+    # exception is read too, not only the ErrorDetails.
+    $plain = 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. An unknown security error occurred. For more information, see the about_Remote_Troubleshooting Help topic.'
+    $yes['ErrorDetails without the code, ErrorCode -2146893022'] = $(& { $r = & $rec (& $tx $plain -2146893022) '-2146893022,PSSessionOpenFailed'; $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new('[connector1.example.local] ' + $plain); $r })
+    # Made up: the code on any of the first ten exceptions of a chain, the middle of one
+    # included; depth 0 is the exception given. In each of the three ways it is recognised: as
+    # the HResult of a COMException whose text lacks it ('hresult'), in WinRM's text in an
+    # exception whose codes are not it ('text'), and as the error code of a transport exception
+    # whose text lacks it ('transport'). Each at every depth from 0 to 9 (0 of 1, 0 of 3, 1 of 2,
+    # 2 of 3, 2 of 4, 3 of 5, 4 of 6, 5 of 8, 6 of 9, 7 of 10, 8 of 11, 9 of 12), alone and
+    # inside an ErrorRecord; at depth 10 of 12, past the ten looked at, none is taken (below).
+    $new = { param([type]$Type, [string]$Message, $Inner) if ($Inner) { $Type::new($Message, [Exception]$Inner) } else { $Type::new($Message) } }
+    $chain = { param([int]$At, [int]$Len, [string]$Way = 'hresult')
+        $e = $null
+        for ($d = $Len - 1; $d -ge 0; $d--) {
+            if ($d -ne $At) { $e = & $new ([InvalidOperationException]) "e$d" $e }
+            elseif ($Way -eq 'hresult') { $e = & $new ([System.Runtime.InteropServices.COMException]) "e$d" $e; $e.HResult = -2146893022 }
+            elseif ($Way -eq 'text') { $e = & $new ([InvalidOperationException]) "e$d WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred." $e }
+            else { $e = & $new ([System.Management.Automation.Remoting.PSRemotingTransportException]) "e$d" $e; $e.ErrorCode = -2146893022 } }
+        $e }
+    # where in a chain the code is, in any of the three ways, and how long the chain is
+    $where = { param($E) $at = @(); $n = 0
+        for (; $E; $n++) { if ([long]$E.HResult -eq -2146893022 -or [string]$E.Message -match '0x80090322' -or ($E -is [System.Management.Automation.Remoting.PSRemotingTransportException] -and [long]$E.ErrorCode -eq -2146893022)) { $at += $n }; $E = $E.InnerException }
+        "at $($at -join ',') of $n" }
+    foreach ($way in 'hresult', 'text', 'transport') {
+        foreach ($c in @(@(0, 1), @(0, 3), @(1, 2), @(2, 3), @(2, 4), @(3, 5), @(4, 6), @(5, 8), @(6, 9), @(7, 10), @(8, 11), @(9, 12))) {
+            $one = & $chain $c[0] $c[1] $way
+            Assert-Equal (& $where $one) "at $($c[0]) of $($c[1])" "the made-up chain ($way, depth $($c[0]) of $($c[1])) does not hold the code at that depth alone, so the lines below would test nothing"
+            $yes["$way, the code at depth $($c[0]) of a chain of $($c[1])"] = $one
+            $yes["$way, the code at depth $($c[0]) of a chain of $($c[1]), in an ErrorRecord"] = (& $rec (& $chain $c[0] $c[1] $way) 'x,PSSessionOpenFailed')
+        }
     }
     foreach ($k in $yes.Keys) {
         Assert-True (Test-WinRMWrongPrincipal $yes[$k]) "not taken as wrong principal: $k"
@@ -342,13 +489,21 @@ Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): recognised as a stri
         'name not resolved'            = (& $tx 'The WinRM client cannot process the request because the server name cannot be resolved.' -2144108103)
         'no logon servers'             = (& $tx 'WinRM cannot process the request. The following error with errorcode 0x80090311 occurred while using Kerberos authentication: There are currently no logon servers available to service the logon request.' -2144108387)
         'nothing'                      = $null
+        'a chain of twelve, no code'   = (& $chain -1 12)
+        'ErrorDetails and exception without the code' = $(& { $r = & $rec (& $tx $plain -2144108387) '-2144108387,PSSessionOpenFailed'; $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new('[connector1.example.local] ' + $plain); $r })
+    }
+    # past the first ten: the code at depth 10 of a chain of twelve, in each of the three ways
+    foreach ($way in 'hresult', 'text', 'transport') {
+        Assert-Equal (& $where (& $chain 10 12 $way)) 'at 10 of 12' "the made-up chain ($way, depth 10 of 12) does not hold the code at that depth alone"
+        $no["$way, the code at depth 10 of a chain of 12, past the ten looked at"] = (& $chain 10 12 $way)
+        $no["$way, the code at depth 10 of a chain of 12, in an ErrorRecord"] = (& $rec (& $chain 10 12 $way) 'x,PSSessionOpenFailed')
     }
     foreach ($k in $no.Keys) { Assert-True (-not (Test-WinRMWrongPrincipal $no[$k])) "taken as wrong principal: $k" }
     $m = Get-WinRMWrongPrincipalMessage 'connector1.example.local'
     foreach ($w in 'connector1.example.local by its name (0x80090322', 'HTTP/connector1.example.local', 'Kerberos Auth Service', 'Use -Mode SSH', 'Nothing was changed on connector1.example.local.') { Assert-True ($m.Contains($w)) "the message lacks '$w': $m" }
     Assert-True (-not ($m -like 'Could not sign in to * over WinRM as *')) 'the message would stop the tenant as a refused sign-in'
 }
-Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): named for a group with KerberosAuthService, the error as it is otherwise; neither stops a dry run' {
+Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): named for a group with KerberosAuthService (also an error known only by its number: the transport error code, an inner HResult, or the exception of an ErrorRecord whose ErrorDetails do not hold the code; also under another error id or category; the connector named as the fleet file gives it, letter case kept), the error as it is otherwise; neither stops a dry run' {
     $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin'
     Assert-Equal $r.Tried $script:All4 'Kerberos Auth, dry run: connectors tried'
     Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'Kerberos Auth, dry run: statuses'
@@ -360,6 +515,869 @@ Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): named for a gr
     $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin' -DryRun $false
     Assert-Equal $r.Tried 'connector1.example.local' 'Kerberos Auth, real run: connectors tried'
     Assert-Equal $r.Stops 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.' 'Kerberos Auth, real run: the stop'
+    # Made up: 0x80090322 known only by its number, WinRM's text without the code. The start
+    # loop gives the gate the error itself, not its text, so each is named, in a dry run and a
+    # real run; a group without Kerberos Auth keeps the error's own text.
+    $plain = 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. An unknown security error occurred. For more information, see the about_Remote_Troubleshooting Help topic.'
+    $byNumber = [ordered]@{
+        'the transport error code' = { $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($plain); $e.ErrorCode = -2146893022
+            [System.Management.Automation.ErrorRecord]::new($e, '-2146893022,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+        'an inner HResult' = { $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($plain, [System.Runtime.InteropServices.COMException]::new('failed', -2146893022)); $e.ErrorCode = -2144108387
+            [System.Management.Automation.ErrorRecord]::new($e, '-2144108387,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+        'ErrorDetails without the code' = { $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($plain); $e.ErrorCode = -2146893022
+            $r = [System.Management.Automation.ErrorRecord]::new($e, '-2146893022,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null)
+            $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new('[connector1.example.local] ' + $plain); $r } }
+    foreach ($n in $byNumber.Keys) {
+        Assert-True ((& $byNumber[$n]).ToString() -notmatch '0x80090322') "only the number, ${n}: the text holds the code, so the lines below would test nothing"
+        foreach ($real in $false, $true) {
+            $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = (& $byNumber[$n]) } -RunAsKind 'signin' -DryRun (-not $real)
+            Assert-Equal $r.Rows[0].Status 'Error' "only the number, $n, real=${real}: the status"
+            Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') "only the number, $n, real=${real}: the row"
+        }
+        $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = (& $byNumber[$n]) }
+        Assert-Equal $r.Rows[0].Message $plain "only the number, $n, no Kerberos Auth: the row"
+    }
+    # The stand-in's exception and ErrorDetails under another error id (the one it had before,
+    # Invoke-Command's ',PSSessionStateBroken', and 'x') or another category (NotSpecified,
+    # ConnectionError): the cause is named all the same, in a dry run and a real run. The id and
+    # the category PowerShell gives this failure are read in its source, not seen in a failure.
+    $wp = & $script:WinRMError 'connector1.example.local' 'wrongprincipal'
+    foreach ($o in @(@{ Id = '-2144108387,PSSessionStateBroken'; Cat = 'OpenError' }, @{ Id = 'x'; Cat = 'OpenError' }, @{ Id = '-2144108387,PSSessionOpenFailed'; Cat = 'NotSpecified' }, @{ Id = '-2144108387,PSSessionOpenFailed'; Cat = 'ConnectionError' })) {
+        $other = [System.Management.Automation.ErrorRecord]::new($wp.Exception, $o.Id, [System.Management.Automation.ErrorCategory]$o.Cat, $null); $other.ErrorDetails = $wp.ErrorDetails
+        Assert-Equal "$($other.FullyQualifiedErrorId) $($other.CategoryInfo.Category)" "$($o.Id) $($o.Cat)" 'the made-up record does not have the id and category given'
+        foreach ($real in $false, $true) {
+            $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = $other } -RunAsKind 'signin' -DryRun (-not $real)
+            Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') "id $($o.Id), category $($o.Cat), real=${real}: the row"
+        }
+    }
+    # the connector named as the fleet file gives it (made up: a name in upper and lower case),
+    # in a dry run and a real run
+    $h = 'CONNECTOR1.Example.Local'
+    foreach ($real in $false, $true) {
+        $r = Invoke-RunLoop -FirstHost $h -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ $h = 'wrongprincipal' } -RunAsKind 'signin' -DryRun (-not $real)
+        Assert-Equal $r.Tried.Split(',')[0] $h "letter case, real=${real}: the first connector tried"
+        Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage $h) "letter case, real=${real}: the row"
+        Assert-True ($r.Rows[0].Message.Contains('HTTP/CONNECTOR1.Example.Local ')) "letter case, real=${real}: the name is not kept in the row: $($r.Rows[0].Message)"
+    }
+}
+Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): the message word for word (1.5.6 as first built; it is not reworded)' {
+    # The start loop cases compare a row with what Get-WinRMWrongPrincipalMessage itself returns,
+    # so they follow any rewording, and the case 'recognised as a string, an exception and an
+    # ErrorRecord' holds five fragments. Here every word is
+    # held: a change to the message (the cause, the way round it, 'Nothing was changed') has to
+    # change this case too.
+    Assert-Equal (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'WinRM could not sign in to connector1.example.local by its name (0x80090322, wrong principal): Kerberos made the ticket for another account. This connector''s group has Kerberos Auth Service, whose set-up gives the name HTTP/connector1.example.local to an Active Directory account of its own, the name WinRM uses, so the connector''s WinRM service cannot read the ticket. Use -Mode SSH for this group. Nothing was changed on connector1.example.local.' 'the message'
+    # the host is the one given, in each of its three places
+    $m = Get-WinRMWrongPrincipalMessage 'connector2.example.local'
+    Assert-Equal ([regex]::Matches($m, 'connector2\.example\.local').Count) 3 "the host given, in the message: $m"
+    Assert-True ($m -notmatch 'connector1') "another host in the message: $m"
+}
+Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): a neighbouring security code is not taken for it, as text or as a number' {
+    $tx = { param([string]$Message, [int]$Code) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; $e }
+    # Made up: the two wordings this suite uses (Negotiate with 'error code', Kerberos with
+    # 'errorcode'), each with the code beside 0x80090322 or one that shares most of its digits.
+    $words = { param([string]$Code)
+        "WinRM cannot process the request. The following error with error code $Code occurred while using Negotiate authentication: An unknown security error occurred."
+        "WinRM cannot process the request. The following error with errorcode $Code occurred while using Kerberos authentication: An unknown security error occurred." }
+    foreach ($c in '0x80090320', '0x80090321', '0x80090323', '0x80090324', '0x80090328', '0x8009032f', '0x80090302', '0x80090332', '0x80090022') {
+        foreach ($w in @(& $words $c)) {
+            Assert-True (-not (Test-WinRMWrongPrincipal $w)) "taken as wrong principal, as text: $w"
+            Assert-True (-not (Test-WinRMWrongPrincipal (& $tx "Connecting to remote server connector1.example.local failed with the following error message : $w" -2144108387))) "taken as wrong principal, in a transport exception: $w"
+        }
+    }
+    # the numbers either side of -2146893022, as a transport error code and as an HResult
+    foreach ($n in -2146893024, -2146893023, -2146893021, -2146893020) {
+        Assert-True (-not (Test-WinRMWrongPrincipal (& $tx 'Connecting to remote server failed.' $n))) "taken as wrong principal: ErrorCode $n"
+        Assert-True (-not (Test-WinRMWrongPrincipal ([Exception]::new('outer', [System.Runtime.InteropServices.COMException]::new('failed', $n))))) "taken as wrong principal: HResult $n"
+    }
+    # the same lines with the code itself are taken for it, so the lines above test the code and not the wording
+    foreach ($w in @(& $words '0x80090322')) {
+        Assert-True (Test-WinRMWrongPrincipal $w) "not taken as wrong principal, as text: $w"
+        Assert-True (Test-WinRMWrongPrincipal (& $tx "Connecting to remote server connector1.example.local failed with the following error message : $w" -2144108387)) "not taken as wrong principal, in a transport exception: $w"
+    }
+    Assert-True (Test-WinRMWrongPrincipal (& $tx 'Connecting to remote server failed.' -2146893022)) 'not taken as wrong principal: ErrorCode -2146893022'
+}
+Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): a Kerberos Auth group with another WinRM error keeps that error: a refused sign-in still stops the tenant, a connector not reached is not called wrong principal' {
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+    $r = Invoke-RunLoop -Services $k -Fail @{ 'connector1.example.local' = 'refused' } -RunAsKind 'signin'
+    Assert-Equal $r.Tried 'connector1.example.local' 'Kerberos Auth, refused, dry run: connectors tried'
+    Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' 'Kerberos Auth, refused, dry run: statuses'
+    Assert-Equal $r.Rows[0].Message 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.' 'Kerberos Auth, refused: the row'
+    Assert-Equal $r.Stops $script:Stop1 'Kerberos Auth, refused, dry run: the stop'
+    $r = Invoke-RunLoop -Services $k -Fail @{ 'connector2.example.local' = 'refused' } -RunAsKind 'signin' -DryRun $false
+    Assert-Equal $r.Tried 'connector1.example.local,connector2.example.local' 'Kerberos Auth, second refused, real run: connectors tried'
+    Assert-Equal $r.Status 'Success,Error,Skipped,Skipped' 'Kerberos Auth, second refused, real run: statuses'
+    $r = Invoke-RunLoop -Services $k -Fail @{ 'connector1.example.local' = 'unreachable' } -RunAsKind 'signin'
+    Assert-Equal $r.Tried $script:All4 'Kerberos Auth, not reached, dry run: connectors tried'
+    Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'Kerberos Auth, not reached, dry run: statuses'
+    Assert-True ($r.Rows[0].Message -like 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot complete the operation.*') "Kerberos Auth, not reached: the row does not keep its own error: $($r.Rows[0].Message)"
+    Assert-True ($r.Rows[0].Message -notmatch '0x80090322|wrong principal|-Mode SSH') "Kerberos Auth, not reached: the row is called wrong principal: $($r.Rows[0].Message)"
+    Assert-Equal $r.Stops '' 'Kerberos Auth, not reached: a dry run stopped'
+}
+Invoke-TestCase 'WinRM in the real start loop: an error that is both a refused sign-in and 0x80090322 is taken as refused, so the tenant stops (the order of the two tests)' {
+    # A shape nobody has seen, made up so that both tests are true: access denied by its code and
+    # its id, with the words of 0x80090322. In doubt the tenant stops, so that an account the
+    # connector may have refused is not tried on the next one.
+    $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server connector1.example.local failed with the following error message : $script:WrongPrincipalText For more information, see the about_Remote_Troubleshooting Help topic.")
+    $e.ErrorCode = 5
+    $both = [System.Management.Automation.ErrorRecord]::new($e, 'AccessDenied,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null)
+    Assert-True ((Test-WinRMSignInRefused $both) -and (Test-WinRMWrongPrincipal $both)) 'the made-up error is not both a refused sign-in and wrong principal'
+    $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = $both } -RunAsKind 'signin'
+    Assert-Equal $r.Tried 'connector1.example.local' 'both, Kerberos Auth, dry run: connectors tried'
+    Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' 'both, Kerberos Auth, dry run: statuses'
+    Assert-True ($r.Rows[0].Message -like 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: *') "both: the row is not the refused sign-in: $($r.Rows[0].Message)"
+    Assert-Equal $r.Stops $script:Stop1 'both, Kerberos Auth, dry run: the stop'
+}
+Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): a group that names services, but not Kerberos Auth, keeps WinRM''s own error' {
+    foreach ($s in 'DirectorySyncService,UserAuthService', 'UserAuthService', 'DirectorySyncService,UserAuthService,VirtualAppService') {
+        $r = Invoke-RunLoop -Services $s -Fail @{ 'connector1.example.local' = 'wrongprincipal' }
+        Assert-Equal $r.Tried $script:All4 "Services ${s}: connectors tried"
+        Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' "Services ${s}: statuses"
+        Assert-True ($r.Rows[0].Message -like 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request.*0x80090322*') "Services ${s}: the row does not keep its own error: $($r.Rows[0].Message)"
+        Assert-True ($r.Rows[0].Message -notmatch 'Kerberos Auth Service|-Mode SSH') "Services ${s}: the row names Kerberos Auth: $($r.Rows[0].Message)"
+    }
+    # the same error with Kerberos Auth among the services is named, so the lines above test the services
+    $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin'
+    Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'with Kerberos Auth: the row'
+}
+Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): Kerberos Auth is found in Services in any letter case, in any place among the services (the example fleet file names it third of four), and in Services written as a list (Kerberos Auth first, in the middle or last, and in other letter case), as the run''s other tests of Services find it' {
+    # A fleet file written by hand may name the services in other upper and lower case (the
+    # wrapper takes any letter case, and -ImportFleet writes the usual one). The run's other tests
+    # for Kerberos Auth (the domain admin account, the keytab and certificate modes) do not look
+    # at letter case, so a group they take as Kerberos Auth must be named here too.
+    foreach ($s in 'directorysyncservice,userauthservice,kerberosauthservice', 'KERBEROSAUTHSERVICE', 'DirectorySyncService, kerberosAuthService') {
+        $r = Invoke-RunLoop -Services $s -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin'
+        Assert-Equal $r.Tried $script:All4 "Services ${s}: connectors tried"
+        Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' "Services ${s}: statuses"
+        Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') "Services ${s}: the row"
+    }
+    # the same in a real run
+    $r = Invoke-RunLoop -Services 'kerberosauthservice' -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin' -DryRun $false
+    Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'lower case, real run: the row'
+    # Kerberos Auth anywhere among the services, not only last: the order of the example fleet
+    # file (FleetDeploy/fleet.example.psd1 names it third of four), first, and between two others
+    # with spaces after the commas; in a dry run and a real run
+    foreach ($s in 'DirectorySyncService,UserAuthService,KerberosAuthService,VirtualAppService', 'KerberosAuthService,UserAuthService', 'DirectorySyncService, KerberosAuthService, VirtualAppService') {
+        foreach ($real in $false, $true) {
+            $r = Invoke-RunLoop -Services $s -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin' -DryRun (-not $real)
+            Assert-Equal $r.Rows[0].Status 'Error' "Services ${s}, real=${real}: the status"
+            Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') "Services ${s}, real=${real}: the row"
+        }
+    }
+    Assert-True ((Get-Content -Raw -LiteralPath (Join-Path $repo 'FleetDeploy/fleet.example.psd1')) -match "Services\s*=\s*'DirectorySyncService,UserAuthService,KerberosAuthService,VirtualAppService'") 'the example fleet file no longer names the services in the order tried above'
+    # Services written as a list (Services = @('...', '...') in a fleet file written by hand; the
+    # Fleet File Reference describes one comma-separated text, and -ImportFleet writes that). The
+    # run's -match tests of Services (the domain admin account, the keytab and certificate modes)
+    # take a list as they take the text, so a group they take as Kerberos Auth is named here too,
+    # and a list without Kerberos Auth keeps WinRM's own error. (Its one -notmatch test, the
+    # RepairKeytab note of groups left out, does not: such a list is named there as left out, and
+    # still repaired.)
+    Assert-True ((Get-Command Invoke-RunLoop).Parameters['Services'].ParameterType -eq [object]) 'Invoke-RunLoop would turn a list of services into one text, so the lines below would test nothing'
+    # Kerberos Auth last, first and in the middle of a list, and a list in other letter case
+    $lists = @(@('DirectorySyncService', 'UserAuthService', 'KerberosAuthService'), @('KerberosAuthService', 'UserAuthService'), @('DirectorySyncService', 'KerberosAuthService', 'VirtualAppService'), @('directorysyncservice', 'KERBEROSAUTHSERVICE', 'virtualappservice'))
+    foreach ($list in $lists) {
+        foreach ($real in $false, $true) {
+            $kind = "$(if ($real) { 'real' } else { 'dry' }) run, list $($list -join '|')"
+            $r = Invoke-RunLoop -Services $list -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin' -DryRun (-not $real)
+            Assert-Equal $r.Rows[0].Status 'Error' "Services as a list, ${kind}: the status"
+            Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') "Services as a list, ${kind}: the row"
+        }
+    }
+    $r = Invoke-RunLoop -Services @('DirectorySyncService', 'UserAuthService') -Fail @{ 'connector1.example.local' = 'wrongprincipal' }
+    Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'Services as a list without Kerberos Auth: statuses'
+    Assert-True ($r.Rows[0].Message -like 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request.*0x80090322*') "Services as a list without Kerberos Auth: the row does not keep its own error: $($r.Rows[0].Message)"
+    Assert-True ($r.Rows[0].Message -notmatch 'Kerberos Auth Service|-Mode SSH') "Services as a list without Kerberos Auth: the row names Kerberos Auth: $($r.Rows[0].Message)"
+    # and by the text: no test of Services for Kerberos Auth in the orchestrator looks at letter case
+    Assert-True ($orchText -notmatch '-c(not)?(match|like|contains|eq|ne|in)\s+''[^'']*KerberosAuth') 'a test for KerberosAuthService in the orchestrator looks at letter case'
+    Assert-True ([regex]::Matches($orchText, '\.Services\s+-(not)?match\s+''KerberosAuthService').Count -ge 2) 'the tests of Services for KerberosAuthService were not found in the orchestrator, so the line above proves nothing'
+}
+Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): the cause is named whatever the -Authentication value of the run (Negotiate, Kerberos, Default, CredSSP)' {
+    # The failure of 2026-12-09 came with Negotiate, the default. The test for the cause does not
+    # look at the value, so a Kerberos Auth group is named with the three others too. (Made up:
+    # the stand-in's words say Negotiate whatever the value; what WinRM says for 0x80090322 with
+    # another value has not been seen. With CredSSP the run asks for no domain admin account.)
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+    foreach ($a in 'Negotiate', 'Kerberos', 'Default', 'CredSSP') {
+        $kind = $(if ($a -eq 'CredSSP') { '' } else { 'signin' })
+        $r = Invoke-RunLoop -Services $k -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind $kind -Auth $a
+        Assert-Equal $r.Tried $script:All4 "-Authentication ${a}, dry run: connectors tried"
+        Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' "-Authentication ${a}, dry run: statuses"
+        Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') "-Authentication ${a}, dry run: the row"
+        Assert-Equal $r.Stops '' "-Authentication ${a}, dry run: a stop"
+        $r = Invoke-RunLoop -Services $k -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind $kind -Auth $a -DryRun $false
+        Assert-Equal $r.Tried 'connector1.example.local' "-Authentication ${a}, real run: connectors tried"
+        Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') "-Authentication ${a}, real run: the row"
+        # and a group without Kerberos Auth keeps WinRM's own error with that value
+        $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -Auth $a
+        Assert-True ($r.Rows[0].Message -like 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request.*0x80090322*') "-Authentication ${a}, no Kerberos Auth: the row does not keep its own error: $($r.Rows[0].Message)"
+    }
+}
+Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): both connectors of one Kerberos Auth group fail with 0x80090322 (what the lab dry run of 2026-12-09 met): each row named; a dry run goes on to the other group, a real run stops at the first' {
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+    $two = @{ 'connector1.example.local' = 'wrongprincipal'; 'connector2.example.local' = 'wrongprincipal' }
+    $m1 = Get-WinRMWrongPrincipalMessage 'connector1.example.local'; $m2 = Get-WinRMWrongPrincipalMessage 'connector2.example.local'
+    $later = 'not attempted - an earlier connector failed'
+    $stop = 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.'
+    # a dry run: both are tried, both fail, the other group goes on; no stop
+    $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin'
+    Assert-Equal $r.Tried $script:All4 'dry run: connectors tried'
+    Assert-Equal $r.Status 'Error,Error,DryRunPassed,DryRunPassed' 'dry run: statuses'
+    Assert-Equal $r.Rows[0].Message $m1 'dry run: the first row'
+    Assert-Equal $r.Rows[1].Message $m2 'dry run: the second row'
+    Assert-Equal "$($r.Rows[2].Message)|$($r.Rows[3].Message)" '|' 'dry run: the rows of the other group'
+    Assert-Equal $r.Stops '' 'dry run: a stop'
+    $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin' -Parallel $true
+    Assert-Equal $r.Tried $script:All4 'dry run, -Parallel: connectors tried'
+    Assert-Equal $r.Status 'Error,Error,DryRunPassed,DryRunPassed' 'dry run, -Parallel: statuses'
+    Assert-Equal "$($r.Rows[0].Message)|$($r.Rows[1].Message)" "$m1|$m2" 'dry run, -Parallel: the rows'
+    Assert-Equal $r.Stops '' 'dry run, -Parallel: a stop'
+    # a real run: the first is named too, and as for any connector that did not finish healthy
+    # the ones not yet started are left alone, the second of the group among them
+    $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin' -DryRun $false
+    Assert-Equal $r.Tried 'connector1.example.local' 'real run: connectors tried'
+    Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' 'real run: statuses'
+    Assert-Equal $r.Rows[0].Message $m1 'real run: the first row'
+    Assert-Equal "$($r.Rows[1].Message)|$($r.Rows[2].Message)|$($r.Rows[3].Message)" "$later|$later|$later" 'real run: the rows not started'
+    Assert-Equal $r.Stops $stop 'real run: the stop'
+    $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin' -DryRun $false -ContinueOtherTenants $true
+    Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector4.example.local' 'real run, -ContinueOtherTenants: connectors tried'
+    Assert-Equal $r.Status 'Error,Skipped,Success,Success' 'real run, -ContinueOtherTenants: statuses'
+    Assert-Equal "$($r.Rows[0].Message)|$($r.Rows[1].Message)" "$m1|$later" 'real run, -ContinueOtherTenants: the rows of the group'
+    Assert-Equal $r.Stops $stop 'real run, -ContinueOtherTenants: the stop'
+    # -Parallel starts all four together, so both of the group are tried and both rows are named
+    $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin' -DryRun $false -Parallel $true
+    Assert-Equal $r.Tried $script:All4 'real run, -Parallel: connectors tried'
+    Assert-Equal $r.Status 'Error,Error,Success,Success' 'real run, -Parallel: statuses'
+    Assert-Equal "$($r.Rows[0].Message)|$($r.Rows[1].Message)" "$m1|$m2" 'real run, -Parallel: the rows'
+}
+Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): two groups in one run, one with Kerberos Auth and one without, both failing with 0x80090322: only the connector whose own group has Kerberos Auth is named, the other keeps WinRM''s own error; either group first, one connector at a time, with -Parallel and with -ParallelTenants, in a dry run and a real run' {
+    # The example fleet file has such a pair: one group with Kerberos Auth, one without. The
+    # test is of each connector's own group, not of the groups the run selected: a connector of
+    # the group without Kerberos Auth is not told that its group has it.
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService,VirtualAppService'
+    $nok = 'DirectorySyncService,UserAuthService,VirtualAppService'
+    $own = 'Connecting to remote server connector?.example.local failed with the following error message : WinRM cannot process the request.*0x80090322*'
+    # the first connector of each group fails; a real run one at a time goes on to the other
+    # group only with -ContinueOtherTenants, so that both groups are tried
+    $fail = @{ 'connector1.example.local' = 'wrongprincipal'; 'connector3.example.local' = 'wrongprincipal' }
+    $shapes = [ordered]@{ 'dry run' = @{}; 'real run, -ContinueOtherTenants' = @{ DryRun = $false; ContinueOtherTenants = $true }
+        'dry run, -Parallel' = @{ Parallel = $true }; 'real run, -Parallel' = @{ DryRun = $false; Parallel = $true }
+        'dry run, -ParallelTenants' = @{ ParallelTenants = $true }; 'real run, -ParallelTenants' = @{ DryRun = $false; ParallelTenants = $true } }
+    # a connector's row (with -ParallelTenants the rows are in the order the connectors started)
+    $row = { param($R, [string]$HostName) @($R.Rows | Where-Object { $_.Connector -eq $HostName })[0] }
+    foreach ($first in 'with', 'without') {
+        if ($first -eq 'with') { $s1 = $k; $s2 = $nok; $named = 'connector1.example.local'; $plain = 'connector3.example.local' }
+        else { $s1 = $nok; $s2 = $k; $named = 'connector3.example.local'; $plain = 'connector1.example.local' }
+        foreach ($shape in $shapes.Keys) {
+            $b = $shapes[$shape]; $p = "Kerberos Auth in the $(if ($first -eq 'with') { 'first' } else { 'second' }) group, $shape"
+            $r = Invoke-RunLoop -Services $s1 -Services2 $s2 -Fail $fail -RunAsKind 'signin' @b
+            Assert-True ($r.Tried -match 'connector1\.example\.local' -and $r.Tried -match 'connector3\.example\.local') "${p}: both failed connectors were not tried: $($r.Tried)"
+            Assert-Equal "$((& $row $r $named).Status),$((& $row $r $plain).Status)" 'Error,Error' "${p}: the statuses of the two failed connectors"
+            Assert-Equal (& $row $r $named).Message (Get-WinRMWrongPrincipalMessage $named) "${p}: the row of $named, whose group has Kerberos Auth"
+            $m = [string](& $row $r $plain).Message
+            Assert-True ($m -like $own -and $m.Contains($plain)) "${p}: the row of $plain, whose group has no Kerberos Auth, does not keep its own error: $m"
+            Assert-True ($m -notmatch 'Kerberos Auth Service|-Mode SSH|wrong principal') "${p}: the row of $plain, whose group has no Kerberos Auth, names Kerberos Auth: $m"
+            # neither is a refused sign-in, so no group is stopped for it in a dry run
+            if (-not $b.ContainsKey('DryRun')) { Assert-Equal $r.Stops '' "${p}: a stop" }
+        }
+    }
+    # the harness gives the second group its own Services (so the lines above test something)
+    $r = Invoke-RunLoop -Services $k -Services2 '' -Fail $fail -RunAsKind 'signin'
+    Assert-Equal (& $row $r 'connector1.example.local').Message (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'second group without Services: the row of the first'
+    Assert-True ([string](& $row $r 'connector3.example.local').Message -like $own) "second group without Services: the harness gave it the first group's Services: $((& $row $r 'connector3.example.local').Message)"
+}
+Invoke-TestCase 'WinRM error-log line (1.5.6): one line of key=value pairs with the type, the codes as number and 0x hex, the error id, -Authentication, up to three inner exceptions (counted to ten) and the text on one line, every run of white space in a value (a line break, a tab, a form feed, a no-break space) one space; none of the odd inputs tried makes it throw' {
+    $tx = { param([string]$Message, [int]$Code) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; $e }
+    $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+    # the 0x80090322 stand-in of the start loop cases: its text has a line break and double spaces
+    $d = Get-WinRMFailureDetail -Failure (& $script:WinRMError 'connector1.example.local' 'wrongprincipal') -HostName 'connector1.example.local' -Authentication 'Negotiate'
+    Assert-Equal $d ('host=connector1.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 id=-2144108387,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config. For more information, see the about_Remote_Troubleshooting Help topic."') 'the 0x80090322 stand-in'
+    Assert-True ($script:WrongPrincipalText -match '\n' -and $script:WrongPrincipalText -match '  ') 'the stand-in text no longer has a line break and double spaces to fold'
+    # a refused sign-in under another -Authentication value
+    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec (& $tx 'Access is denied.' 5) 'AccessDenied,PSSessionOpenFailed') -HostName 'connector2.example.local' -Authentication 'Kerberos') 'host=connector2.example.local auth=Kerberos type=System.Management.Automation.Remoting.PSRemotingTransportException code=5 codeHex=0x00000005 hresult=-2146233087 hresultHex=0x80131501 id=AccessDenied,PSSessionOpenFailed inner=0 message="Access is denied."' 'a refused sign-in'
+    # an inner exception with a code of its own; an exception without an ErrorCode has none
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new('outer', [System.Runtime.InteropServices.COMException]::new('failed', -2146893022))) -HostName 'c1' -Authentication 'CredSSP') 'host=c1 auth=CredSSP type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=1 inner1.type=System.Runtime.InteropServices.COMException inner1.code=-2146893022 inner1.codeHex=0x80090322 inner1.hresult=-2146893022 inner1.hresultHex=0x80090322 message=outer' 'an inner exception'
+    # five inner exceptions: all counted, the first three given
+    $deep = [Exception]::new('e5'); foreach ($n in 4..0) { $deep = [InvalidOperationException]::new("e$n", $deep) }
+    $d = Get-WinRMFailureDetail -Failure $deep -HostName 'c1' -Authentication 'Default'
+    Assert-True ($d.StartsWith('host=c1 auth=Default type=System.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 id=none inner=5 inner1.type=System.InvalidOperationException ') -and $d.EndsWith(' inner3.hresultHex=0x80131509 message=e0')) "five inner exceptions: $d"
+    Assert-True ($d -match ' inner3\.type=' -and $d -notmatch 'inner4\.') "not the first three inner exceptions: $d"
+    # twelve inner exceptions: counted to ten and no further, the first three given
+    $deep = [Exception]::new('e12'); foreach ($n in 11..0) { $deep = [InvalidOperationException]::new("e$n", $deep) }
+    $d = Get-WinRMFailureDetail -Failure $deep -HostName 'c1' -Authentication 'Default'
+    Assert-True ($d -match ' id=none inner=10 inner1\.type=System\.InvalidOperationException ' -and $d -match ' inner3\.type=' -and $d -notmatch 'inner4\.' -and $d.EndsWith(' message=e0')) "twelve inner exceptions: $d"
+    # a value with white space is quoted, a double quote in it becomes a single quote ('), a line break a space
+    $d = Get-WinRMFailureDetail -Failure (& $rec (& $tx "The server said `"no`".`r`n   Try again." 0) 'two words,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate'
+    Assert-True ($d.EndsWith(' code=0 codeHex=0x00000000 hresult=-2146233087 hresultHex=0x80131501 id="two words,PSSessionOpenFailed" inner=0 message="The server said ''no''. Try again."')) "quoting: $d"
+    # a value with a double quote and no white space is in double quotes too, its quote a single quote
+    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec ([Exception]::new('plain')) 'a"b,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id="a''b,PSSessionOpenFailed" inner=0 message=plain' 'a double quote and no white space'
+    # an error code outside the signed 32-bit range is written as it is, with no hex form (made up: an
+    # exception given an ErrorCode of its own; no error of New-PSSession is known to have such a code)
+    $long = [Exception]::new('a long code'); $long | Add-Member -NotePropertyName ErrorCode -NotePropertyValue ([long]2148074274)
+    Assert-Equal (Get-WinRMFailureDetail -Failure $long -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=2148074274 codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=0 message="a long code"' 'a code beyond 32 bits'
+    # A code that is not a whole number is written as it is too, never as the number a cast would
+    # make of it (2 of 2.5, 1 of True, 65 of the letter A, 0 of an empty text, 53 of '0x35'); a
+    # whole number of any number type, or as text that reads back as that number (' 53 ',
+    # '-2146893022'), keeps its number and its hex form; a text such as '053', '+53' or '5.0' is
+    # written as it is, with no hex form.
+    $codes = @(
+        @{ Code = 2.5; Want = 'code=2.5 codeHex=none' }, @{ Code = 6.5; Want = 'code=6.5 codeHex=none' }, @{ Code = $true; Want = 'code=True codeHex=none' },
+        @{ Code = [char]'A'; Want = 'code=A codeHex=none' }, @{ Code = ''; Want = 'code=none codeHex=none' }, @{ Code = '0x35'; Want = 'code=0x35 codeHex=none' },
+        @{ Code = [long]53; Want = 'code=53 codeHex=0x00000035' }, @{ Code = [double]53; Want = 'code=53 codeHex=0x00000035' }, @{ Code = ' 53 '; Want = 'code=53 codeHex=0x00000035' },
+        @{ Code = [int16]-1; Want = 'code=-1 codeHex=0xFFFFFFFF' }, @{ Code = '-2146893022'; Want = 'code=-2146893022 codeHex=0x80090322' }, @{ Code = 0; Want = 'code=0 codeHex=0x00000000' },
+        @{ Code = '053'; Want = 'code=053 codeHex=none' }, @{ Code = '+53'; Want = 'code=+53 codeHex=none' }, @{ Code = '5.0'; Want = 'code=5.0 codeHex=none' })
+    foreach ($c in $codes) {
+        $odd = [Exception]::new('an odd code'); $odd | Add-Member -NotePropertyName ErrorCode -NotePropertyValue $c.Code
+        Assert-Equal (Get-WinRMFailureDetail -Failure $odd -HostName 'c1' -Authentication 'Negotiate') "host=c1 auth=Negotiate type=System.Exception $($c.Want) hresult=-2146233088 hresultHex=0x80131500 id=none inner=0 message=`"an odd code`"" "an error code of type $($c.Code.GetType().Name), '$($c.Code)'"
+    }
+    $words = [Exception]::new('a code in words'); $words | Add-Member -NotePropertyName ErrorCode -NotePropertyValue 'E_FAIL 42'
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new('outer', $words)) -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=1 inner1.type=System.Exception inner1.code="E_FAIL 42" inner1.codeHex=none inner1.hresult=-2146233088 inner1.hresultHex=0x80131500 message=outer' 'a code in words, on an inner exception'
+    # three inner exceptions of three types: inner1, inner2 and inner3 are the first, the second and the third
+    $d = Get-WinRMFailureDetail -Failure ([InvalidOperationException]::new('outer', [ArgumentException]::new('a', [FormatException]::new('f', [TimeoutException]::new('t'))))) -HostName 'c1' -Authentication 'Negotiate'
+    Assert-Equal $d 'host=c1 auth=Negotiate type=System.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 id=none inner=3 inner1.type=System.ArgumentException inner1.code=none inner1.codeHex=none inner1.hresult=-2147024809 inner1.hresultHex=0x80070057 inner2.type=System.FormatException inner2.code=none inner2.codeHex=none inner2.hresult=-2146233033 inner2.hresultHex=0x80131537 inner3.type=System.TimeoutException inner3.code=none inner3.codeHex=none inner3.hresult=-2146233083 inner3.hresultHex=0x80131505 message=outer' 'three inner exceptions of three types'
+    # An ErrorRecord whose exception has an inner one, as a transport error may have (made up):
+    # type, code and hresult are those of the exception New-PSSession gave, not of the innermost
+    # one, which follows as inner1.
+    $te = [System.Management.Automation.Remoting.PSRemotingTransportException]::new('Connecting to remote server c1 failed.', [System.Runtime.InteropServices.COMException]::new('inner', -2146893022)); $te.ErrorCode = -2144108387
+    Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec $te '-2144108387,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 id=-2144108387,PSSessionOpenFailed inner=1 inner1.type=System.Runtime.InteropServices.COMException inner1.code=-2146893022 inner1.codeHex=0x80090322 inner1.hresult=-2146893022 inner1.hresultHex=0x80090322 message="Connecting to remote server c1 failed."' 'a record whose exception has an inner one'
+    # white space at the ends of a value is dropped, and a value of only white space is none
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new("  The session ended.`r`n")) -HostName ' c1 ' -Authentication "Negotiate`t") 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=0 message="The session ended."' 'white space at the ends of a value'
+    Assert-Equal (Get-WinRMFailureDetail -Failure " `t`r`n " -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none id=none inner=0 message=none' 'a text of only white space'
+    # inside a value, a tab, a form feed and a no-break space are white space too: each run of
+    # them, mixed or not, becomes one space
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new("a`tb`fc" + [char]0x00A0 + "d`t`te")) -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 id=none inner=0 message="a b c d e"' 'a tab, a form feed and a no-break space inside a value'
+    # anything else: a line, not an error
+    Assert-Equal (Get-WinRMFailureDetail -Failure 'only a message' -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none id=none inner=0 message="only a message"' 'a message'
+    Assert-Equal (Get-WinRMFailureDetail -Failure $null -HostName '' -Authentication '') 'host=none auth=none type=none code=none codeHex=none hresult=none hresultHex=none id=none inner=0 message=none' 'nothing'
+    foreach ($odd in @(1, 2), @{ a = 1 }, [Exception]::new($null), (& $rec ([Exception]::new('x')) '')) {
+        $d = $null; try { $d = Get-WinRMFailureDetail -Failure $odd -HostName 'c1' -Authentication 'Negotiate' } catch { throw "it threw for $($odd.GetType().Name): $($_.Exception.Message)" }
+        Assert-True ($d -match '^host=c1 auth=Negotiate type=\S+ code=\S+ codeHex=\S+ hresult=\S+ hresultHex=\S+ id=\S+ inner=0 message=' -and $d -notmatch '[\r\n]') "an odd input: $d"
+    }
+}
+Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): one [winrm] line per failed session on each of the three paths (a refused sign-in, 0x80090322 named, any other error), before the row''s own entry; rows, statuses and stops as without an error log; no account name in it; the connector named as the fleet file gives it (letter case kept)' {
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    # the [winrm] lines of an error log, without the time (the mark in lower case, as -Help and the
+    # documents write it: a search of the log may look at letter case); where the first line that
+    # matches is; and the line right after it
+    $detail = { param([string]$File) @(Get-Content -LiteralPath $File | Where-Object { $_ -cmatch '^\S+ \[ERROR\] \[winrm\] ' } | ForEach-Object { $_ -creplace '^\S+ \[ERROR\] \[winrm\] ', '' }) }
+    $at = { param([string]$File, [string]$Pattern) $n = 0; foreach ($l in @(Get-Content -LiteralPath $File)) { if ($l -cmatch $Pattern) { return $n }; $n++ }; -1 }
+    $next = { param([string]$File, [string]$Pattern) $all = @(Get-Content -LiteralPath $File); $n = & $at $File $Pattern; if ($n -lt 0 -or $n + 1 -ge $all.Count) { return '' }; [string]$all[$n + 1] }
+    # the outcome of a run with an error log against the same run with the stand-in that keeps nothing
+    $same = { param($With, $Without, [string]$What)
+        Assert-Equal $With.Tried $Without.Tried "${What}: connectors tried"
+        Assert-Equal $With.Status $Without.Status "${What}: statuses"
+        Assert-Equal (@($With.Rows | ForEach-Object { $_.Message }) -join "`n") (@($Without.Rows | ForEach-Object { $_.Message }) -join "`n") "${What}: rows"
+        Assert-Equal $With.Stops $Without.Stops "${What}: stops" }
+    # The stand-in of each path has ErrorDetails in the shape PowerShell's source gives a failed
+    # New-PSSession ('[<host>] ' before the message), and a refused sign-in's reason is read from
+    # them: so a change the line made to them would show in the rows compared below.
+    foreach ($kind in 'refused', 'wrongprincipal', 'unreachable') {
+        $s = & $script:WinRMError 'connector1.example.local' $kind
+        Assert-Equal $s.ErrorDetails.Message ('[connector1.example.local] ' + $s.Exception.Message) "the $kind stand-in: its ErrorDetails"
+    }
+    try {
+        # a refused sign-in, with -Authentication Kerberos
+        $f = Join-Path $w 'refused.log'
+        $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -Auth 'Kerberos' -ErrorLog $f
+        & $same $r (Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -Auth 'Kerberos') 'refused'
+        Assert-Equal $r.Rows[0].Message 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.' 'refused: the row'
+        $d = @(& $detail $f)
+        Assert-Equal $d.Count 1 'refused: [winrm] lines'
+        Assert-Equal $d[0] 'host=connector1.example.local auth=Kerberos type=System.Management.Automation.Remoting.PSRemotingTransportException code=5 codeHex=0x00000005 hresult=-2146233087 hresultHex=0x80131501 id=AccessDenied,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : Access is denied. For more information, see the about_Remote_Troubleshooting Help topic."' 'refused: the line'
+        Assert-True ($d[0] -notmatch 'EXAMPLE\\|\badmin\b') "refused: the line names the account: $($d[0])"
+        $own = & $at $f '^\S+ \[ERROR\] \[upgrade\] connector1\.example\.local: Could not sign in to connector1\.example\.local over WinRM as EXAMPLE\\admin: Access is denied\.$'
+        Assert-True ($own -gt (& $at $f ' \[winrm\] host=connector1\.example\.local ')) "refused: the row's own entry is missing, or not after the [winrm] line (line $own)"
+        Assert-Equal (@($r.Written | Select-Object -Unique) -join ',') $f 'refused: files written'
+        # The whole log: its header, the [winrm] line, which is one line (the record is not given
+        # with it, so no 'at line' and no call stack follow it), then the row's own entry with
+        # where it was caught. Nothing else.
+        $all = @(Get-Content -LiteralPath $f)
+        Assert-True ($all.Count -ge 4 -and $all[0] -cmatch '^# Invoke-AccessConnectorUpgrade\.ps1 error log - created \S+$' -and $all[1] -cmatch '^\S+ \[ERROR\] \[winrm\] host=connector1\.example\.local ' -and $all[2] -cmatch '^\S+ \[ERROR\] \[upgrade\] connector1\.example\.local: Could not sign in to ' -and $all[3] -cmatch '^\S+ \[ERROR\]   at line \d+: ') "refused: the first four lines of the error log: $(@($all | Select-Object -First 4) -join ' || ')"
+        $rest = @($all | Select-Object -Skip 4 | Where-Object { $_ -cnotmatch '^\S+ \[TRACE\]   ' })
+        Assert-Equal ($rest -join ' || ') '' 'refused: lines of the error log after the first four that are not the call stack'
+        # 0x80090322 on both connectors of a Kerberos Auth group: a line for each failed session
+        $f = Join-Path $w 'wrongprincipal.log'
+        $two = @{ 'connector1.example.local' = 'wrongprincipal'; 'connector2.example.local' = 'wrongprincipal' }
+        $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin' -ErrorLog $f
+        & $same $r (Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin') '0x80090322'
+        Assert-Equal $r.Rows[1].Message (Get-WinRMWrongPrincipalMessage 'connector2.example.local') '0x80090322: the second row'
+        $d = @(& $detail $f)
+        Assert-Equal $d.Count 2 '0x80090322: [winrm] lines'
+        foreach ($n in 1, 2) {
+            $l = $d[$n - 1]
+            Assert-True ($l.StartsWith("host=connector$n.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 id=-2144108387,PSSessionOpenFailed inner=0 message=`"Connecting to remote server connector$n.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if ")) "0x80090322: line ${n}: $l"
+            Assert-True ($l -notmatch 'EXAMPLE\\|\badmin\b') "0x80090322: line $n names the account: $l"
+            $own = & $at $f ('^\S+ \[ERROR\] \[upgrade\] connector' + $n + '\.example\.local: WinRM could not sign in to connector' + $n + '\.example\.local by its name \(0x80090322, wrong principal\)')
+            Assert-True ($own -gt (& $at $f (' \[winrm\] host=connector' + $n + '\.example\.local '))) "0x80090322: the own entry of row $n is missing, or not after its [winrm] line (line $own)"
+            $after = & $next $f (' \[winrm\] host=connector' + $n + '\.example\.local ')
+            Assert-True ($after -cmatch ('^\S+ \[ERROR\] \[upgrade\] connector' + $n + '\.example\.local: WinRM could not sign in to ')) "0x80090322: the line right after the [winrm] line of row $n is not the row's own entry: $after"
+        }
+        # any other error (a connector not reached), with -Authentication CredSSP
+        $f = Join-Path $w 'other.log'
+        $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'unreachable' } -Auth 'CredSSP' -ErrorLog $f
+        & $same $r (Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'unreachable' } -Auth 'CredSSP') 'not reached'
+        $d = @(& $detail $f)
+        Assert-Equal $d.Count 1 'not reached: [winrm] lines'
+        Assert-Equal $d[0] 'host=connector1.example.local auth=CredSSP type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108250 codeHex=0x80338126 hresult=-2146233087 hresultHex=0x80131501 id=WinRMOperationTimeout,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot complete the operation. Verify that the specified computer name is valid, that the computer is accessible over the network, and that a firewall exception for the WinRM service is enabled and allows access from this computer. For more information, see the about_Remote_Troubleshooting Help topic."' 'not reached: the line'
+        $own = & $at $f '^\S+ \[ERROR\] \[upgrade\] connector1\.example\.local: Connecting to remote server connector1\.example\.local failed with the following error message : WinRM cannot complete the operation\.'
+        Assert-True ($own -gt (& $at $f ' \[winrm\] host=connector1\.example\.local ')) "not reached: the row's own entry is missing, or not after the [winrm] line (line $own)"
+        $after = & $next $f ' \[winrm\] host=connector1\.example\.local '
+        Assert-True ($after -cmatch '^\S+ \[ERROR\] \[upgrade\] connector1\.example\.local: Connecting to remote server ') "not reached: the line right after the [winrm] line is not the row's own entry: $after"
+        # host= names the connector as the fleet file gives it, in its letter case (made up: a name
+        # in upper and lower case)
+        $f = Join-Path $w 'case.log'
+        $null = Invoke-RunLoop -FirstHost 'CONNECTOR1.Example.Local' -Fail @{ 'CONNECTOR1.Example.Local' = 'unreachable' } -ErrorLog $f
+        $d = @(& $detail $f)
+        Assert-Equal $d.Count 1 'letter case: [winrm] lines'
+        Assert-Equal $d[0] (Get-WinRMFailureDetail -Failure (& $script:WinRMError 'CONNECTOR1.Example.Local' 'unreachable') -HostName 'CONNECTOR1.Example.Local' -Authentication 'Negotiate') 'letter case: the line'
+        Assert-True ($d[0].StartsWith('host=CONNECTOR1.Example.Local auth=Negotiate ')) "letter case: host= is not the name as given: $($d[0])"
+        # a run in which every session opens writes no such line (and here no error log at all)
+        $f = Join-Path $w 'none.log'
+        $r = Invoke-RunLoop -ErrorLog $f
+        Assert-Equal $r.Status 'DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed' 'no failure: statuses'
+        Assert-True (-not (Test-Path -LiteralPath $f)) 'no failure: an error log was written'
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): a [winrm] line for every session that failed and for no other, each the whole line the builder gives for its error: in a real run as in a dry run, with -Parallel and -ParallelTenants, in both groups, whether or not the group has Kerberos Auth (0x80090322 on either kind, and a refused sign-in on a group with it), for an error that is not a transport error, and for each of eight sessions that all fail in one run (two groups of four); none for a session that opened and failed afterwards (at the copy, the start of the helper or the collection of its result), one connector at a time, with -Parallel and with -ParallelTenants, and none in SSH mode for a connector whose start fails (the copy)' {
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    # the connectors that have a [winrm] line in an error log, by their number, in the order
+    # written; only lines with the run's -Authentication value count
+    $lines = { param([string]$File, [string]$Auth = 'Negotiate') (@(Get-Content -LiteralPath $File | Where-Object { $_ -cmatch ('^\S+ \[ERROR\] \[winrm\] host=connector(\d)\.example\.local auth=' + $Auth + ' type=') } | ForEach-Object { $Matches[1] }) -join ',') }
+    # each [winrm] line whole, against what Get-WinRMFailureDetail gives for the same error (the
+    # stand-in's error for that connector) with the run's -Authentication value: a line that
+    # lost a field or a value, the error id among them, fails here in every run shape
+    $whole = { param([string]$File, [hashtable]$Fail, [string]$What, [string]$Auth = 'Negotiate')
+        $all = @(Get-Content -LiteralPath $File | Where-Object { $_ -cmatch '^\S+ \[ERROR\] \[winrm\] ' } | ForEach-Object { $_ -creplace '^\S+ \[ERROR\] \[winrm\] ', '' })
+        Assert-True ($all.Count -gt 0) "${What}: no [winrm] line to compare"
+        foreach ($l in $all) {
+            $h = $(if ($l -cmatch '^host=(\S+) ') { $Matches[1] } else { '' })
+            Assert-True ($Fail.ContainsKey($h)) "${What}: a [winrm] line for a connector that did not fail: $l"
+            Assert-Equal $l (Get-WinRMFailureDetail -Failure (& $script:WinRMError $h $Fail[$h]) -HostName $h -Authentication $Auth) "${What}: the [winrm] line of $h"
+        } }
+    try {
+        # every session fails: not reached, 0x80090322 named, 0x80090322 named, not reached
+        $four = @{ 'connector1.example.local' = 'unreachable'; 'connector2.example.local' = 'wrongprincipal'; 'connector3.example.local' = 'wrongprincipal'; 'connector4.example.local' = 'unreachable' }
+        # a real run, all four started together
+        $f = Join-Path $w 'real-parallel.log'
+        $r = Invoke-RunLoop -Services $k -Fail $four -RunAsKind 'signin' -DryRun $false -Parallel $true -ErrorLog $f
+        Assert-Equal $r.Tried $script:All4 'real run, -Parallel: connectors tried'
+        Assert-Equal $r.Status 'Error,Error,Error,Error' 'real run, -Parallel: statuses'
+        Assert-Equal (& $lines $f) '1,2,3,4' 'real run, -Parallel: the connectors with a [winrm] line'
+        & $whole $f $four 'real run, -Parallel'
+        # a dry run, all four started together
+        $f = Join-Path $w 'dry-parallel.log'
+        $r = Invoke-RunLoop -Services $k -Fail $four -RunAsKind 'signin' -Parallel $true -ErrorLog $f
+        Assert-Equal $r.Tried $script:All4 'dry run, -Parallel: connectors tried'
+        Assert-Equal (& $lines $f) '1,2,3,4' 'dry run, -Parallel: the connectors with a [winrm] line'
+        & $whole $f $four 'dry run, -Parallel'
+        # a dry run, one at a time: it goes on, into the other group too
+        $f = Join-Path $w 'dry.log'
+        $r = Invoke-RunLoop -Services $k -Fail $four -RunAsKind 'signin' -ErrorLog $f
+        Assert-Equal $r.Tried $script:All4 'dry run: connectors tried'
+        Assert-Equal (& $lines $f) '1,2,3,4' 'dry run: the connectors with a [winrm] line'
+        & $whole $f $four 'dry run'
+        # a real run, one at a time: the first failure stops it, and that one session has its line
+        $f = Join-Path $w 'real.log'
+        $r = Invoke-RunLoop -Services $k -Fail $four -RunAsKind 'signin' -DryRun $false -ErrorLog $f
+        Assert-Equal $r.Tried 'connector1.example.local' 'real run: connectors tried'
+        Assert-Equal (& $lines $f) '1' 'real run: the connectors with a [winrm] line'
+        & $whole $f $four 'real run'
+        # a real run, one at a time, where the first session opens and the second fails: the
+        # second has its line, and the run stops there
+        $f = Join-Path $w 'real-second.log'
+        $second = @{ 'connector2.example.local' = 'wrongprincipal'; 'connector3.example.local' = 'unreachable' }
+        $r = Invoke-RunLoop -Services $k -Fail $second -RunAsKind 'signin' -DryRun $false -ErrorLog $f
+        Assert-Equal $r.Tried 'connector1.example.local,connector2.example.local' 'real run, the second fails: connectors tried'
+        Assert-Equal $r.Status 'Success,Error,Skipped,Skipped' 'real run, the second fails: statuses'
+        Assert-Equal (& $lines $f) '2' 'real run, the second fails: the connectors with a [winrm] line'
+        & $whole $f $second 'real run, the second fails'
+        # a real run that goes on to the other group: the first connector of each
+        $f = Join-Path $w 'real-continue.log'
+        $r = Invoke-RunLoop -Services $k -Fail $four -RunAsKind 'signin' -DryRun $false -ContinueOtherTenants $true -ErrorLog $f
+        Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local' 'real run, -ContinueOtherTenants: connectors tried'
+        Assert-Equal (& $lines $f) '1,3' 'real run, -ContinueOtherTenants: the connectors with a [winrm] line'
+        & $whole $f $four 'real run, -ContinueOtherTenants'
+        # -ParallelTenants: one connector of each group at a time, the two together. A dry run goes
+        # on to the second of each; a real run stops after the first two.
+        $f = Join-Path $w 'dry-paralleltenants.log'
+        $r = Invoke-RunLoop -Services $k -Fail $four -RunAsKind 'signin' -ParallelTenants $true -ErrorLog $f
+        Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector2.example.local,connector4.example.local' 'dry run, -ParallelTenants: connectors tried'
+        Assert-Equal (& $lines $f) '1,3,2,4' 'dry run, -ParallelTenants: the connectors with a [winrm] line'
+        & $whole $f $four 'dry run, -ParallelTenants'
+        $f = Join-Path $w 'real-paralleltenants.log'
+        $r = Invoke-RunLoop -Services $k -Fail $four -RunAsKind 'signin' -DryRun $false -ParallelTenants $true -ErrorLog $f
+        Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local' 'real run, -ParallelTenants: connectors tried'
+        Assert-Equal (& $lines $f) '1,3' 'real run, -ParallelTenants: the connectors with a [winrm] line'
+        & $whole $f $four 'real run, -ParallelTenants'
+        # only the sessions that failed: in a real run with -Parallel where two of the four open
+        # (and with -Authentication Default: whether the line is written does not depend on the value)
+        $f = Join-Path $w 'real-parallel-two.log'
+        $two = @{ 'connector2.example.local' = 'wrongprincipal'; 'connector4.example.local' = 'unreachable' }
+        $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin' -DryRun $false -Parallel $true -Auth 'Default' -ErrorLog $f
+        Assert-Equal $r.Status 'Success,Error,Success,Error' 'real run, -Parallel, two fail: statuses'
+        Assert-Equal (& $lines $f 'Default') '2,4' 'real run, -Parallel, two fail: the connectors with a [winrm] line'
+        Assert-Equal (@(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[winrm\] ' }).Count) 2 'real run, -Parallel, two fail: [winrm] lines in all'
+        & $whole $f $two 'real run, -Parallel, two fail' 'Default'
+        # More than the four connectors of the other runs: eight in two groups of four, every
+        # session failing (not reached and 0x80090322 in turn), one at a time in a dry run and
+        # all together in a real run: each of the eight has its line, in the order they failed.
+        $eight = @{}; foreach ($n in 1..8) { $eight["connector$n.example.local"] = $(if ($n % 2) { 'unreachable' } else { 'wrongprincipal' }) }
+        foreach ($o in @(@{ What = 'eight, dry run'; B = @{} }, @{ What = 'eight, real run, -Parallel'; B = @{ DryRun = $false; Parallel = $true } })) {
+            $b = $o.B
+            $f = Join-Path $w (($o.What -replace '\W', '') + '.log')
+            $r = Invoke-RunLoop -PerGroup 4 -Services $k -Fail $eight -RunAsKind 'signin' -ErrorLog $f @b
+            Assert-Equal $r.Tried ((1..8 | ForEach-Object { "connector$_.example.local" }) -join ',') "$($o.What): connectors tried"
+            Assert-Equal $r.Status ((1..8 | ForEach-Object { 'Error' }) -join ',') "$($o.What): statuses"
+            Assert-Equal (& $lines $f) '1,2,3,4,5,6,7,8' "$($o.What): the connectors with a [winrm] line"
+            & $whole $f $eight $o.What
+        }
+        # Whether or not the group has Kerberos Auth. In one dry run the first group has none and
+        # the second has it, and the first connector of each fails with 0x80090322: the first
+        # passes on WinRM's own error, the second is named; each has its line.
+        $nok = 'DirectorySyncService,UserAuthService,VirtualAppService'
+        $both = @{ 'connector1.example.local' = 'wrongprincipal'; 'connector3.example.local' = 'wrongprincipal' }
+        $f = Join-Path $w 'groups-wrongprincipal.log'
+        $r = Invoke-RunLoop -Services $nok -Services2 $k -Fail $both -RunAsKind 'signin' -ErrorLog $f
+        Assert-Equal $r.Status 'Error,DryRunPassed,Error,DryRunPassed' '0x80090322, a group without Kerberos Auth and one with it: statuses'
+        Assert-True ($r.Rows[0].Message -like 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request.*0x80090322*' -and $r.Rows[2].Message -eq (Get-WinRMWrongPrincipalMessage 'connector3.example.local')) "0x80090322, a group without Kerberos Auth and one with it: the rows: $($r.Rows[0].Message) | $($r.Rows[2].Message)"
+        Assert-Equal (& $lines $f) '1,3' '0x80090322, a group without Kerberos Auth and one with it: the connectors with a [winrm] line'
+        & $whole $f $both '0x80090322, a group without Kerberos Auth and one with it'
+        # A refused sign-in on a group with Kerberos Auth (the run stops there), in a dry run and a
+        # real run; a refused one on a group without it is in the case on the three paths.
+        foreach ($real in $false, $true) {
+            $kind = $(if ($real) { 'real' } else { 'dry' })
+            $f = Join-Path $w "refused-kerberos-$kind.log"
+            $refused = @{ 'connector1.example.local' = 'refused' }
+            $r = Invoke-RunLoop -Services $k -Fail $refused -RunAsKind 'signin' -DryRun (-not $real) -ErrorLog $f
+            Assert-Equal $r.Rows[0].Message 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.' "refused, a group with Kerberos Auth, $kind run: the row"
+            Assert-Equal $r.Stops $script:Stop1 "refused, a group with Kerberos Auth, $kind run: the stop"
+            Assert-Equal (& $lines $f) '1' "refused, a group with Kerberos Auth, $kind run: the connectors with a [winrm] line"
+            & $whole $f $refused "refused, a group with Kerberos Auth, $kind run"
+        }
+        # Every session that failed, whatever the error: one that is not a transport error (made
+        # up: an InvalidOperationException; which errors of New-PSSession are not transport errors
+        # has not been looked into) has its line too, in a dry run and in a real run.
+        foreach ($real in $false, $true) {
+            $kind = $(if ($real) { 'real' } else { 'dry' })
+            $f = Join-Path $w "not-transport-$kind.log"
+            $io = [System.Management.Automation.ErrorRecord]::new([InvalidOperationException]::new('The session could not be made (made up).'), 'InvalidOperation,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::InvalidOperation, $null)
+            $r = Invoke-RunLoop -Services $k -Fail @{ 'connector1.example.local' = $io } -RunAsKind 'signin' -DryRun (-not $real) -ErrorLog $f
+            Assert-Equal $r.Rows[0].Status 'Error' "not a transport error, $kind run: the status"
+            Assert-Equal $r.Rows[0].Message 'The session could not be made (made up).' "not a transport error, $kind run: the row"
+            $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[winrm\] ' })
+            Assert-Equal $d.Count 1 "not a transport error, $kind run: [winrm] lines"
+            Assert-True ($d[0] -cmatch '^\S+ \[ERROR\] \[winrm\] host=connector1\.example\.local auth=Negotiate type=System\.InvalidOperationException code=none codeHex=none hresult=-2146233079 hresultHex=0x80131509 id=InvalidOperation,PSSessionOpenFailed inner=0 message="The session could not be made \(made up\)\."$') "not a transport error, $kind run: the line: $($d[0])"
+        }
+        # And for no other: a session that did open has no such line, also when the copy to the
+        # connector, the start of the helper or the collection of its result fails after it. That
+        # failure has its own entry only. One connector at a time, and with -Parallel and
+        # -ParallelTenants (connectors started together, their results collected after all of the
+        # batch have started), in a dry run and a real run; the row found by the connector's name.
+        $after = @{ copy = 'the copy to the connector failed (made up)'; start = 'the helper could not be started (made up)'; collect = 'the result could not be collected (made up)' }
+        $opened = [ordered]@{ 'dry run' = @{}; 'real run' = @{ DryRun = $false }; 'dry run, -Parallel' = @{ Parallel = $true }; 'real run, -Parallel' = @{ DryRun = $false; Parallel = $true }
+            'dry run, -ParallelTenants' = @{ ParallelTenants = $true }; 'real run, -ParallelTenants' = @{ DryRun = $false; ParallelTenants = $true } }
+        foreach ($step in 'copy', 'start', 'collect') {
+            foreach ($shape in $opened.Keys) {
+                $b = $opened[$shape]
+                $f = Join-Path $w ("later-$step-" + ($shape -replace '\W', '') + '.log')
+                $r = Invoke-RunLoop -Services $k -Later @{ 'connector1.example.local' = $step } -RunAsKind 'signin' -ErrorLog $f @b
+                Assert-True ($r.Tried.StartsWith('connector1.example.local')) "the $step fails, ${shape}: the session of the first connector was not opened: $($r.Tried)"
+                $row1 = @($r.Rows | Where-Object { $_.Connector -eq 'connector1.example.local' })
+                Assert-Equal $row1.Count 1 "the $step fails, ${shape}: rows of the first connector"
+                Assert-Equal $row1[0].Status 'Error' "the $step fails, ${shape}: the status"
+                Assert-Equal $row1[0].Message $after[$step] "the $step fails, ${shape}: the row"
+                $text = Get-Content -Raw -LiteralPath $f
+                Assert-True ($text -cmatch ('\[ERROR\] \[upgrade\] connector1\.example\.local: ' + [regex]::Escape($after[$step]))) "the $step fails, ${shape}: the failure's own entry is not in the error log: $text"
+                Assert-True ($text -notmatch '\[winrm\]') "the $step fails, ${shape}: a [winrm] line was written for a session that did open: $text"
+            }
+        }
+        # In SSH mode there is no WinRM session: a connector whose start fails (the copy to it,
+        # made up) has the failure's own entry and no [winrm] line, one connector at a time and
+        # with -Parallel, in a dry run and a real run.
+        foreach ($shape in 'dry run', 'real run', 'dry run, -Parallel', 'real run, -Parallel') {
+            $b = $opened[$shape]
+            $f = Join-Path $w ('ssh-copy-' + ($shape -replace '\W', '') + '.log')
+            $r = Invoke-RunLoop -LoopMode SSH -Services $k -Later @{ 'connector1.example.local' = 'copy' } -ErrorLog $f @b
+            $row1 = @($r.Rows | Where-Object { $_.Connector -eq 'connector1.example.local' })
+            Assert-Equal "$($row1.Count) $($row1[0].Status)" '1 Error' "SSH, the copy fails, ${shape}: the row of the first connector"
+            Assert-Equal $row1[0].Message $after['copy'] "SSH, the copy fails, ${shape}: the row"
+            $text = Get-Content -Raw -LiteralPath $f
+            Assert-True ($text -cmatch ('\[ERROR\] \[upgrade\] connector1\.example\.local: ' + [regex]::Escape($after['copy']))) "SSH, the copy fails, ${shape}: the failure's own entry is not in the error log: $text"
+            Assert-True ($text -notmatch '\[winrm\]') "SSH, the copy fails, ${shape}: a [winrm] line was written: $text"
+        }
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): without -ErrorLog nothing is written (no error log, the line not in the audit log of a run with -AuditLog, no file in the temp folder or the current folder), and with it nothing new is on the screen as far as the suite sees it, on each of the three paths, in a dry run and a real run, one connector at a time, with -Parallel and with -ParallelTenants' {
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        $paths = [ordered]@{
+            'refused'     = @{ Fail = @{ 'connector1.example.local' = 'refused' } }
+            '0x80090322'  = @{ Services = $k; RunAsKind = 'signin'; Fail = @{ 'connector1.example.local' = 'wrongprincipal' } }
+            'not reached' = @{ Fail = @{ 'connector1.example.local' = 'unreachable' } } }
+        # First, that this case sees each way to the screen it says nothing new comes by. Made up:
+        # a Write-WinRMFailureDetail that puts a word out in each way (a function made here is found
+        # before the script's), called by the start loop for the one session that fails.
+        Assert-True (($script:UiOthers -contains 'Write-UiText') -and ($script:UiOthers -contains 'Write-UiBlank')) "the orchestrator's other screen functions were not found, so no stand-in notes a call of one: $($script:UiOthers -join ', ')"
+        & {
+            function Write-WinRMFailureDetail { param($Failure, [string]$HostName, [string]$Authentication)
+                Say 'by Say'; Write-UiSection 'by Write-UiSection'; Write-RemoteLine 'by Write-RemoteLine'; Write-UiText 'by Write-UiText'
+                Write-Host 'by Write-Host'; Write-Warning 'by Write-Warning'
+                [Console]::Out.WriteLine('by the console'); [Console]::Error.WriteLine('by the error stream of the console') }
+            $seen = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'unreachable' } -NoErrorLog $true
+            Assert-True ($seen.Said -ccontains 'by Say') "not seen: Say ($($seen.Said -join ' | '))"
+            Assert-True ($seen.Headings -ccontains 'by Write-UiSection') "not seen: Write-UiSection ($($seen.Headings -join ' | '))"
+            Assert-True ($seen.Shown -ccontains 'by Write-RemoteLine') "not seen: Write-RemoteLine ($($seen.Shown -join ' | '))"
+            foreach ($way in 'Write-UiText: by Write-UiText', 'InformationRecord: by Write-Host', 'WarningRecord: by Write-Warning') { Assert-True ($seen.Screen -ccontains $way) "not seen: '$way' ($($seen.Screen -join ' | '))" }
+            $console = [string]($seen.Screen | Where-Object { $_ -like 'Console: *' })
+            Assert-True ($console.Contains('by the console') -and $console.Contains('by the error stream of the console')) "not seen: text written straight to the console ($($seen.Screen -join ' | '))"
+        }
+        # A run without -ErrorLog, with the temp folder (TMPDIR, TMP and TEMP) and the current
+        # folder (PowerShell's and the process's) pointed at two empty folders of this case: a file
+        # the run writes there, through Add-Content or any other way, is found afterwards. The run
+        # has an audit log too (-AuditLog; $script:AuditPath, which the start loop never writes),
+        # a file in the temp folder that is not there before the run, and must not be after it.
+        $bare = { param([hashtable]$A, [hashtable]$B, [string]$What)
+            $tmp = Join-Path $w ('tmp-' + [guid]::NewGuid().ToString('N')); $cwd = Join-Path $w ('cwd-' + [guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $tmp -Force; $null = New-Item -ItemType Directory -Path $cwd -Force
+            $audit = Join-Path $tmp 'connector-fleet-audit.log'
+            $keep = @{ TMPDIR = $env:TMPDIR; TMP = $env:TMP; TEMP = $env:TEMP; Dir = [Environment]::CurrentDirectory; AuditPath = $script:AuditPath }
+            Push-Location -LiteralPath $cwd
+            try {
+                foreach ($v in 'TMPDIR', 'TMP', 'TEMP') { [Environment]::SetEnvironmentVariable($v, $tmp) }
+                [Environment]::CurrentDirectory = $cwd
+                $script:AuditPath = $audit
+                Assert-True ([IO.Path]::GetTempPath().TrimEnd('\', '/') -eq $tmp.TrimEnd('\', '/')) "${What}: the temp folder was not moved for the run, so the check below would prove nothing: $([IO.Path]::GetTempPath())"
+                $r = Invoke-RunLoop @A @B -NoErrorLog $true
+            } finally {
+                foreach ($v in 'TMPDIR', 'TMP', 'TEMP') { [Environment]::SetEnvironmentVariable($v, $keep[$v]) }
+                [Environment]::CurrentDirectory = $keep.Dir; $script:AuditPath = $keep.AuditPath; Pop-Location }
+            Assert-True (-not (Test-Path -LiteralPath $audit)) "${What}, no -ErrorLog: the audit log was written: $(Get-Content -Raw -LiteralPath $audit -ErrorAction SilentlyContinue)"
+            $left = @(Get-ChildItem -LiteralPath $tmp, $cwd -Recurse -Force | ForEach-Object { $_.FullName.Substring($w.Length) })
+            Assert-Equal ($left -join ', ') '' "${What}, no -ErrorLog: files written in the temp folder or the current folder"
+            $r }
+        # each path as a dry run and as a real run, one connector at a time and several started together
+        $shapes = [ordered]@{ 'dry run' = @{}; 'real run' = @{ DryRun = $false }; 'dry run, -Parallel' = @{ Parallel = $true }; 'real run, -Parallel' = @{ DryRun = $false; Parallel = $true }
+            'dry run, -ParallelTenants' = @{ ParallelTenants = $true }; 'real run, -ParallelTenants' = @{ DryRun = $false; ParallelTenants = $true } }
+        foreach ($path in $paths.Keys) { foreach ($shape in $shapes.Keys) {
+            $a = $paths[$path]; $b = $shapes[$shape]; $p = "$path, $shape"
+            # the orchestrator's own Write-ErrorEntry both times: as a run without -ErrorLog has it, then with the file
+            $none = & $bare $a $b $p
+            $f = Join-Path $w (($p -replace '\W', '') + '.log')
+            $with = Invoke-RunLoop @a @b -ErrorLog $f
+            Assert-Equal $none.Written.Count 0 "${p}, no -ErrorLog: writes to a file ($($none.Written -join ', '))"
+            # the run with the file did write the line, so the two runs differ in the log and must not on the screen
+            Assert-True ((Get-Content -Raw -LiteralPath $f) -match '\[ERROR\] \[winrm\] host=connector1\.example\.local ') "${p}, -ErrorLog: no [winrm] line was written"
+            Assert-True (@($none.Said | Where-Object { $_ -like 'connector1.example.local: *' }).Count -eq 1) "${p}: the row's own error is not on the screen once: $($none.Said -join ' | ')"
+            Assert-Equal ($with.Said -join "`n") ($none.Said -join "`n") "${p}: the screen with -ErrorLog against the screen without"
+            # and nothing reaches the screen any other way (Write-Host, a warning, text written to the console)
+            Assert-Equal ($with.Screen -join "`n") '' "${p}, -ErrorLog: something came out of the start loop other than through Say"
+            Assert-Equal ($none.Screen -join "`n") '' "${p}, no -ErrorLog: something came out of the start loop other than through Say"
+            foreach ($s in @($with.Said) + @($none.Said)) { Assert-True ($s -notmatch 'codeHex=|hresult=|auth=|\[winrm\]|PSRemotingTransportException|PSSessionOpenFailed') "${p}: the line is on the screen: $s" }
+            # the headings and the lines relayed from a connector, which do not go through Say
+            Assert-True ($none.Headings -ccontains 'TENANT1 / connector1.example.local') "${p}: the heading of the first connector was not kept: $($none.Headings -join ' | ')"
+            Assert-Equal ($with.Headings -join "`n") ($none.Headings -join "`n") "${p}: the headings with -ErrorLog against the headings without"
+            Assert-Equal ($with.Shown -join "`n") ($none.Shown -join "`n") "${p}: the lines relayed from a connector with -ErrorLog against those without"
+        } }
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): a registered password in WinRM''s text or in the error id is masked in it' {
+    # Made up: no WinRM error is known to hold a password. The line passes through the same
+    # masking as every entry of the error log, wherever in it the password is.
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    Register-Secret 'Pa55word-in-a-winrm-error'
+    try {
+        $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new('Connecting to remote server connector1.example.local failed with the following error message : The password Pa55word-in-a-winrm-error was not taken. For more information, see the about_Remote_Troubleshooting Help topic.')
+        $e.ErrorCode = 53
+        $f = Join-Path $w 'errors.log'
+        $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = [System.Management.Automation.ErrorRecord]::new($e, 'Pa55word-in-a-winrm-error,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null) } -ErrorLog $f
+        $text = Get-Content -Raw -LiteralPath $f
+        Assert-True ($text -notmatch 'Pa55word') "the password is in the error log: $text"
+        $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[ERROR\] \[winrm\] ' })
+        Assert-Equal $d.Count 1 '[winrm] lines'
+        Assert-True ($d[0] -match ' id=\*{8},PSSessionOpenFailed ' -and $d[0] -match 'The password \*{8} was not taken\.') "not masked in the id and in the text: $($d[0])"
+        Assert-True ($r.Rows[0].Message -notmatch 'Pa55word') "the password is in the row: $($r.Rows[0].Message)"
+    } finally { $script:SecretValues.Clear(); Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): a registered password with a double quote, two spaces, a tab or a line break in it is masked too (each value is masked before it is folded and quoted)' {
+    # Made up, as above. The line folds white space and turns a double quote into a single quote,
+    # after which such a password would no longer be found: so each value is masked first.
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        $n = 0
+        foreach ($pw in 'Pa55"word-with-a-quote', 'Pa55  word-two-spaces', "Pa55`tword-a-tab", "Pa55`r`nword-a-line-break", ' Pa55word-spaces-round-it ') {
+            $script:SecretValues.Clear(); Register-Secret $pw; $n++
+            $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server connector1.example.local failed with the following error message : The password <$pw> was not taken. For more information, see the about_Remote_Troubleshooting Help topic.")
+            $e.ErrorCode = -2144108250
+            $f = Join-Path $w "errors$n.log"
+            $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = [System.Management.Automation.ErrorRecord]::new($e, "<$pw>,PSSessionOpenFailed", [System.Management.Automation.ErrorCategory]::OpenError, $null) } -ErrorLog $f
+            $text = Get-Content -Raw -LiteralPath $f
+            Assert-True ($text -notmatch 'Pa55|word-') "password ${n}: it, or a part of it, is in the error log: $text"
+            $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[ERROR\] \[winrm\] ' })
+            Assert-Equal $d.Count 1 "password ${n}: [winrm] lines"
+            Assert-True ($d[0] -match ' id=<\*{8}>,PSSessionOpenFailed ' -and $d[0] -match 'The password <\*{8}> was not taken\.') "password ${n}: not masked whole in the id and in the text: $($d[0])"
+            Assert-True ($r.Rows[0].Message -notmatch 'Pa55|word-') "password ${n}: it is in the row: $($r.Rows[0].Message)"
+        }
+        # The finished line is masked once more when it is written (Write-ErrorEntry, as every
+        # entry). Made up to show it: a password with one space in it, and a text that holds it
+        # with a line break where the space is, so that it is found only after the fold. Only the
+        # [winrm] line is checked here: the failure's own entry in the same log, the row and the
+        # screen do not mask this made-up password (each masks the text as it is, before its
+        # lines are joined or split, and finds a password only as it was registered).
+        $script:SecretValues.Clear(); Register-Secret 'Pa55 word-one-space'
+        $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server connector1.example.local failed with the following error message : The password <Pa55`r`n   word-one-space> was not taken.")
+        $f = Join-Path $w 'errors-folded.log'
+        $null = Invoke-RunLoop -Fail @{ 'connector1.example.local' = [System.Management.Automation.ErrorRecord]::new($e, 'X,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null) } -ErrorLog $f
+        $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[ERROR\] \[winrm\] ' })
+        Assert-Equal $d.Count 1 'found after the fold: [winrm] lines'
+        Assert-True ($d[0] -match 'The password <\*{8}> was not taken\.' -and $d[0] -notmatch 'Pa55|word-') "found after the fold: the finished line is not masked: $($d[0])"
+        # the builder by itself gives the value masked, whatever is done with its line afterwards
+        $script:SecretValues.Clear(); Register-Secret 'Pa55"word-with-a-quote'
+        Assert-Equal (Get-WinRMFailureDetail -Failure 'it said Pa55"word-with-a-quote here' -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=none code=none codeHex=none hresult=none hresultHex=none id=none inner=0 message="it said ******** here"' 'the builder by itself'
+    } finally { $script:SecretValues.Clear(); Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM error-log line (1.5.6): a line that cannot be written, or cannot be built, changes nothing and is left out without a word: each of the three paths ends as without it, and the next session that fails in the same run still gets its line; the function that writes the line, run by itself, says nothing and writes nothing when the line cannot be built or written, also under ErrorActionPreference Continue with a real write that fails' {
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        $paths = [ordered]@{
+            'refused'     = @{ Fail = @{ 'connector1.example.local' = 'refused' } }
+            '0x80090322'  = @{ Services = $k; RunAsKind = 'signin'; Fail = @{ 'connector1.example.local' = 'wrongprincipal' } }
+            'not reached' = @{ Fail = @{ 'connector1.example.local' = 'unreachable' } } }
+        $want = @{
+            'refused'     = 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.'
+            '0x80090322'  = (Get-WinRMWrongPrincipalMessage 'connector1.example.local')
+            'not reached' = 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot complete the operation. Verify that the specified computer name is valid, that the computer is accessible over the network, and that a firewall exception for the WinRM service is enabled and allows access from this computer. For more information, see the about_Remote_Troubleshooting Help topic.' }
+        # The same runs without the line, dry and real: with the stand-in that keeps nothing (rows,
+        # statuses, stops), and with the orchestrator's own Write-ErrorEntry as in a run without
+        # -ErrorLog (the screen: it shows each failure's own entry and nothing of the line).
+        $plain = @{}; $none = @{}
+        foreach ($p in $paths.Keys) {
+            $a = $paths[$p]
+            foreach ($real in $true, $false) { $plain["$p/$real"] = Invoke-RunLoop @a -DryRun (-not $real); $none["$p/$real"] = Invoke-RunLoop @a -DryRun (-not $real) -NoErrorLog $true }
+        }
+        # a run that should have written the line and could not, against those two
+        $check = { param($R, [string]$P, [bool]$Real, [string]$File, [string]$What)
+            $q = $plain["$P/$Real"]
+            Assert-Equal $R.Tried $q.Tried "${What}: connectors tried"
+            Assert-Equal $R.Status $q.Status "${What}: statuses"
+            Assert-Equal (@($R.Rows | ForEach-Object { $_.Message }) -join "`n") (@($q.Rows | ForEach-Object { $_.Message }) -join "`n") "${What}: rows"
+            Assert-Equal $R.Stops $q.Stops "${What}: stops"
+            Assert-Equal $R.Rows[0].Message $want[$P] "${What}: the first row"
+            # nothing is said about the line that was left out: no warning, no error, by any way to the screen
+            Assert-True (@($R.Said | Where-Object { $_ -like 'connector1.example.local: *' }).Count -eq 1) "${What}: the row's own error is not on the screen once: $($R.Said -join ' | ')"
+            Assert-Equal ($R.Said -join "`n") ($none["$P/$Real"].Said -join "`n") "${What}: the screen against the screen of a run without -ErrorLog"
+            Assert-Equal ($R.Screen -join "`n") '' "${What}: something came out of the start loop other than through Say"
+            Assert-Equal ($R.Headings -join "`n") ($none["$P/$Real"].Headings -join "`n") "${What}: the headings against those of a run without -ErrorLog"
+            Assert-Equal ($R.Shown -join "`n") ($none["$P/$Real"].Shown -join "`n") "${What}: the lines relayed from a connector against those of a run without -ErrorLog"
+            $text = Get-Content -Raw -LiteralPath $File
+            Assert-True ($text -notmatch '\[winrm\]') "${What}: a [winrm] line was written"
+            Assert-True ($text -match '\[ERROR\] \[upgrade\] connector1\.example\.local: ') "${What}: the row's own entry is not in the error log"
+            # and nothing takes the line's place in the error log: the header first, and under it
+            # only the row's own entry (one entry), with where it was caught
+            $all = @(Get-Content -LiteralPath $File)
+            Assert-True ($all[0] -cmatch '^# Invoke-AccessConnectorUpgrade\.ps1 error log - created \S+$') "${What}: the first line of the error log is not its header: $($all[0])"
+            Assert-Equal (@($all | Where-Object { $_ -cmatch '^\S+ \[ERROR\] \[' }).Count) 1 "${What}: entries in the error log (only the row's own)"
+            $odd = @($all | Where-Object { $_ -cnotmatch '^# Invoke-AccessConnectorUpgrade\.ps1 error log - created \S+$' -and $_ -cnotmatch '^\S+ \[ERROR\] \[upgrade\] connector1\.example\.local: ' -and $_ -cnotmatch '^\S+ \[ERROR\]   at line \d+: ' -and $_ -cnotmatch '^\S+ \[TRACE\]   ' })
+            Assert-Equal ($odd -join ' || ') '' "${What}: lines in the error log that are not its header or the row's own entry" }
+        foreach ($p in $paths.Keys) {
+            $a = $paths[$p]
+            foreach ($real in $true, $false) {
+                $kind = $(if ($real) { 'real' } else { 'dry' })
+                # the write of the [winrm] line fails (the stand-in refuses it); every other write goes through
+                $f = Join-Path $w (($p -replace '\W', '') + "-$kind-write.log")
+                $r = Invoke-RunLoop @a -DryRun (-not $real) -ErrorLog $f -WriteFails '\[winrm\]'
+                & $check $r $p $real $f "${p}, $kind run, the write fails"
+            }
+        }
+        # A line that cannot be written does not stop the next one: two sessions fail in one run,
+        # the write of the first one's line fails, and the second still gets its own, whole (a dry
+        # run one at a time, not reached; a real run with -Parallel, 0x80090322 named)
+        $winrmLines = { param([string]$File) @(Get-Content -LiteralPath $File | Where-Object { $_ -cmatch '^\S+ \[ERROR\] \[winrm\] ' } | ForEach-Object { $_ -creplace '^\S+ \[ERROR\] \[winrm\] ', '' }) }
+        foreach ($o in @(@{ What = 'dry run, not reached'; Kind = 'unreachable'; A = @{}; Status = 'Error,Error,DryRunPassed,DryRunPassed' }, @{ What = 'real run, -Parallel, 0x80090322'; Kind = 'wrongprincipal'; A = @{ Services = $k; RunAsKind = 'signin'; DryRun = $false; Parallel = $true }; Status = 'Error,Error,Success,Success' })) {
+            $a = $o.A
+            $f = Join-Path $w (($o.What -replace '\W', '') + '-next.log')
+            $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = $o.Kind; 'connector2.example.local' = $o.Kind } -ErrorLog $f -WriteFails '\[winrm\] host=connector1\.' @a
+            Assert-Equal $r.Status $o.Status "the first line cannot be written, $($o.What): statuses"
+            Assert-Equal ((& $winrmLines $f) -join "`n") (Get-WinRMFailureDetail -Failure (& $script:WinRMError 'connector2.example.local' $o.Kind) -HostName 'connector2.example.local' -Authentication 'Negotiate') "the first line cannot be written, $($o.What): the [winrm] lines written"
+            $text = Get-Content -Raw -LiteralPath $f
+            foreach ($n in 1, 2) { Assert-True ($text -cmatch ('\[ERROR\] \[upgrade\] connector' + $n + '\.example\.local: ')) "the first line cannot be written, $($o.What): the own entry of connector$n is not in the error log: $text" }
+        }
+        # A real write that fails (the error log's folder is a file), with the orchestrator's own
+        # Write-ErrorEntry and no stand-in for Add-Content, under ErrorActionPreference 'Continue'
+        # (the script runs under 'Stop'; the function sets 'Stop' for itself): it does not throw,
+        # puts nothing out (no error record) and writes nothing.
+        $keepLog = @{ ErrorPath = $script:ErrorPath; Name = $script:Name }
+        try {
+            $blocker = Join-Path $w 'blocker.txt'; Set-Content -LiteralPath $blocker -Value 'a file, not a folder'
+            $script:ErrorPath = Join-Path $blocker 'errors.log'; $script:Name = 'Invoke-AccessConnectorUpgrade.ps1'
+            $res = & {
+                . ([scriptblock]::Create($script:ErrorEntryText))
+                $said = [System.Collections.Generic.List[string]]::new()
+                function Say { param([string]$Message, [string]$Level) $said.Add($Message) }
+                $ErrorActionPreference = 'Continue'
+                $threw = ''; $out = @()
+                try { $out = @(Write-WinRMFailureDetail -Failure (& $script:WinRMError 'connector1.example.local' 'unreachable') -HostName 'connector1.example.local' -Authentication 'Negotiate' *>&1) } catch { $threw = $_.Exception.Message }
+                # the same write by Write-ErrorEntry itself, under 'Continue', does put errors out
+                $direct = @(Write-ErrorEntry 'host=x' 'winrm' -LogOnly *>&1)
+                @{ Threw = $threw; Out = $out; Direct = $direct; Said = @($said) } }
+            Assert-True (@($res.Direct | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) "under Continue a write that fails puts no error out, so the lines below would test nothing: $(@($res.Direct | ForEach-Object { [string]$_ }) -join ' | ')"
+            Assert-Equal $res.Threw '' 'a real write that fails, under Continue: it threw'
+            Assert-Equal @($res.Out).Count 0 "a real write that fails, under Continue: something was put out: $(@($res.Out | ForEach-Object { [string]$_ }) -join ' | ')"
+            Assert-Equal (@($res.Said) -join ' | ') '' 'a real write that fails, under Continue: something was said'
+            Assert-True (-not (Test-Path -LiteralPath $script:ErrorPath)) 'a real write that fails, under Continue: a file was written'
+        } finally { $script:ErrorPath = $keepLog.ErrorPath; $script:Name = $keepLog.Name }
+        # The line cannot be built: a builder that throws, which the start loop's own
+        # Write-WinRMFailureDetail then calls (a function made here is found before the script's).
+        & {
+            $built = [System.Collections.Generic.List[string]]::new()
+            function Get-WinRMFailureDetail { param($Failure, [string]$HostName, [string]$Authentication) $built.Add($HostName); throw 'the line cannot be built' }
+            foreach ($p in $paths.Keys) {
+                $a = $paths[$p]
+                foreach ($real in $true, $false) {
+                    $kind = $(if ($real) { 'real' } else { 'dry' })
+                    $f = Join-Path $w (($p -replace '\W', '') + "-$kind-build.log")
+                    $built.Clear()
+                    $r = Invoke-RunLoop @a -DryRun (-not $real) -ErrorLog $f
+                    Assert-Equal ($built -join ',') 'connector1.example.local' "${p}, $kind run: the builder that throws was not called once, for the failed session"
+                    & $check $r $p $real $f "${p}, $kind run, the line cannot be built"
+                }
+            }
+        }
+        # Write-WinRMFailureDetail by itself, with a builder that throws: it does not throw, writes
+        # nothing (no file at the error log's path, which does not exist) and says nothing (Say,
+        # Write-Host, a warning)
+        $keep = $script:ErrorPath
+        try {
+            $script:ErrorPath = Join-Path $w 'unbuilt.log'
+            $calls = [System.Collections.Generic.List[string]]::new()
+            function Get-WinRMFailureDetail { param($Failure, [string]$HostName, [string]$Authentication) $calls.Add('build'); throw 'the line cannot be built' }
+            function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) $calls.Add('write') }
+            function Say { param([string]$Message, [string]$Level) $calls.Add('say') }
+            $threw = ''; $out = @()
+            try { $out = @(Write-WinRMFailureDetail -Failure 'x' -HostName 'connector1.example.local' -Authentication 'Negotiate' *>&1) } catch { $threw = $_.Exception.Message }
+            Assert-Equal $threw '' 'a line that cannot be built: it threw'
+            Assert-Equal ($calls -join ',') 'build' 'a line that cannot be built: calls'
+            Assert-Equal $out.Count 0 "a line that cannot be built: something was put out: $(@($out | ForEach-Object { [string]$_ }) -join ' | ')"
+            Assert-True (-not (Test-Path -LiteralPath $script:ErrorPath)) "a line that cannot be built: a file was written: $(Get-Content -Raw -LiteralPath $script:ErrorPath -ErrorAction SilentlyContinue)"
+            # a write that fails, the same
+            $calls.Clear()
+            function Get-WinRMFailureDetail { param($Failure, [string]$HostName, [string]$Authentication) $calls.Add('build'); 'host=x' }
+            function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) $calls.Add('write'); throw 'the line cannot be written' }
+            $threw = ''; $out = @()
+            try { $out = @(Write-WinRMFailureDetail -Failure 'x' -HostName 'connector1.example.local' -Authentication 'Negotiate' *>&1) } catch { $threw = $_.Exception.Message }
+            Assert-Equal $threw '' 'a line that cannot be written: it threw'
+            Assert-Equal ($calls -join ',') 'build,write' 'a line that cannot be written: calls'
+            Assert-Equal $out.Count 0 "a line that cannot be written: something was put out: $(@($out | ForEach-Object { [string]$_ }) -join ' | ')"
+            Assert-True (-not (Test-Path -LiteralPath $script:ErrorPath)) "a line that cannot be written: a file was written: $(Get-Content -Raw -LiteralPath $script:ErrorPath -ErrorAction SilentlyContinue)"
+            # and with no error log it is not built at all
+            $script:ErrorPath = $null; $calls.Clear()
+            Write-WinRMFailureDetail -Failure 'x' -HostName 'connector1.example.local' -Authentication 'Negotiate'
+            Assert-Equal ($calls -join ',') '' 'no -ErrorLog: calls'
+        } finally { $script:ErrorPath = $keep }
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
 }
 Invoke-TestCase 'WinRM health gate with -Parallel and -ParallelTenants: a refused sign-in leaves the connectors not yet started alone' {
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -Parallel $true
@@ -2170,6 +3188,13 @@ Invoke-TestCase '-Help of both FleetDeploy scripts: -AllowPasswordsInEventLog, t
             Assert-True ($h.Contains($want)) "${n}: no '$want'"
         }
         Assert-True ($h -match '\.\\Invoke-ConnectorUpgradeLocal\.ps1 -Prompt -AllowPasswordsInEventLog|-SshKey ~/\.ssh/connector_ed25519 -AllowPasswordsInEventLog') "${n}: no worked example"
+    }
+}
+Invoke-TestCase '-Help of the orchestrator (1.5.6): -Mode WinRM names 0x80090322 on connectors with Kerberos Auth Service, and LOGGING the [winrm] line of the error log' {
+    $h = (@(& pwsh -NoLogo -NoProfile -File $script -Help 2>&1 | ForEach-Object { [string]$_ }) -join "`n") -replace '\s*\n\s*', ' '
+    foreach ($want in 'On connectors with Kerberos Auth Service WinRM can fail with 0x80090322 (wrong principal); the run then says why: use SSH for those.',
+        'In -Mode WinRM, each session that could not be opened also gets one line in the error log, marked [winrm], before the failure''s own entry: the error as PowerShell gave it, as key=value pairs (the connector, the -Authentication value used, the exception type, the transport error code and the HResult as number and 0x hex, the error id, inner exceptions, and the error''s message on one line, which holds WinRM''s own text inside PowerShell''s "Connecting to remote server ..." sentence). It is there for a problem report, so that one WinRM failure can be told from another by more than its text. It is written only there, never on screen, and only in a run with -ErrorLog: use that switch in WinRM mode, to have the line when a session fails. The tool does not add the account''s name to the line. It does not remove a name that WinRM''s own text holds either, and the line always names the connector: replace host, domain and account names in it before you send it to anyone.') {
+        Assert-True ($h.Contains($want)) "the help has no '$want'"
     }
 }
 Invoke-TestCase 'helper: -Schedule with -RunAsTask is refused before anything is asked or written' {
