@@ -9,8 +9,10 @@
 #   3. the command line (stray words, a quoted folder that ends in a backslash) and how a failed
 #      run ends (the installed version read again);
 #   4. the refusal inside an SSH session, and what still runs there (-CheckOnly);
-#   5. the launcher Install-PowerShell7.cmd, as text (CRLF, ASCII, version, waits only on
-#      failure, or after a restart code when double-clicked).
+#   5. the launcher Install-PowerShell7.cmd: its batch code as text (CRLF, ASCII, version, when
+#      it waits: for a key on failure, or after a restart code when double-clicked; up to 60
+#      seconds after a success in a window of its own only; the exit code of the elevated
+#      window passed back), and the two PowerShell lines it runs, against stand-ins.
 # Each case starts the simulation copy in a new pwsh. TMPDIR is a folder inside the temporary
 # folder, and SSH_CONNECTION and SSH_CLIENT are cleared, so a run of this suite over SSH sees
 # the same results. Needs pwsh, python3 and bash; contacts no host.
@@ -452,15 +454,73 @@ if [ "$w" -le 78 ] && printf '%s' "$HF" | grep -qF 'Not over SSH. Replacing Powe
 [ "$fail" = 0 ]
 PS7_SSH
 
+# ---------------------------------------------------------------------- launcher_ps.ps1
+cat > "$T/launcher_ps.ps1" <<'PS7_LAUNCHER_PS'
+# Runs one of the PowerShell lines of Install-PowerShell7.cmd against stand-ins (offline):
+# Start-Process and Get-PSDrive for the line that asks for elevation, Get-CimInstance (the
+# process table) for the line that tells a double-click. The stand-ins record what they are
+# asked and answer as the SIM_* variables say. pwsh on macOS and Linux keeps only 8 bits of an
+# exit code, so the line's exit statements are turned (by the syntax tree) into calls that write
+# the whole exit code to a file and then exit; with -Exact the line runs exactly as written.
+param([string]$Snippet, [string]$Rec, [string]$ExitFile, [switch]$Exact)
+$text = [IO.File]::ReadAllText($Snippet)
+function Write-Rec([string]$s) { Add-Content -LiteralPath $Rec -Value $s }
+function __Exit($Code) { Set-Content -LiteralPath $ExitFile -Value ([string]$Code); exit 0 }
+function Get-PSDrive { param($Name, $ErrorAction)
+    if ($env:SIM_DRIVE_ROOT -and $Name -eq 'Z') { return [pscustomobject]@{ Name = 'Z'; DisplayRoot = $env:SIM_DRIVE_ROOT } }
+    return [pscustomobject]@{ Name = $Name; DisplayRoot = $null } }
+# A process object as Start-Process -PassThru returns it; its exit code, or a getter that throws
+# (as Process.ExitCode does while the process runs). Every method call on it is recorded, since
+# the line must call none (Constrained Language mode refuses them).
+function New-SimProcess { param($Code, [switch]$CodeThrows)
+    $o = New-Object psobject
+    if ($CodeThrows) { $o | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { throw 'Process must exit before requested information can be determined.' } }
+    else { $o | Add-Member -MemberType NoteProperty -Name ExitCode -Value $Code }
+    $o | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { Write-Rec 'method WaitForExit' }
+    return $o }
+function Start-Process { param($FilePath, $ArgumentList, $Verb, [switch]$PassThru, [switch]$Wait, $ErrorAction)
+    Write-Rec ('Start-Process FilePath=' + $FilePath + ' ArgumentList=' + (@($ArgumentList) -join ',') + ' Verb=' + $Verb + ' PassThru=' + $PassThru + ' Wait=' + $Wait + ' ErrorAction=' + $ErrorAction)
+    $s = [string]$env:SIM_ELEVATE
+    if ($s -eq 'cancel') { throw (New-Object System.InvalidOperationException 'This command cannot be run due to the error: The operation was canceled by the user.') }
+    if ($s -eq 'nohandle') { return $null }
+    if ($s -eq 'nocode') { return (New-SimProcess $null) }
+    if ($s -eq 'codethrows') { return (New-SimProcess 0 -CodeThrows) }
+    if ($s -match '^ok:(-?\d+)$') { return (New-SimProcess ([int]$Matches[1])) }
+    throw ('unknown SIM_ELEVATE ' + $s) }
+# The process table: this pwsh, its parent cmd.exe (900002) and that one's parent (900001).
+function Get-CimInstance { param($ClassName, $Filter, $ErrorAction, $Property)
+    Write-Rec ('Get-CimInstance ' + $ClassName + ' ' + $Filter)
+    if ($env:SIM_CIM -eq 'throw') { throw 'Access denied' }
+    if ($ClassName -ne 'Win32_Process' -or [string]$Filter -notmatch '^ProcessId=(\d+)$') { throw ('Invalid query: ' + $Filter) }
+    $id = [long]$Matches[1]; $now = Get-Date
+    if ($id -eq $PID) { return [pscustomobject]@{ ProcessId = $PID; ParentProcessId = 900002; Name = 'powershell.exe'; CommandLine = 'powershell.exe -NoProfile -Command ...'; CreationDate = $now } }
+    if ($id -eq 900002) { return [pscustomobject]@{ ProcessId = 900002; ParentProcessId = 900001; Name = $env:SIM_CMD_NAME; CommandLine = $env:SIM_CMD_LINE; CreationDate = $now.AddMinutes(-1) } }
+    if ($id -eq 900001 -and $env:SIM_PARENT) { return [pscustomobject]@{ ProcessId = 900001; ParentProcessId = 4; Name = $env:SIM_PARENT; CommandLine = ''; CreationDate = $now.AddMinutes([int]$env:SIM_PARENT_AGE) } }
+    return $null }
+if (-not $Exact) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$null)
+    $exits = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExitStatementAst] }, $true) | Sort-Object { $_.Extent.StartOffset } -Descending)
+    if (-not $exits.Count) { Set-Content -LiteralPath $ExitFile -Value 'no exit statement'; exit 0 }
+    foreach ($x in $exits) { $v = '0'; if ($x.Pipeline) { $v = $x.Pipeline.Extent.Text }; $text = $text.Substring(0, $x.Extent.StartOffset) + '__Exit (' + $v + ')' + $text.Substring($x.Extent.EndOffset) } }
+& ([scriptblock]::Create($text))
+Set-Content -LiteralPath $ExitFile -Value 'ended without an exit statement'
+PS7_LAUNCHER_PS
+
 # ---------------------------------------------------------------------- cmd_cases.sh
 cat > "$T/cmd_cases.sh" <<'PS7_LAUNCHER'
 #!/bin/bash
-# Text checks of the launcher, Install-PowerShell7.cmd (there is no cmd.exe here): ASCII and CRLF
-# throughout, its version, and that it waits for a key only after a failure (issue 13): the
-# success code 0 and NOPAUSE (-NoPause, or SYSTEM) end before the one pause; 3010 and 1641
-# say to restart and wait only in a window started without arguments; and the exit code is
-# passed back on every path.
+# Checks of the launcher, Install-PowerShell7.cmd. There is no cmd.exe here, so its batch code is
+# checked as text: ASCII and CRLF throughout, its version, that it waits for a key only after a
+# failure (issue 13) or after a restart code when started without arguments, that after a
+# success (0) it waits up to 60 seconds only in a window of its own (review FP-8: the elevated
+# window it opened, or a double-click), that NOPAUSE (-NoPause, or SYSTEM) never waits, that a
+# window that asked for elevation waits for the elevated one and passes its exit code back
+# (review FP-15), and that the exit code is passed back on every path. The two PowerShell lines
+# it runs are taken out of it and run here against stand-ins (launcher_ps.ps1): the elevation
+# with every outcome Windows can give, and the double-click test with the process tables of
+# each way the launcher can be started.
 set -u
+T="$(cd "$(dirname "$0")" && pwd)"
 CMD="$1"; PS1="$2"
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "PASS $1"; }
@@ -473,7 +533,7 @@ chk 'launcher: CRLF on every line' '[ "$lines" = "$crlf" ] && [ "$lines" -gt 0 ]
 chk 'launcher: ASCII only' '! LC_ALL=C grep -q "[^[:print:][:space:]]" "$CMD"'
 v=$(sed -n "s/^\$script:Version *= *'\([0-9.]*\)'.*/\1/p" "$PS1" | head -1)
 chk 'launcher: version line matches the script ($script:Version)' 'printf "%s\n" "$TXT" | grep -qE "^REM  Install-PowerShell7.cmd - version $v,"'
-chk 'launcher and script: version 1.0.2' '[ "$v" = "1.0.2" ]'
+chk 'launcher and script: version 1.0.3' '[ "$v" = "1.0.3" ]'
 # The code lines only (no REM, no blank lines), so that comments cannot satisfy a check.
 CODE=$(printf '%s\n' "$TXT" | grep -viE '^[[:space:]]*(rem( |$)|$)')
 np=$(printf '%s\n' "$CODE" | grep -ciE '^[[:space:]]*pause[[:space:]]*$')
@@ -481,7 +541,8 @@ chk 'launcher: exactly one pause' '[ "$np" = 1 ]'
 chk 'launcher: no pause tied to a double-click any more' '! printf "%s\n" "$CODE" | grep -qiE "defined INTERACTIVE|set .INTERACTIVE="'
 DONE=$(printf '%s\n' "$CODE" | sed -n '/^:done/,/^exit \/b %RC%$/p')
 before=$(printf '%s\n' "$DONE" | sed '/^pause/,$d')
-chk 'launcher: 0 ends before the pause'    'printf "%s\n" "$before" | grep -qxF "if \"%RC%\"==\"0\" exit /b %RC%"'
+first=$(printf '%s\n' "$before" | grep -m1 -E '^if "%RC%"==|^if defined NOPAUSE|^goto ')
+chk 'launcher: 0 goes to :success first, before the pause and before NOPAUSE is looked at' '[ "$first" = "if \"%RC%\"==\"0\" goto :success" ]'
 RST=$(printf '%s\n' "$before" | sed -n '/^:restart$/,$p')
 chk 'launcher: 3010 says to restart, and waits only when started without arguments' 'printf "%s\n" "$before" | grep -qxF "if \"%RC%\"==\"3010\" goto :restart" && printf "%s\n" "$RST" | grep -q "^echo \[WARN\] PowerShell 7 is installed. Restart Windows" && printf "%s\n" "$RST" | grep -qxF "if defined NOPAUSE exit /b %RC%" && printf "%s\n" "$RST" | grep -qxF "if defined HASARGS if not defined ELEVATEDRUN exit /b %RC%"'
 chk 'launcher: 1641 goes the way of 3010' 'printf "%s\n" "$before" | grep -qxF "if \"%RC%\"==\"1641\" goto :restart"'
@@ -495,6 +556,126 @@ chk 'launcher: no CALL to a label with the arguments (CALL answers /? itself)' '
 chk 'launcher: arguments still reach the script whole' 'printf "%s\n" "$CODE" | grep -qF -- "-File \"%PS1%\" %*"'
 chk 'launcher: an empty first argument counts as an argument' 'printf "%s\n" "$CODE" | grep -qxF "if not [%1]==[] set \"HASARGS=1\""'
 chk 'script: accepts -NoPause' 'grep -qF "[switch]\$NoPause," "$PS1"'
+# 1.0.3, review FP-8: after a success, a wait of at most 60 seconds, in a window of its own only.
+# The :success block, line by line: NOPAUSE, then the elevated window (always its own), then a
+# start with arguments (never a double-click), then the double-click test (the PowerShell line,
+# run against stand-ins below), whose exit code 0 alone leads to the wait.
+SUCC=$(printf '%s\n' "$CODE" | sed -n '/^:success$/,$p')
+chk 'launcher: :success is reached only from 0, and only :success leads to the 60-second wait' '[ "$(printf "%s\n" "$CODE" | grep -c "goto :success")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -cx ":success")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -c "goto :linger")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -cx ":linger")" = 1 ] && printf "%s\n" "$SUCC" | grep -qx "if defined ELEVATEDRUN goto :linger"'
+SEQ=$(printf '%s\n' "$SUCC" | python3 -I -c "
+import sys
+want = [':success', 'if defined NOPAUSE exit /b %RC%', 'if defined ELEVATEDRUN goto :linger', 'if defined HASARGS exit /b %RC%',
+        'PS:Get-CimInstance', 'if not \"%ERRORLEVEL%\"==\"0\" exit /b %RC%', ':linger', 'ECHO', 'ECHO', 'timeout /t 60 >nul 2>&1', 'exit /b %RC%']
+got = sys.stdin.read().splitlines()
+pre = '\"%PSEXE%\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"'
+ok = len(got) == len(want)
+for g, w in zip(got, want):
+    if w.startswith('PS:'): ok = ok and g.startswith(pre) and g.endswith('\"') and w[3:] in g
+    elif w == 'ECHO': ok = ok and g.startswith('echo ')
+    else: ok = ok and g == w
+print('ok' if ok else 'differs: ' + ' | '.join(got))")
+chk 'launcher: the :success block, line by line: NOPAUSE ends, the elevated window waits, arguments end, the double-click test, then the wait' '[ "$SEQ" = ok ]'
+chk 'launcher: the success wait is timeout /t 60 without /nobreak (a key ends it), with both its streams to nul (with its input redirected it ends at once, silently)' '[ "$(printf "%s\n" "$CODE" | grep -ci "timeout")" = 1 ] && printf "%s\n" "$SUCC" | grep -qxF "timeout /t 60 >nul 2>&1" && ! printf "%s\n" "$CODE" | grep -qi "nobreak"'
+chk 'launcher: the success wait says how long it waits, and how to end it' 'printf "%s\n" "$SUCC" | tr "\n" " " | grep -qF "echo [INFO] Finished. This window closes in 60 seconds, or at once when you echo        press a key."'
+chk 'launcher: no pause after a success' '! printf "%s\n" "$SUCC" | grep -qix "pause"'
+chk 'launcher: its own path in PS7_SELF, set once, before both PowerShell lines' '[ "$(printf "%s\n" "$CODE" | grep -cF "PS7_SELF=")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -n -m1 -xF "set \"PS7_SELF=%~f0\"" | cut -d: -f1)" -lt "$(printf "%s\n" "$CODE" | grep -n -m1 -F -- "-Command \"" | cut -d: -f1)" ]'
+# 1.0.3, review FP-15: the window that asked for elevation waits for the elevated one and passes
+# its exit code back; 1223 alone (no elevated window started) leads to the refusal.
+ELEV=$(printf '%s\n' "$CODE" | sed -n '/^fltmc /,/^goto :done$/p')
+ESEQ=$(printf '%s\n' "$ELEV" | python3 -I -c "
+import sys
+got = [l for l in sys.stdin.read().splitlines() if not l.startswith('echo')]
+want = ['fltmc >nul 2>&1', 'if not errorlevel 1 goto :run', 'PS:Start-Process', 'set \"RC=%ERRORLEVEL%\"', 'if \"%RC%\"==\"1223\" goto :noelevation',
+        'exit /b %RC%', ':noelevation', 'set \"RC=1\"', 'goto :done']
+pre = '\"%PSEXE%\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"'
+ok = len(got) == len(want)
+for g, w in zip(got, want):
+    if w.startswith('PS:'): ok = ok and g.startswith(pre) and g.endswith('\"') and w[3:] in g
+    else: ok = ok and g == w
+print('ok' if ok else 'differs: ' + ' | '.join(got))")
+chk 'launcher: elevation, line by line: the PowerShell line, its exit code kept, 1223 to the refusal, any other code passed back at once (no second wait)' '[ "$ESEQ" = ok ]'
+chk 'launcher: the refusal still says so, waits for a key and returns 1' 'printf "%s\n" "$ELEV" | grep -q "^echo \[ERROR\] No administrator rights" && printf "%s\n" "$ELEV" | grep -qxF "set \"RC=1\""'
+# The two PowerShell lines, as powershell.exe receives them: the text between -Command " and
+# the closing quote (cmd.exe changes nothing in them: no percent sign, no quote).
+python3 -I - "$CMD" "$T/ps-elevate.ps1" "$T/ps-ownwindow.ps1" <<'PYX'
+import sys
+lines = open(sys.argv[1], 'rb').read().decode('ascii').split('\r\n')
+pre = '"%PSEXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "'
+found = {}
+for l in lines:
+    if l.startswith(pre) and l.endswith('"'):
+        s = l[len(pre):-1]
+        key = 'elevate' if 'Start-Process' in s else ('ownwindow' if 'Get-CimInstance' in s else 'other')
+        found.setdefault(key, []).append(s)
+for key, path in (('elevate', sys.argv[2]), ('ownwindow', sys.argv[3])):
+    if len(found.get(key, [])) == 1:
+        open(path, 'w').write(found[key][0])
+PYX
+chk 'launcher: one PowerShell line asks for elevation, one tells a double-click' '[ -s "$T/ps-elevate.ps1" ] && [ -s "$T/ps-ownwindow.ps1" ]'
+chk 'launcher: the PowerShell lines hold no double quote and no percent sign (cmd.exe would cut or change them)' '! grep -q "[\"%]" "$T/ps-elevate.ps1" "$T/ps-ownwindow.ps1"'
+P51=$(PS_A="$T/ps-elevate.ps1" PS_B="$T/ps-ownwindow.ps1" pwsh -NoLogo -NoProfile -Command '
+  $n = 0; $bad = 0
+  foreach ($f in $env:PS_A, $env:PS_B) {
+    $e = $null; $t = $null
+    $a = [System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($f), [ref]$t, [ref]$e)
+    if ($e.Count) { $bad++ }
+    $n += @($a.FindAll({ param($x) $x.GetType().Name -in "TernaryExpressionAst","PipelineChainAst" -or ($x -is [System.Management.Automation.Language.BinaryExpressionAst] -and "$($x.Operator)" -eq "QuestionQuestion") -or (($x -is [System.Management.Automation.Language.MemberExpressionAst] -or $x -is [System.Management.Automation.Language.IndexExpressionAst]) -and $x.NullConditional) }, $true)).Count }
+  "parse errors $bad, PowerShell 7-only constructs $n"')
+chk 'launcher: the PowerShell lines parse, and use nothing Windows PowerShell 5.1 lacks' '[ "$P51" = "parse errors 0, PowerShell 7-only constructs 0" ]'
+# psrun <line> KEY=VALUE...  ->  PRC (the whole exit code), PREC (what the stand-ins were asked), POUT
+psrun() {
+  local sn="$1"; shift
+  rm -f "$T/ps.rec" "$T/ps.exit"
+  POUT=$(env "$@" pwsh -NoLogo -NoProfile -File "$T/launcher_ps.ps1" -Snippet "$sn" -Rec "$T/ps.rec" -ExitFile "$T/ps.exit" 2>&1)
+  PRC=$(tr -d '\r\n' < "$T/ps.exit" 2>/dev/null)
+  PREC=""; [ -f "$T/ps.rec" ] && PREC=$(cat "$T/ps.rec")
+}
+SELF='C:\Tools\Install-PowerShell7.cmd'
+EREC='Start-Process FilePath=C:\Tools\Install-PowerShell7.cmd ArgumentList=/elevated Verb=RunAs PassThru=True Wait=True ErrorAction=Stop'
+for code in 0 1 3010 1641 1603 -1073741510; do
+  psrun "$T/ps-elevate.ps1" PS7_SELF="$SELF" SIM_ELEVATE="ok:$code"
+  if [ "$PRC" = "$code" ] && printf '%s\n' "$PREC" | grep -qxF "$EREC" && ! printf '%s\n' "$PREC" | grep -q '^method '; then ok "elevation: the elevated window ends with $code: Start-Process waits for it (-Wait), and this window ends with $code"
+  else bad "elevation, elevated exit code $code: got '$PRC'"; printf '%s\n' "$POUT" "$PREC" | sed 's/^/    /'; fi
+done
+chk 'elevation: the line calls no method of the process object (Constrained Language mode would refuse one)' '! grep -qE "[$]e[.][A-Za-z]+[(]" "$T/ps-elevate.ps1" && grep -qE "[$]e[.]ExitCode" "$T/ps-elevate.ps1"'
+psrun "$T/ps-elevate.ps1" PS7_SELF="$SELF" SIM_ELEVATE=cancel
+[ "$PRC" = 1223 ] && printf '%s' "$POUT" | grep -qF '[ERROR] This command cannot be run due to the error: The operation was canceled by the user.' && ok "elevation: the prompt declined: the reason shown, 1223 (no elevated window)" || { bad "elevation declined: got '$PRC'"; printf '%s\n' "$POUT" | sed 's/^/    /'; }
+psrun "$T/ps-elevate.ps1" PS7_SELF="$SELF" SIM_ELEVATE=nohandle
+[ "$PRC" = 1 ] && printf '%s' "$POUT" | grep -qF '[WARN] Windows started the elevated window without a handle to it, so this window cannot wait for it.' && ok "elevation: no handle to the elevated window: said so, 1 (not 0, not 1223)" || { bad "elevation without a handle: got '$PRC'"; printf '%s\n' "$POUT" | sed 's/^/    /'; }
+for s in nocode codethrows; do
+  psrun "$T/ps-elevate.ps1" PS7_SELF="$SELF" SIM_ELEVATE="$s"
+  [ "$PRC" = 1 ] && printf '%s' "$POUT" | grep -qF '[WARN] The exit code of the elevated window could not be read.' && ok "elevation: the exit code cannot be read ($s): said so, 1 (a missing code is not taken for 0)" || { bad "elevation $s: got '$PRC'"; printf '%s\n' "$POUT" | sed 's/^/    /'; }
+done
+psrun "$T/ps-elevate.ps1" PS7_SELF='Z:\Tools\Install-PowerShell7.cmd' SIM_DRIVE_ROOT='\\server.example.local\share' SIM_ELEVATE=ok:0
+printf '%s\n' "$PREC" | grep -qxF 'Start-Process FilePath=\\server.example.local\share\Tools\Install-PowerShell7.cmd ArgumentList=/elevated Verb=RunAs PassThru=True Wait=True ErrorAction=Stop' && [ "$PRC" = 0 ] && ok "elevation: a launcher on a mapped drive is handed over by its \\\\server\\share path" || { bad "elevation from a mapped drive"; printf '%s\n' "$PREC" | sed 's/^/    /'; }
+# the same line exactly as written (no exit turned into a call): the process exit code, 8 bits here
+rm -f "$T/ps.exit"; PS7_SELF="$SELF" SIM_ELEVATE=ok:3010 pwsh -NoLogo -NoProfile -File "$T/launcher_ps.ps1" -Snippet "$T/ps-elevate.ps1" -Rec "$T/ps.rec" -ExitFile "$T/ps.exit" -Exact >/dev/null 2>&1; r1=$?
+rm -f "$T/ps.exit"; PS7_SELF="$SELF" SIM_ELEVATE=cancel pwsh -NoLogo -NoProfile -File "$T/launcher_ps.ps1" -Snippet "$T/ps-elevate.ps1" -Rec "$T/ps.rec" -ExitFile "$T/ps.exit" -Exact >/dev/null 2>&1; r2=$?
+chk 'elevation, the line exactly as written: its own exit statements end the process (3010 and 1223, as 8 bits here)' '[ "$r1" = $((3010 % 256)) ] && [ "$r2" = $((1223 % 256)) ]'
+# The double-click test: 0 only for a cmd.exe that Explorer started to run this file (/c and its
+# path); 1 for every other start, and whenever the process table cannot be read.
+DBL='C:\WINDOWS\system32\cmd.exe /c ""C:\Tools\Install-PowerShell7.cmd" "'
+own() { # want, name, KEY=VALUE...
+  local want="$1" name="$2"; shift 2
+  psrun "$T/ps-ownwindow.ps1" PS7_SELF="$SELF" SIM_CMD_NAME=cmd.exe SIM_CMD_LINE="$DBL" SIM_PARENT=explorer.exe SIM_PARENT_AGE=-60 "$@"
+  if [ "$PRC" = "$want" ]; then ok "double-click test: $name: $want"; else bad "double-click test: $name: got '$PRC', want $want"; printf '%s\n' "$POUT" "$PREC" | sed 's/^/    /'; fi
+}
+own 0 'Explorer started cmd.exe /c for this file (a double-click): a window of its own'
+own 0 'the same in other letter cases' SIM_CMD_NAME=CMD.EXE SIM_CMD_LINE='C:\WINDOWS\SYSTEM32\CMD.EXE /C ""C:\TOOLS\INSTALL-POWERSHELL7.CMD" "' SIM_PARENT=Explorer.EXE
+own 0 'Explorer, cmd.exe /C "<path>" (the form of Run as administrator, when Explorer is its parent)' SIM_CMD_LINE='C:\WINDOWS\System32\cmd.exe /C "C:\Tools\Install-PowerShell7.cmd"'
+own 1 'typed in a console that Explorer opened (cmd.exe without /c): not its own' SIM_CMD_LINE='"C:\WINDOWS\system32\cmd.exe" '
+own 1 'from Windows PowerShell (.\Install-PowerShell7.cmd): not its own' SIM_PARENT=powershell.exe
+own 1 'from PowerShell 7: not its own' SIM_PARENT=pwsh.exe
+own 1 'by a scheduled task (Task Scheduler service): not its own' SIM_PARENT=svchost.exe
+own 1 'by a Group Policy logon script: not its own' SIM_PARENT=gpscript.exe
+own 1 'from another batch file (cmd.exe as the parent): not its own' SIM_PARENT=cmd.exe
+own 1 'a cmd.exe /c for another file: not its own' SIM_CMD_LINE='C:\WINDOWS\system32\cmd.exe /c ""C:\Tools\other.cmd" "'
+own 1 'cmd.exe /k: not its own' SIM_CMD_LINE='C:\WINDOWS\system32\cmd.exe /k "C:\Tools\Install-PowerShell7.cmd"'
+own 1 'the parent ID now belongs to a newer explorer.exe (the real parent has ended): not its own' SIM_PARENT_AGE=1
+own 1 'the parent is gone: not its own' SIM_PARENT=
+own 1 'the process table cannot be read: not its own' SIM_CIM=throw
+own 1 'no path of its own to compare: not its own' PS7_SELF=
+printf '%s\n' "$PREC" > /dev/null
 echo "launcher: $pass passed, $fail failed"
 [ "$fail" = 0 ]
 PS7_LAUNCHER
