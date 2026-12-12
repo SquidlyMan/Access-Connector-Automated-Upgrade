@@ -137,7 +137,7 @@ function Show-Help {
     Show-Disclaimer
     Write-UiSection 'SYNOPSIS'
     Write-UiText 'Runs on an Access Connector server: upgrades the connector to the staged installer version, applies the Java4Shell patch (HW-283446) when the job asks for it, and checks health.'
-    Write-UiText 'After an upgrade of a connector with the Kerberos Auth service and a PFX, it also puts the PFX certificate back: the vendor installer does not carry it through an upgrade and makes a certificate of its own instead. (Not yet proven inside a real upgrade; -RepairCertificate, which uses the same routine, is.)'
+    Write-UiText 'After an upgrade of a connector with the Kerberos Auth service and a PFX, it also puts the PFX certificate back: the vendor installer does not carry it through an upgrade and makes a certificate of its own instead. (Proven inside one real upgrade; -RepairCertificate uses the same routine.)'
     Write-UiSection 'DESCRIPTION'
     Write-UiText 'Reads a job file written by Invoke-AccessConnectorUpgrade.ps1, runs Install-AccessConnector.ps1 from the same folder against locally staged files, then runs the vendor Java4shellPatch.bat and confirms the connector services are running with -XX:-UseBASE64Intrinsics active.'
     Write-UiText 'The job file can also carry installer settings from the fleet file (install folder, FIPS mode, service ports, outbound proxy); they are passed to Install-AccessConnector.ps1 unchanged. A connector already installed with a different FIPS setting is refused: FIPS mode cannot be changed after install.'

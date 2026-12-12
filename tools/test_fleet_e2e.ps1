@@ -197,7 +197,8 @@ Invoke-TestCase 'WinRM sign-in classification (#14): 0x8009030E, "A specified lo
         'server identity, same ending'  = (& $tx 'WinRM cannot process the request. The following error with errorcode 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified.' -2144108387)
     }
     foreach ($k in $no.Keys) { Assert-True (-not (Test-WinRMSignInRefused $no[$k])) "taken as refused: $k" }
-    Assert-Equal (Get-WinRMSignInReason (& $rec (& $tx $seen 0) 'PSSessionOpenFailed')) 'WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. If you trust the server identity, add the server name to the TrustedHosts list, and then try the request again.' 'reason without the boilerplate'
+    # without the remoting boilerplate and (since 2026-12-12) without WinRM's general advice
+    Assert-Equal (Get-WinRMSignInReason (& $rec (& $tx $seen 0) 'PSSessionOpenFailed')) 'WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated.' 'reason without the boilerplate'
 }
 Invoke-TestCase 'WinRM: the refused sign-in message is the one the health gate stops on, in dry runs too (static)' {
     Assert-True ($orchText.Contains('Could not sign in to $($X.Host) over WinRM as $($cred.UserName): ')) 'Start-ConnectorRun does not throw the sign-in message'
@@ -218,25 +219,64 @@ $script:RunLoop = $null
 # round it would hide that.
 $script:UiOthers = @($oast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -like 'Write-Ui*' -and $n.Name -ne 'Write-UiSection' }, $true) | ForEach-Object { $_.Name } | Select-Object -Unique)
 if ($i0 -ge 0 -and $i1 -gt $i0 -and $orchText.IndexOf('# Batches:', $i0 + 1) -lt 0) { $script:RunLoop = [scriptblock]::Create($orchText.Substring($i0, $i1 - $i0)) }
-# the words a Windows admin machine (PowerShell 7.6) gave on 2026-12-09 for WinRM to a connector with
-# Kerberos Auth Service, SEC_E_WRONG_PRINCIPAL (its line break included), as noted from that run.
-# Only the words were kept. In the stand-in below the transport error code, -2144108387, is
-# ASSUMED until a lab run records the real one (since 1.5.6 the error log keeps it, stage
-# 'winrm'). The error id and ErrorDetails are in the shape PowerShell's source gives a failed
-# New-PSSession: the code (a name for some codes) and ',PSSessionOpenFailed', and '[<host>] '
-# before the message; the stand-ins for a refused sign-in and a connector not reached have
-# ErrorDetails in that shape too, and a refused sign-in's reason is read from them. (Before, the
-# id ended ',PSSessionStateBroken', which is Invoke-Command's. Whether the cause is named does
-# not depend on the id or the category: the case '0x80090322 in the real start loop (1.5.6):
-# named for a group with KerberosAuthService' runs this error under that id, under 'x' and under
-# two other categories. The [winrm] line only writes the id down.)
+# The words a Windows admin machine (PowerShell 7.6) gave on 2026-12-09 for WinRM to a connector
+# with Kerberos Auth Service, SEC_E_WRONG_PRINCIPAL (its line break included), as noted from that
+# run. RECORDED on 2026-12-12 on such a machine (PowerShell 7.6, WinRM over HTTP to a connector
+# whose group has Kerberos Auth Service, -Authentication Negotiate), from the run's error log
+# ([winrm] line) and the exception read by hand: type PSRemotingTransportException, ErrorCode
+# -2144108387 (0x8033809D), HResult -2146233087 (0x80131501), error id
+# '-2144108387,PSSessionOpenFailed', no inner exception, TransportMessage 'An unknown security
+# error occurred.' then white space and a NUL (U+0000; the logged value ended in the character
+# codes 100 46 32 0), and the exception's message word for word this text inside 'Connecting to
+# remote server <host> failed with the following error message : ... For more information, see
+# the about_Remote_Troubleshooting Help topic.' The 'wrongprincipal' stand-in below has these.
+# ASSUMED: the white space before the NUL is CR LF (the log showed it folded to one space); the
+# category (OpenError) and ErrorDetails ('[<host>] ' before the message), which are in the shape
+# PowerShell's source gives a failed New-PSSession and were not recorded. The stand-ins for a
+# refused sign-in and a connector not reached have ErrorDetails in that shape too, and a refused
+# sign-in's reason is read from them. (Before, the id ended ',PSSessionStateBroken', which is
+# Invoke-Command's. Whether the cause is named does not depend on the id or the category: the
+# case '0x80090322 in the real start loop (1.5.6): named for a group with KerberosAuthService'
+# runs this error under that id, under 'x' and under two other categories. The [winrm] line only
+# writes the id down.)
 $script:WrongPrincipalText = "WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred.`n This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified.  If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config."
+# The same failure with -Authentication Kerberos, seen on the screen on 2026-12-12 (each line
+# break as seen; whether each is CR LF or LF is not known, LF here): 'errorcode' with no space,
+# and the Kerberos list of possible causes, whose first line names an invalid user name or
+# password although no account or password was refused. Only this message was seen: its codes,
+# error id, type, inner exception and transport message were not recorded. The
+# 'wrongprincipalkerberos' stand-in has the Negotiate ones above (the transport message with its
+# CR LF and NUL ending included), ASSUMED for this variant.
+$script:WrongPrincipalKerberosText = "WinRM cannot process the request. The following error with errorcode 0x80090322 occurred while using Kerberos authentication: An unknown security error occurred. `n Possible causes are:`n  -The user name or password specified are invalid.`n  -Kerberos is used when no authentication method and no user name are specified.`n  -Kerberos accepts domain user names, but not local user names.`n  -The Service Principal Name (SPN) for the remote computer name and port does not exist.`n  -The client and remote computers are in different domains and there is no trust between the two domains.`n After checking for the above issues, try the following:`n  -Check the Event Viewer for events related to authentication.`n  -Change the authentication method; add the destination computer to the WinRM TrustedHosts configuration setting or use HTTPS transport.`n Note that computers in the TrustedHosts list might not be authenticated.`n   -For more information about WinRM configuration, run the following command: winrm help config."
+# A refused sign-in RECORDED on 2026-12-12 on the same route (an account that does not exist,
+# -Authentication Negotiate): ErrorCode 1312 (0x00000520), HResult -2146233087, error id
+# '1312,PSSessionOpenFailed', no inner exception, TransportMessage 'A specified logon session
+# does not exist. It may already have been terminated.' then white space (one space in the log).
+# ASSUMED: a NUL after it (very likely, as recorded for 0x80090322) and the white space being
+# CR LF (assumed for 0x80090322 too).
+# Its message was seen folded in the log, word for word 'Connecting to remote server <host>
+# failed with the following error message : ' + this text + ' For more information, see the
+# about_Remote_Troubleshooting Help topic.'; the line break after 'terminated.' and the two
+# spaces after 'verified.' are ASSUMED as in the 0x80090322 text, which has the same advice.
+# The reason the run showed (from ErrorDetails) was that text and then PowerShell's 'Other
+# Possible Cause: ...' tail, seen as one line on the screen ($script:OtherCauseText; its white
+# space assumed). The 'nosession' stand-in has these.
+$script:LogonSessionText = "WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated.`n This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified.  If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config."
+$script:OtherCauseText = 'Other Possible Cause: -The domain or computer name was not included with the specified credential, for example: DOMAIN\UserName or COMPUTER\UserName.'
 $script:WinRMError = { param([string]$HostName, [string]$Kind)
-    if ($Kind -eq 'wrongprincipal') {
-        $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server $HostName failed with the following error message : $script:WrongPrincipalText For more information, see the about_Remote_Troubleshooting Help topic.")
-        $e.ErrorCode = -2144108387
-        $r = [System.Management.Automation.ErrorRecord]::new($e, '-2144108387,PSSessionOpenFailed', [System.Management.Automation.ErrorCategory]::OpenError, $null)
-        $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new("[$HostName] " + $e.Message)
+    $recorded = @{
+        'wrongprincipal'         = @{ Text = $script:WrongPrincipalText; Code = -2144108387; Transport = 'An unknown security error occurred.'; Tail = '' }
+        'wrongprincipalkerberos' = @{ Text = $script:WrongPrincipalKerberosText; Code = -2144108387; Transport = 'An unknown security error occurred.'; Tail = '' }
+        'nosession'              = @{ Text = $script:LogonSessionText; Code = 1312; Transport = 'A specified logon session does not exist. It may already have been terminated.'; Tail = ' ' + $script:OtherCauseText } }
+    if ($recorded.ContainsKey($Kind)) {
+        $o = $recorded[$Kind]
+        $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server $HostName failed with the following error message : $($o.Text) For more information, see the about_Remote_Troubleshooting Help topic.")
+        $e.ErrorCode = $o.Code
+        # WinRM's text, then CR LF (assumed) and the NUL (recorded for 0x80090322 under
+        # Negotiate; assumed for the other two)
+        $e.TransportMessage = $o.Transport + "`r`n" + [char]0
+        $r = [System.Management.Automation.ErrorRecord]::new($e, "$($o.Code),PSSessionOpenFailed", [System.Management.Automation.ErrorCategory]::OpenError, $null)
+        $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new("[$HostName] " + $e.Message + $o.Tail)
         return $r }
     $msg = if ($Kind -eq 'refused') { 'Access is denied.' } else { 'WinRM cannot complete the operation. Verify that the specified computer name is valid, that the computer is accessible over the network, and that a firewall exception for the WinRM service is enabled and allows access from this computer.' }
     $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new("Connecting to remote server $HostName failed with the following error message : $msg For more information, see the about_Remote_Troubleshooting Help topic.")
@@ -264,8 +304,9 @@ $script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun
 function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$Fail = @{}, [hashtable]$Later = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{}, [string]$Auth = 'Negotiate', [string]$ErrorLog = '', [bool]$NoErrorLog = $false, [string]$WriteFails = '', [string]$FirstHost = 'connector1.example.local', [int]$PerGroup = 2)
     # $Services: the groups' Services ('' for none named; a text, or a list as a fleet file written
     # by hand may hold). $Services2: the second group's (TENANT2) Services, when it is given; then
-    # $Services is the first group's only. $Fail: host -> 'refused', 'unreachable' or
-    # 'wrongprincipal', the error New-PSSession gives for it, or an ErrorRecord, thrown as it is.
+    # $Services is the first group's only. $Fail: host -> 'refused', 'unreachable',
+    # 'wrongprincipal', 'wrongprincipalkerberos' or 'nosession' (the stand-ins of
+    # $script:WinRMError), the error New-PSSession gives for it, or an ErrorRecord, thrown as it is.
     # $Later: host -> 'copy', 'start' or 'collect', the step that fails there after its session
     # did open (the copy to the connector, in WinRM and in SSH mode; in WinRM mode also the start
     # of the helper, or the collection of its result: the stand-in for Complete-ConnectorRun
@@ -500,7 +541,7 @@ Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): recognised as a stri
     }
     foreach ($k in $no.Keys) { Assert-True (-not (Test-WinRMWrongPrincipal $no[$k])) "taken as wrong principal: $k" }
     $m = Get-WinRMWrongPrincipalMessage 'connector1.example.local'
-    foreach ($w in 'connector1.example.local by its name (0x80090322', 'HTTP/connector1.example.local', 'Kerberos Auth Service', 'Use -Mode SSH', 'Nothing was changed on connector1.example.local.') { Assert-True ($m.Contains($w)) "the message lacks '$w': $m" }
+    foreach ($w in 'connector1.example.local by its name (0x80090322', 'HTTP/connector1.example.local', 'Kerberos Auth Service', 'Use -Mode SSH', 'spn_prefix', 'WSMAN/connector1.example.local', 'Nothing was changed on connector1.example.local.') { Assert-True ($m.Contains($w)) "the message lacks '$w': $m" }
     Assert-True (-not ($m -like 'Could not sign in to * over WinRM as *')) 'the message would stop the tenant as a refused sign-in'
 }
 Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): named for a group with KerberosAuthService (also an error known only by its number: the transport error code, an inner HResult, or the exception of an ErrorRecord whose ErrorDetails do not hold the code; also under another error id or category; the connector named as the fleet file gives it, letter case kept), the error as it is otherwise; neither stops a dry run' {
@@ -560,20 +601,30 @@ Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): named for a gr
         Assert-True ($r.Rows[0].Message.Contains('HTTP/CONNECTOR1.Example.Local ')) "letter case, real=${real}: the name is not kept in the row: $($r.Rows[0].Message)"
     }
 }
-Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): the message word for word (reworded 2026-12-11: the cause as the likely one, with the setspn check)' {
+Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): the message word for word (reworded 2026-12-11: the cause as the likely one, with the setspn check; 2026-12-12: two ways on, SSH or Microsoft''s spn_prefix value, in the words the owner approved)' {
     # The start loop cases compare a row with what Get-WinRMWrongPrincipalMessage itself returns,
     # so they follow any rewording, and the case 'recognised as a string, an exception and an
-    # ErrorRecord' holds five fragments. Here every word is
-    # held: a change to the message (the cause, the check, the way round it, 'Nothing was
+    # ErrorRecord' holds seven fragments. Here every word is
+    # held: a change to the message (the cause, the check, the ways on, 'Nothing was
     # changed') has to change this case too.
-    Assert-Equal (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'WinRM could not sign in to connector1.example.local by its name (0x80090322, wrong principal): Kerberos made the ticket for another account. Likely cause: this connector''s group has Kerberos Auth Service, and its set-up gives the name HTTP/connector1.example.local, the name WinRM asks for, to an Active Directory account of its own. To check, run setspn -Q HTTP/connector1.example.local on a domain machine: it names the account that holds the name. Use -Mode SSH for this group. Nothing was changed on connector1.example.local.' 'the message'
-    # the host is the one given, in each of its four places (the sign-in, the name, the check, nothing changed)
+    Assert-Equal (Get-WinRMWrongPrincipalMessage 'connector1.example.local') 'WinRM could not sign in to connector1.example.local by its name (0x80090322, wrong principal): Kerberos made the ticket for another account. Likely cause: this connector''s group has Kerberos Auth Service, and its set-up gives the name HTTP/connector1.example.local, the name WinRM asks for, to an Active Directory account of its own. To check, run setspn -Q HTTP/connector1.example.local on a domain machine: it names the account that holds the name. Use -Mode SSH for this group, or set Microsoft''s spn_prefix value on this machine so that WinRM asks for WSMAN/connector1.example.local instead (see docs/Troubleshooting.md). Nothing was changed on connector1.example.local.' 'the message'
+    # the end the owner approved on 2026-12-12, exactly, for the host given, and only once, at the end
+    foreach ($h in 'connector1.example.local', 'connector2.example.local', 'CONNECTOR1.Example.Local') {
+        $m = Get-WinRMWrongPrincipalMessage $h
+        $tail = "Use -Mode SSH for this group, or set Microsoft's spn_prefix value on this machine so that WinRM asks for WSMAN/$h instead (see docs/Troubleshooting.md). Nothing was changed on $h."
+        Assert-True ($m.EndsWith(' ' + $tail)) "the approved end, for ${h}: $m"
+        Assert-Equal ([regex]::Matches($m, [regex]::Escape($tail)).Count) 1 "the approved end once, for $h"
+    }
+    # the host is the one given, in each of its five places (the sign-in, the name, the check, the WSMAN name, nothing changed)
     $m = Get-WinRMWrongPrincipalMessage 'connector2.example.local'
-    Assert-Equal ([regex]::Matches($m, 'connector2\.example\.local').Count) 4 "the host given, in the message: $m"
+    Assert-Equal ([regex]::Matches($m, 'connector2\.example\.local').Count) 5 "the host given, in the message: $m"
     Assert-True ($m.Contains('setspn -Q HTTP/connector2.example.local on a domain machine')) "the check does not name the host given: $m"
+    Assert-True ($m.Contains('so that WinRM asks for WSMAN/connector2.example.local instead')) "the WSMAN name is not the host given: $m"
     Assert-True ($m -notmatch 'connector1') "another host in the message: $m"
     # the cause is not stated as fact any more
     Assert-True ($m -notmatch 'cannot read the ticket|whose set-up gives') "the earlier wording, which stated the cause as fact: $m"
+    # the earlier end (SSH as the only way, 'for this group.' then 'Nothing was changed') is gone
+    Assert-True ($m -notmatch 'for this group\. Nothing was changed|proven route|Use SSH for those') "the earlier end: $m"
 }
 Invoke-TestCase 'WinRM 0x80090322 (wrong principal, 1.5.6): a neighbouring security code is not taken for it, as text or as a number' {
     $tx = { param([string]$Message, [int]$Code) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; $e }
@@ -794,7 +845,7 @@ Invoke-TestCase 'WinRM error-log line (1.5.6): one line of key=value pairs with 
     $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
     # the 0x80090322 stand-in of the start loop cases: its text has a line break and double spaces
     $d = Get-WinRMFailureDetail -Failure (& $script:WinRMError 'connector1.example.local' 'wrongprincipal') -HostName 'connector1.example.local' -Authentication 'Negotiate'
-    Assert-Equal $d ('host=connector1.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport=none id=-2144108387,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config. For more information, see the about_Remote_Troubleshooting Help topic."') 'the 0x80090322 stand-in'
+    Assert-Equal $d ('host=connector1.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport="An unknown security error occurred." id=-2144108387,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config. For more information, see the about_Remote_Troubleshooting Help topic."') 'the 0x80090322 stand-in (its transport message as recorded on 2026-12-12, the CR LF and NUL at its end gone)'
     Assert-True ($script:WrongPrincipalText -match '\n' -and $script:WrongPrincipalText -match '  ') 'the stand-in text no longer has a line break and double spaces to fold'
     # a refused sign-in under another -Authentication value
     Assert-Equal (Get-WinRMFailureDetail -Failure (& $rec (& $tx 'Access is denied.' 5) 'AccessDenied,PSSessionOpenFailed') -HostName 'connector2.example.local' -Authentication 'Kerberos') 'host=connector2.example.local auth=Kerberos type=System.Management.Automation.Remoting.PSRemotingTransportException code=5 codeHex=0x00000005 hresult=-2146233087 hresultHex=0x80131501 transport=none id=AccessDenied,PSSessionOpenFailed inner=0 message="Access is denied."' 'a refused sign-in'
@@ -909,7 +960,7 @@ Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): one [winrm
         Assert-Equal $d.Count 2 '0x80090322: [winrm] lines'
         foreach ($n in 1, 2) {
             $l = $d[$n - 1]
-            Assert-True ($l.StartsWith("host=connector$n.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport=none id=-2144108387,PSSessionOpenFailed inner=0 message=`"Connecting to remote server connector$n.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if ")) "0x80090322: line ${n}: $l"
+            Assert-True ($l.StartsWith("host=connector$n.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport=`"An unknown security error occurred.`" id=-2144108387,PSSessionOpenFailed inner=0 message=`"Connecting to remote server connector$n.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x80090322 occurred while using Negotiate authentication: An unknown security error occurred. This can occur if ")) "0x80090322: line ${n}: $l"
             Assert-True ($l -notmatch 'EXAMPLE\\|\badmin\b') "0x80090322: line $n names the account: $l"
             $own = & $at $f ('^\S+ \[ERROR\] \[upgrade\] connector' + $n + '\.example\.local: WinRM could not sign in to connector' + $n + '\.example\.local by its name \(0x80090322, wrong principal\)')
             Assert-True ($own -gt (& $at $f (' \[winrm\] host=connector' + $n + '\.example\.local '))) "0x80090322: the own entry of row $n is missing, or not after its [winrm] line (line $own)"
@@ -1246,8 +1297,10 @@ Invoke-TestCase 'WinRM error-log line in the real start loop (1.5.6): a register
     } finally { $script:SecretValues.Clear(); Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
 }
 Invoke-TestCase 'WinRM error-log line (transport= added 2026-12-11): WinRM''s own transport message (TransportMessage) right after the codes, folded, quoted and masked as every value; none when the exception has no such property or it is empty; for inner exceptions too; in the real start loop the [winrm] line has it, and the row and the screen are as before' {
-    # Made up: no failed New-PSSession has been seen with its TransportMessage. PowerShell's
-    # transport exception has the property, settable, and empty unless set.
+    # Made up: the transport messages here (when this case was written no failed New-PSSession
+    # had been seen with one; the two recorded on 2026-12-12 are in the stand-ins and in the
+    # cases after this one). PowerShell's transport exception has the property, settable, and
+    # empty unless set.
     $tx = { param([string]$Message, [int]$Code, $Transport) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; if ($null -ne $Transport) { $e.TransportMessage = [string]$Transport }; $e }
     $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
     Assert-True ([System.Management.Automation.Remoting.PSRemotingTransportException]::new('x').PSObject.Properties['TransportMessage']) 'the transport exception has no TransportMessage, so the cases below test nothing'
@@ -1279,7 +1332,8 @@ Invoke-TestCase 'WinRM error-log line (transport= added 2026-12-11): WinRM''s ow
     } finally { $script:SecretValues.Clear() }
     # in the real start loop: the 0x80090322 stand-in and a connector not reached, each with WinRM's
     # text as its transport message; the [winrm] line has it, the rows and the screen are as
-    # without it, in a dry run and a real run
+    # with the stand-in's own transport message (none for the connector not reached), in a dry
+    # run and a real run
     $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
     try {
         $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
@@ -1301,6 +1355,195 @@ Invoke-TestCase 'WinRM error-log line (transport= added 2026-12-11): WinRM''s ow
             }
         }
     } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM error-log line (2026-12-12): a control character in a value (the NUL WinRM''s transport message ended in, an escape, a bell, DEL and the like) becomes a space, after the mask and before the fold, in every value: transport="An unknown security error occurred." for the ending seen on 2026-12-12 (white space, assumed CR LF, and a NUL), the message, the id and an inner exception clean too; in the real start loop no [winrm] line holds a control character and the error log no NUL, for each of the three 2026-12-12 stand-ins' {
+    $tx = { param([string]$Message, [int]$Code, $Transport) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; if ($null -ne $Transport) { $e.TransportMessage = [string]$Transport }; $e }
+    $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
+    $nul = [string][char]0
+    # the control characters in a text (U+0000 to U+001F and U+007F to U+009F), counted
+    $bad = { param([string]$Line) @($Line.ToCharArray() | Where-Object { [int]$_ -lt 0x20 -or ([int]$_ -ge 0x7F -and [int]$_ -le 0x9F) }).Count }
+    # the ending recorded on 2026-12-12: WinRM's text, then white space (assumed CR LF) and a NUL
+    $d = Get-WinRMFailureDetail -Failure (& $rec (& $tx 'Connecting to remote server c1 failed.' -2144108387 ("An unknown security error occurred.`r`n" + $nul)) '-2144108387,PSSessionOpenFailed') -HostName 'c1' -Authentication 'Negotiate'
+    Assert-Equal $d 'host=c1 auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport="An unknown security error occurred." id=-2144108387,PSSessionOpenFailed inner=0 message="Connecting to remote server c1 failed."' 'the recorded ending'
+    Assert-Equal (& $bad $d) 0 "the recorded ending: control characters in the line: $d"
+    # as the log file showed it before the fix: one space, then the NUL
+    Assert-True ((Get-WinRMFailureDetail -Failure (& $tx 'm' 5 ('An unknown security error occurred. ' + $nul)) -HostName 'c1' -Authentication 'Negotiate').Contains(' transport="An unknown security error occurred." id=')) 'one space and a NUL'
+    # a NUL in the message, in the error id and in an inner exception's transport message
+    $d = Get-WinRMFailureDetail -Failure (& $rec ([Exception]::new("Access is${nul}denied.", (& $tx 'inner' 5 ('Denied.' + $nul)))) "x${nul}y,PSSessionOpenFailed") -HostName 'c1' -Authentication 'Negotiate'
+    Assert-Equal $d 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 transport=none id="x y,PSSessionOpenFailed" inner=1 inner1.type=System.Management.Automation.Remoting.PSRemotingTransportException inner1.code=5 inner1.codeHex=0x00000005 inner1.hresult=-2146233087 inner1.hresultHex=0x80131501 inner1.transport=Denied. message="Access is denied."' 'a NUL in the message, the id and an inner transport message'
+    # an escape, a bell, DEL, U+009F, a NUL and a vertical tab: each a space, then folded
+    $mix = 'a' + [char]0x1B + 'b' + [char]7 + 'c' + [char]0x7F + 'd' + [char]0x9F + $nul + 'e' + [char]0x0B + 'f'
+    Assert-Equal (Get-WinRMFailureDetail -Failure ([Exception]::new($mix)) -HostName 'c1' -Authentication 'Negotiate') 'host=c1 auth=Negotiate type=System.Exception code=none codeHex=none hresult=-2146233088 hresultHex=0x80131500 transport=none id=none inner=0 message="a b c d e f"' 'other control characters'
+    # a value of only control characters is none
+    Assert-True ((Get-WinRMFailureDetail -Failure (& $tx 'm' 5 ("`r`n" + $nul + $nul)) -HostName 'c1' -Authentication 'Negotiate').Contains(' transport=none id=')) 'a transport message of only control characters'
+    # masked first: a password with a tab in it (a control character too) is masked as typed, then the NUL after it is cleaned
+    try {
+        $script:SecretValues.Clear(); Register-Secret "Pa55`tword-and-a-nul"
+        $d = Get-WinRMFailureDetail -Failure (& $tx 'm' 5 ("The password <Pa55`tword-and-a-nul> was refused.`r`n" + $nul)) -HostName 'c1' -Authentication 'Negotiate'
+        Assert-True ($d.Contains(' transport="The password <********> was refused." id=') -and $d -notmatch 'Pa55|word-' -and (& $bad $d) -eq 0) "masked, then cleaned: $d"
+    } finally { $script:SecretValues.Clear() }
+    # the real start loop, with -ErrorLog, for each of the three stand-ins of 2026-12-12
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+        foreach ($kind in 'wrongprincipal', 'wrongprincipalkerberos', 'nosession') {
+            Assert-True ((& $script:WinRMError 'connector1.example.local' $kind).Exception.TransportMessage.EndsWith("`r`n" + $nul)) "the $kind stand-in no longer ends its transport message in CR LF and a NUL, so the lines below would test nothing"
+            $f = Join-Path $w "$kind.log"
+            $null = Invoke-RunLoop -Services $k -RunAsKind 'signin' -Fail @{ 'connector1.example.local' = $kind } -ErrorLog $f
+            Assert-True (-not ([IO.File]::ReadAllText($f)).Contains($nul)) "${kind}: a NUL in the error log"
+            $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -match ' \[ERROR\] \[winrm\] ' })
+            Assert-Equal $d.Count 1 "${kind}: [winrm] lines"
+            Assert-Equal (& $bad $d[0]) 0 "${kind}: control characters in the [winrm] line: $($d[0])"
+            $want = $(if ($kind -eq 'nosession') { 'A specified logon session does not exist. It may already have been terminated.' } else { 'An unknown security error occurred.' })
+            Assert-True ($d[0].Contains(' hresultHex=0x80131501 transport="' + $want + '" id=')) "${kind}: the transport message: $($d[0])"
+        }
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM stand-ins (2026-12-12): the 0x80090322 and refused sign-in stand-ins carry what the lab recorded (type, ErrorCode, HResult, error id, no inner exception, transport text and message) and the assumed CR LF + NUL ending of the transport message (the NUL recorded for 0x80090322 only); the forced-Kerberos one the Negotiate values (assumed: only its message was seen); ErrorDetails in the shape PowerShell gives them, the refused one with PowerShell''s ''Other Possible Cause'' tail' {
+    $h = 'connector1.example.local'
+    $nul = [string][char]0
+    $want = @(
+        @{ Kind = 'wrongprincipal'; Code = -2144108387; Id = '-2144108387,PSSessionOpenFailed'; Transport = "An unknown security error occurred.`r`n$nul"; Text = $script:WrongPrincipalText; Tail = '' },
+        @{ Kind = 'wrongprincipalkerberos'; Code = -2144108387; Id = '-2144108387,PSSessionOpenFailed'; Transport = "An unknown security error occurred.`r`n$nul"; Text = $script:WrongPrincipalKerberosText; Tail = '' },
+        @{ Kind = 'nosession'; Code = 1312; Id = '1312,PSSessionOpenFailed'; Transport = "A specified logon session does not exist. It may already have been terminated.`r`n$nul"; Text = $script:LogonSessionText; Tail = ' Other Possible Cause: -The domain or computer name was not included with the specified credential, for example: DOMAIN\UserName or COMPUTER\UserName.' })
+    foreach ($o in $want) {
+        $s = & $script:WinRMError $h $o.Kind
+        $p = "the $($o.Kind) stand-in"
+        Assert-Equal $s.Exception.GetType().FullName 'System.Management.Automation.Remoting.PSRemotingTransportException' "${p}: the type"
+        Assert-Equal $s.Exception.ErrorCode $o.Code "${p}: ErrorCode"
+        Assert-Equal $s.Exception.HResult -2146233087 "${p}: HResult"
+        Assert-Equal $s.FullyQualifiedErrorId $o.Id "${p}: the error id"
+        Assert-True ($null -eq $s.Exception.InnerException) "${p}: an inner exception"
+        Assert-Equal $s.Exception.TransportMessage $o.Transport "${p}: the transport message"
+        Assert-Equal $s.Exception.Message ("Connecting to remote server $h failed with the following error message : " + $o.Text + ' For more information, see the about_Remote_Troubleshooting Help topic.') "${p}: the message"
+        Assert-Equal $s.ErrorDetails.Message ("[$h] " + $s.Exception.Message + $o.Tail) "${p}: ErrorDetails"
+    }
+    # the refused sign-in's words as recorded (folded), so that a change to the stand-in shows
+    Assert-Equal ($script:LogonSessionText -replace '\s+', ' ') 'WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config.' 'the refused sign-in text'
+}
+Invoke-TestCase 'WinRM refused sign-in as recorded on 2026-12-12 (an account that does not exist, Negotiate: 1312, ''1312,PSSessionOpenFailed'', ErrorDetails with PowerShell''s ''Other Possible Cause'' tail): refused and not wrong principal; in the real start loop, for a group with Kerberos Auth and one without, in a dry run and a real run, the tenant stops (the Stopping line, the next connectors Skipped), the row has the shortened reason, and the [winrm] line has the recorded codes, id and transport message and the whole message' {
+    $h = 'connector1.example.local'
+    $s = & $script:WinRMError $h 'nosession'
+    foreach ($o in @(@{ W = 'the ErrorRecord'; F = $s }, @{ W = 'its exception'; F = $s.Exception }, @{ W = 'its message as a text'; F = $s.Exception.Message }, @{ W = 'its ErrorDetails as a text'; F = $s.ErrorDetails.Message })) {
+        Assert-True (Test-WinRMSignInRefused $o.F) "not taken as a refused sign-in: $($o.W)"
+        Assert-True (-not (Test-WinRMWrongPrincipal $o.F)) "taken as wrong principal: $($o.W)"
+    }
+    $reason = 'WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated. Other Possible Cause: -The domain or computer name was not included with the specified credential, for example: DOMAIN\UserName or COMPUTER\UserName.'
+    $row = 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: ' + $reason
+    $line = 'host=connector1.example.local auth=Negotiate type=System.Management.Automation.Remoting.PSRemotingTransportException code=1312 codeHex=0x00000520 hresult=-2146233087 hresultHex=0x80131501 transport="A specified logon session does not exist. It may already have been terminated." id=1312,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated. This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request. Use winrm.cmd to view or edit the TrustedHosts list. Note that computers in the TrustedHosts list might not be authenticated. For more information about how to edit the TrustedHosts list, run the following command: winrm help config. For more information, see the about_Remote_Troubleshooting Help topic."'
+    $later = 'not attempted - an earlier connector failed'
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        foreach ($services in '', 'DirectorySyncService,UserAuthService,KerberosAuthService') {
+            foreach ($real in $false, $true) {
+                $p = "$(if ($services) { 'with' } else { 'without' }) Kerberos Auth, $(if ($real) { 'real' } else { 'dry' }) run"
+                $f = Join-Path $w (($p -replace '\W', '') + '.log')
+                $r = Invoke-RunLoop -Services $services -RunAsKind $(if ($services) { 'signin' } else { '' }) -Fail @{ $h = 'nosession' } -DryRun (-not $real) -ErrorLog $f
+                Assert-Equal $r.Tried $h "${p}: connectors tried"
+                Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' "${p}: statuses"
+                Assert-Equal $r.Stops $script:Stop1 "${p}: the stop"
+                Assert-Equal $r.Rows[0].Message $row "${p}: the row"
+                Assert-Equal "$($r.Rows[1].Message)|$($r.Rows[2].Message)|$($r.Rows[3].Message)" "$later|$later|$later" "${p}: the rows not started"
+                $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -cmatch '^\S+ \[ERROR\] \[winrm\] ' } | ForEach-Object { $_ -creplace '^\S+ \[ERROR\] \[winrm\] ', '' })
+                Assert-Equal $d.Count 1 "${p}: [winrm] lines"
+                Assert-Equal $d[0] $line "${p}: the [winrm] line"
+                $text = Get-Content -Raw -LiteralPath $f
+                Assert-True ($text -cmatch ('\[ERROR\] \[upgrade\] connector1\.example\.local: ' + [regex]::Escape($row) + '\r?\n')) "${p}: the failure's own entry: $text"
+            }
+        }
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'WinRM 0x80090322 with -Authentication Kerberos, as seen on 2026-12-12 (''errorcode'', the Kerberos list of possible causes, whose first line names an invalid user name or password): wrong principal and not a refused sign-in, as a text, an exception and an ErrorRecord; in the real start loop with -Authentication Kerberos a group with Kerberos Auth is named and a dry run does not stop (a real run stops as for any connector not healthy), and a group without keeps WinRM''s own error' {
+    $h = 'connector1.example.local'
+    $s = & $script:WinRMError $h 'wrongprincipalkerberos'
+    # This text names an invalid user name or password: it guards that line against a future,
+    # looser list of refused words.
+    Assert-True ($s.Exception.Message.Contains('-The user name or password specified are invalid.') -and $s.Exception.Message.Contains('errorcode 0x80090322 occurred while using Kerberos authentication')) 'the stand-in no longer has the words seen, so the lines below would test less'
+    foreach ($o in @(@{ W = 'the ErrorRecord'; F = $s }, @{ W = 'its exception'; F = $s.Exception }, @{ W = 'its message as a text'; F = $s.Exception.Message }, @{ W = 'its ErrorDetails as a text'; F = $s.ErrorDetails.Message }, @{ W = 'WinRM''s text alone'; F = $script:WrongPrincipalKerberosText })) {
+        Assert-True (-not (Test-WinRMSignInRefused $o.F)) "taken as a refused sign-in: $($o.W)"
+        Assert-True (Test-WinRMWrongPrincipal $o.F) "not taken as wrong principal: $($o.W)"
+    }
+    $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acwinrm_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        $f = Join-Path $w 'kerberos.log'
+        $r = Invoke-RunLoop -Services $k -Fail @{ $h = 'wrongprincipalkerberos' } -RunAsKind 'signin' -Auth 'Kerberos' -ErrorLog $f
+        Assert-Equal $r.Tried $script:All4 'Kerberos Auth, dry run: connectors tried'
+        Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'Kerberos Auth, dry run: statuses'
+        Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage $h) 'Kerberos Auth, dry run: the row'
+        Assert-Equal $r.Stops '' 'Kerberos Auth, dry run: a stop'
+        Assert-True (@($r.Said | Where-Object { $_ -like 'Stopping*' }).Count -eq 0) "Kerberos Auth, dry run: Stopping was said: $($r.Said -join ' | ')"
+        $d = @(Get-Content -LiteralPath $f | Where-Object { $_ -cmatch '^\S+ \[ERROR\] \[winrm\] ' } | ForEach-Object { $_ -creplace '^\S+ \[ERROR\] \[winrm\] ', '' })
+        Assert-Equal $d.Count 1 'Kerberos Auth, dry run: [winrm] lines'
+        Assert-True ($d[0].StartsWith('host=connector1.example.local auth=Kerberos type=System.Management.Automation.Remoting.PSRemotingTransportException code=-2144108387 codeHex=0x8033809D hresult=-2146233087 hresultHex=0x80131501 transport="An unknown security error occurred." id=-2144108387,PSSessionOpenFailed inner=0 message="Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. The following error with errorcode 0x80090322 occurred while using Kerberos authentication: An unknown security error occurred. Possible causes are: -The user name or password specified are invalid. ')) "Kerberos Auth, dry run: the [winrm] line: $($d[0])"
+    } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+    $r = Invoke-RunLoop -Services $k -Fail @{ $h = 'wrongprincipalkerberos' } -RunAsKind 'signin' -Auth 'Kerberos' -DryRun $false
+    Assert-Equal $r.Tried $h 'Kerberos Auth, real run: connectors tried'
+    Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage $h) 'Kerberos Auth, real run: the row'
+    Assert-Equal $r.Stops 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.' 'Kerberos Auth, real run: the stop'
+    # a group without Kerberos Auth keeps WinRM's own error, and a dry run does not stop
+    $r = Invoke-RunLoop -Fail @{ $h = 'wrongprincipalkerberos' } -Auth 'Kerberos'
+    Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'no Kerberos Auth, dry run: statuses'
+    Assert-True ($r.Rows[0].Message -like 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request. The following error with errorcode 0x80090322 occurred while using Kerberos authentication: *') "no Kerberos Auth: the row does not keep its own error: $($r.Rows[0].Message)"
+    Assert-True ($r.Rows[0].Message -notmatch 'Kerberos Auth Service|-Mode SSH|wrong principal') "no Kerberos Auth: the row names Kerberos Auth: $($r.Rows[0].Message)"
+    Assert-Equal $r.Stops '' 'no Kerberos Auth, dry run: a stop'
+}
+Invoke-TestCase 'WinRM refused sign-in reason (shortened 2026-12-12): WinRM''s general advice is taken out, each sentence on its own, wherever it is and only word for word; the error code, Windows'' own reason, PowerShell''s ''Other Possible Cause'' and the Kerberos list of possible causes are kept; a reason with none of it is unchanged, one of advice only is given unshortened; masked first, so a password that is a word of the advice stays masked and the tenant still stops' {
+    $h = 'connector1.example.local'
+    $pre = "Connecting to remote server $h failed with the following error message : "
+    $end = ' For more information, see the about_Remote_Troubleshooting Help topic.'
+    $other = 'Other Possible Cause: -The domain or computer name was not included with the specified credential, for example: DOMAIN\UserName or COMPUTER\UserName.'
+    $head = 'WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated.'
+    # the refused sign-in recorded on 2026-12-12: from its ErrorDetails (as the run reads it),
+    # from them as a text, and from its exception (no ErrorDetails, so no 'Other Possible Cause')
+    $s = & $script:WinRMError $h 'nosession'
+    Assert-Equal (Get-WinRMSignInReason $s) "$head $other" 'the recorded refused sign-in'
+    Assert-Equal (Get-WinRMSignInReason $s.ErrorDetails.Message) "$head $other" 'its ErrorDetails as a text'
+    Assert-Equal (Get-WinRMSignInReason $s.Exception) $head 'its exception'
+    # each sentence on its own: after Windows' reason, before it, and in the middle with its white space changed
+    $advice = @(
+        'This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified.',
+        'If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request.',
+        'If you trust the server identity, add the server name to the TrustedHosts list, and then try the request again.',
+        'Use winrm.cmd to view or edit the TrustedHosts list.',
+        'Note that computers in the TrustedHosts list might not be authenticated.',
+        'For more information about how to edit the TrustedHosts list, run the following command: winrm help config.',
+        'For more information, see the about_Remote_Troubleshooting Help topic.')
+    foreach ($a in $advice) {
+        Assert-Equal (Get-WinRMSignInReason "Access is denied. $a") 'Access is denied.' "after the reason: $a"
+        Assert-Equal (Get-WinRMSignInReason "$a Access is denied.") 'Access is denied.' "before the reason: $a"
+        Assert-Equal (Get-WinRMSignInReason ("[$h] $pre" + "Access is denied.`r`n  " + ($a -replace ' ', "`r`n ") + " $other")) "Access is denied. $other" "in the middle, its white space changed: $a"
+        # not word for word, so kept: in other letter case, without its full stop, joined to a word before or after it, with a word more
+        foreach ($near in ($a.Substring(0, 1).ToLower() + $a.Substring(1)), $a.TrimEnd('.'), ('x' + $a), ($a + 'x'), ($a.TrimEnd('.') + ' now.')) {
+            Assert-Equal (Get-WinRMSignInReason "Access is denied. $near") "Access is denied. $near" "not word for word, so kept: $near"
+        }
+    }
+    # none of it: unchanged (a Kerberos refusal with its list of possible causes among them)
+    foreach ($t in 'Access is denied.', 'The user name or password is incorrect.', 'WinRM cannot process the request. The following error with errorcode 0x8009030c occurred while using Kerberos authentication: The logon attempt failed. Possible causes are: -The user name or password specified are invalid. -Kerberos accepts domain user names, but not local user names.') {
+        Assert-Equal (Get-WinRMSignInReason $t) $t "none of the advice, unchanged: $t"
+        Assert-Equal (Get-WinRMSignInReason "[$h] $pre$t") $t "none of the advice, with the two prefixes: $t"
+    }
+    # the Kerberos text seen on 2026-12-12: its list kept, only the two sentences of the advice in it taken out
+    Assert-Equal (Get-WinRMSignInReason ($pre + $script:WrongPrincipalKerberosText + $end)) 'WinRM cannot process the request. The following error with errorcode 0x80090322 occurred while using Kerberos authentication: An unknown security error occurred. Possible causes are: -The user name or password specified are invalid. -Kerberos is used when no authentication method and no user name are specified. -Kerberos accepts domain user names, but not local user names. -The Service Principal Name (SPN) for the remote computer name and port does not exist. -The client and remote computers are in different domains and there is no trust between the two domains. After checking for the above issues, try the following: -Check the Event Viewer for events related to authentication. -Change the authentication method; add the destination computer to the WinRM TrustedHosts configuration setting or use HTTPS transport. -For more information about WinRM configuration, run the following command: winrm help config.' 'the Kerberos list'
+    # advice only: given unshortened (after the two prefixes), never empty
+    $only = "[$h] $pre" + "This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified.`r`n  Use winrm.cmd to view or edit the TrustedHosts list." + $end
+    Assert-Equal (Get-WinRMSignInReason $only) 'This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified. Use winrm.cmd to view or edit the TrustedHosts list. For more information, see the about_Remote_Troubleshooting Help topic.' 'advice only'
+    Assert-Equal (Get-WinRMSignInReason ($pre.TrimEnd() + $end)) 'For more information, see the about_Remote_Troubleshooting Help topic.' 'the closing sentence only'
+    # Masked first (made-up passwords). One that is a word of the advice: the sentences that hold
+    # it no longer read word for word, so they stay, masked; the others go.
+    try {
+        $script:SecretValues.Clear(); Register-Secret 'TrustedHosts'
+        $got = Get-WinRMSignInReason $s
+        Assert-Equal $got "$head If you trust the server identity, add the server name to the ******** list, and then retry the request. Use winrm.cmd to view or edit the ******** list. Note that computers in the ******** list might not be authenticated. For more information about how to edit the ******** list, run the following command: winrm help config. $other" 'a password that is a word of the advice'
+        # the run: the row masked, and the tenant stops as before
+        $r = Invoke-RunLoop -Fail @{ $h = 'nosession' }
+        Assert-Equal $r.Rows[0].Message "Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: $got" 'a password that is a word of the advice: the row'
+        Assert-Equal $r.Stops $script:Stop1 'a password that is a word of the advice: the stop'
+        foreach ($x in @($r.Said) + @($r.Rows | ForEach-Object { $_.Message })) { Assert-True ($x -notmatch 'TrustedHosts') "a password that is a word of the advice: shown: $x" }
+        # one with two spaces where Windows' own reason has one: masked, and the advice still goes
+        $script:SecretValues.Clear(); Register-Secret ('logon' + '  ' + 'session')
+        Assert-Equal (Get-WinRMSignInReason $s) "WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified ******** does not exist. It may already have been terminated. $other" 'a password in Windows'' own reason, its white space changed'
+    } finally { $script:SecretValues.Clear() }
 }
 Invoke-TestCase 'masking (2026-12-11): a password that holds white space is masked where that white space was changed (folded to one space, a tab, a line break and an indent, cut off its ends), by the Protect-Text and Register-Secret of each of the three scripts; a password whose pieces lie inside another password, as typed or with its white space changed, never leaves a part of that other one shown, in either order of registration; characters that mean something in a regular expression are taken as they are; one with fewer than 4 characters that are not white space is found only as typed, and one of only white space not at all, so neither hides ordinary text (the run''s own messages included)' {
     # Every password here is made up at run time. Each script's own Protect-Text and
@@ -1640,9 +1883,18 @@ Invoke-TestCase '-Mode WinRM note (2026-12-11): a group with Kerberos Auth Servi
     $nok = @{ Name = 'TENANT2'; Services = 'DirectorySyncService,UserAuthService,VirtualAppService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json' }
     $k3 = @{ Name = 'TENANT3'; Services = 'kerberosauthservice,UserAuthService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json' }
     # word for word, with the group's name
-    $want1 = '[note] -Mode WinRM: TENANT1 has Kerberos Auth Service. WinRM may not be able to sign in to its connectors by name (0x80090322): the Kerberos set-up can give the name WinRM asks for to an account of its own. If so, each of its connectors the run tries fails at the sign-in, with nothing changed on it. -Mode SSH is the proven route for such a group.'
+    $want1 = '[note] -Mode WinRM: TENANT1 has Kerberos Auth Service. WinRM may not be able to sign in to its connectors by name (0x80090322): the Kerberos set-up can give the name WinRM asks for to an account of its own. If so, each of its connectors the run tries fails at the sign-in, with nothing changed on it. -Mode SSH works for such a group; WinRM has passed dry runs with Microsoft''s spn_prefix value set on this machine (see docs/Troubleshooting.md).'
     Assert-Equal (Get-WinRMKerberosNote 'TENANT1') $want1 'the note'
     Assert-Equal (Get-WinRMKerberosNote 'TENANT3') ($want1 -replace 'TENANT1', 'TENANT3') 'the note names the group given'
+    # the last sentence the owner approved on 2026-12-12, exactly, once, at the end; the earlier
+    # one ('the proven route') gone
+    $last = "-Mode SSH works for such a group; WinRM has passed dry runs with Microsoft's spn_prefix value set on this machine (see docs/Troubleshooting.md)."
+    foreach ($g in 'TENANT1', 'TENANT3') {
+        $n = Get-WinRMKerberosNote $g
+        Assert-True ($n.EndsWith(' ' + $last)) "the approved last sentence, for ${g}: $n"
+        Assert-Equal ([regex]::Matches($n, [regex]::Escape($last)).Count) 1 "the approved last sentence once, for $g"
+        Assert-True ($n -notmatch 'proven route|Use SSH for those') "the earlier last sentence, for ${g}: $n"
+    }
     # a dry run and a real run (asked YES), the Kerberos group first or second
     foreach ($order in @(@($k, $nok), @($nok, $k))) {
         foreach ($real in $false, $true) {
@@ -2510,6 +2762,48 @@ Invoke-TestCase 'wrapper pre-flight: a double quote in the service account or PF
     $iExtra = $wrapperText.IndexOf('if ($ExtraMsiProperties -match ''(?<!\\)"'') { Write-Audit -Level ERROR')
     Assert-True ($iExtra -gt 0 -and $iExtra -lt $iAbort -and $wrapperText.Substring($iExtra, 500).Contains('$preflightOk = $false }')) 'the extra MSI properties check is not in the pre-flight'
     Assert-True (('A="x' -match '(?<!\\)"') -and -not ('A=\"x y\"' -match '(?<!\\)"') -and -not ('REBOOT=ReallySuppress' -match '(?<!\\)"')) 'the double quote rule'
+}
+Invoke-TestCase 'wrapper pre-flight (2026-12-12): a live service account check that passed is printed at OK; one rejected, skipped, not requested or that could not run, and every other service account message, at WARN (Test-ServiceAccount gives each in its own list; the wrapper''s own pre-flight block for the service account, taken from its syntax tree, run with stand-ins for the domain and the screen)' {
+    # Made up: the domain's answer. Add-Type and New-Object stand in for the domain, so nothing
+    # is contacted; Write-Audit for the screen and the logs.
+    $blk = $wast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses.Count -ge 1 -and $n.Clauses[0].Item1.Extent.Text -eq '$ServiceAccount -and $needServiceAccount' }, $true)
+    Assert-True $blk 'the service account pre-flight block was not found in the wrapper'
+    # $Answer: what the domain says ($true or $false), or 'throw' when the check cannot run
+    $run = { param([string]$Password, [bool]$Live, $Answer)
+        & {
+            $said = [System.Collections.Generic.List[string]]::new()
+            function Write-Audit { param([string]$Level, [string]$Message) $said.Add("$Level $Message") }
+            function Add-Type { if ([string]$Answer -eq 'throw') { throw 'no domain controller (made up)' } }
+            function New-Object {
+                $o = [pscustomobject]@{ Answer = $Answer }
+                $o | Add-Member -MemberType ScriptMethod -Name ValidateCredentials -Value { param($u, $p) [bool]$this.Answer }
+                $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+                $o }
+            $ServiceAccount = 'EXAMPLE\svc-access'; $needServiceAccount = $true; $svcPw = $Password; $ValidateServiceAccount = [switch]$Live; $preflightOk = $true
+            . ([scriptblock]::Create($blk.Extent.Text))
+            @($said)
+        } }
+    $ok = "OK Service account: credentials validated against domain 'EXAMPLE'"
+    $cases = [ordered]@{
+        'passed'                                        = @{ Pw = 'Made1up!'; Live = $true; Answer = $true; Want = @($ok, 'OK Service account pre-flight passed.') }
+        'passed, with a character outside the Kerberos set' = @{ Pw = 'Made-up~1'; Live = $true; Answer = $true; Want = @('WARN Service account: password contains characters outside the Kerberos-allowed set (install may fail silently)', $ok, 'OK Service account pre-flight passed.') }
+        'rejected'                                      = @{ Pw = 'Made1up!'; Live = $true; Answer = $false; Want = @("WARN Service account: domain 'EXAMPLE' rejected the credentials for 'EXAMPLE\svc-access' (wrong username or password)", 'ERROR Service account pre-flight FAILED.') }
+        'skipped'                                       = @{ Pw = 'Ab1"x9'; Live = $true; Answer = $true; Want = @("WARN Service account: password contains a double quote, which the installer's command line cannot carry", 'WARN Service account: live AD credential check skipped: the checks above already fail the pre-flight, so no sign-in was attempted', 'ERROR Service account pre-flight FAILED.') }
+        'could not run'                                 = @{ Pw = 'Made1up!'; Live = $true; Answer = 'throw'; Want = @('WARN Service account: live credential check could not run (no DC reachable or AccountManagement unavailable): no domain controller (made up) - deferred to installer', 'OK Service account pre-flight passed.') }
+        'not requested'                                 = @{ Pw = 'Made1up!'; Live = $false; Answer = $true; Want = @('WARN Service account: live AD credential check not requested (add -ValidateServiceAccount to authenticate against the domain)', 'OK Service account pre-flight passed.') } }
+    foreach ($c in $cases.Keys) {
+        $o = $cases[$c]
+        $got = @(& $run $o.Pw $o.Live $o.Answer)
+        Assert-Equal ($got -join ' || ') ($o.Want -join ' || ') "$c, what was printed"
+        foreach ($l in $got) { Assert-True (-not $l.Contains($o.Pw)) "${c}: the password is printed: $l" }
+    }
+    # by Test-ServiceAccount itself: the success in Passed, never in Messages; a refusal in Messages
+    function Add-Type { }
+    function New-Object { $o = [pscustomobject]@{}; $o | Add-Member -MemberType ScriptMethod -Name ValidateCredentials -Value { param($u, $p) $true }; $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }; $o }
+    $r = Test-ServiceAccount -Account 'EXAMPLE\svc-access' -Password 'Made1up!' -Live
+    Assert-Equal "$(@($r.Passed) -join ' / ')|$(@($r.Messages) -join ' / ')|$($r.Ok)" "credentials validated against domain 'EXAMPLE'||True" 'passed: Passed, Messages and Ok'
+    $r = Test-ServiceAccount -Account 'EXAMPLE\svc-access' -Password 'Made1up!'
+    Assert-Equal "$(@($r.Passed).Count)|$(@($r.Messages) -join ' / ')" '0|live AD credential check not requested (add -ValidateServiceAccount to authenticate against the domain)' 'not requested: Passed and Messages'
 }
 Invoke-TestCase 'wrapper: nothing is Mandatory or validated by PowerShell, so the notice comes first; -AuditLog and -ErrorLog; one audit line from the finally block; ERROR lines feed the error log' {
     $bad = @(foreach ($p in $wast.ParamBlock.Parameters) { foreach ($at in $p.Attributes) {
@@ -3671,9 +3965,10 @@ Invoke-TestCase '-Help of both FleetDeploy scripts: -AllowPasswordsInEventLog, t
         Assert-True ($h -match '\.\\Invoke-ConnectorUpgradeLocal\.ps1 -Prompt -AllowPasswordsInEventLog|-SshKey ~/\.ssh/connector_ed25519 -AllowPasswordsInEventLog') "${n}: no worked example"
     }
 }
-Invoke-TestCase '-Help of the orchestrator (1.5.6): -Mode WinRM names 0x80090322 on connectors with Kerberos Auth Service, the likely cause and the note before anything is asked; CredSSP is marked never tried, with Microsoft''s caution, and is no longer an example; LOGGING: the [winrm] line with the transport message, and masking where white space was changed' {
+Invoke-TestCase '-Help of the orchestrator (1.5.6): -Mode WinRM names 0x80090322 on connectors with Kerberos Auth Service, the likely cause and the note before anything is asked; CredSSP is marked never tried, with Microsoft''s caution, and is no longer an example; LOGGING: the [winrm] line with the transport message, and masking where white space was changed; two ways on for 0x80090322, SSH or Microsoft''s spn_prefix value (2026-12-12)' {
     $h = (@(& pwsh -NoLogo -NoProfile -File $script -Help 2>&1 | ForEach-Object { [string]$_ }) -join "`n") -replace '\s*\n\s*', ' '
-    foreach ($want in 'On connectors with Kerberos Auth Service WinRM can fail with 0x80090322 (wrong principal); the run then names the likely cause and how to check it. Use SSH for those. A run that selects such a group says so in a note before anything is asked.',
+    foreach ($want in 'Runs from Windows over PowerShell remoting with a domain credential per tenant.',
+        'On connectors with Kerberos Auth Service WinRM can fail with 0x80090322 (wrong principal); the run then names the likely cause, how to check it, and two ways on: SSH, or Microsoft''s spn_prefix value on this machine (docs/Troubleshooting.md). A run that selects such a group says so in a note before anything is asked.',
         'Kerberos connectors use the same scheduled task with that sign-in. (-Authentication CredSSP would run them directly instead, but it has never been tried with this tool: see -Authentication.)',
         'WinRM only: Negotiate (default), Kerberos, CredSSP or Default. CredSSP has never been tried with this tool. It delegates your credentials to each connector; in Microsoft''s words, "CredSSP caches credentials on the remote server" and "You should enable CredSSP only in the most trusted environments."',
         '# Dry run from Windows over WinRM (a tenant without Kerberos Auth) .\Invoke-AccessConnectorUpgrade.ps1 -Mode WinRM -Tenant TENANT2 -DryRun',
@@ -3687,6 +3982,8 @@ Invoke-TestCase '-Help of the orchestrator (1.5.6): -Mode WinRM names 0x80090322
     Assert-True ($ex -notmatch 'CredSSP' -and $h -notmatch 'Whole fleet from Windows over WinRM') "CredSSP is still an example: $ex"
     Assert-True ([regex]::Matches($ex, '[./\\]Invoke-AccessConnectorUpgrade\.ps1 ').Count -ge 4) "fewer than four runnable examples: $ex"
     Assert-True ($h -notmatch 'the run then says why') 'the help still says the run gives the cause as fact'
+    # SSH is no longer the only way named (the sentence before 2026-12-12), nor called the proven route
+    Assert-True ($h -notmatch 'Use SSH for those|proven route') 'the help still names SSH as the only way for connectors with Kerberos Auth Service'
 }
 Invoke-TestCase 'helper: -Schedule with -RunAsTask is refused before anything is asked or written' {
     $hp = Join-Path $fd 'Invoke-ConnectorUpgradeLocal.ps1'

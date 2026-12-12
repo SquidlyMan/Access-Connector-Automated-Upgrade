@@ -95,7 +95,7 @@
     carry a PFX through an upgrade and serves a certificate of its own, so it is
     reported as a warning; put the PFX back with the fleet tool's
     -Mode RepairCertificate (its upgrades do this by themselves, with the
-    same routine; not yet proven inside a real upgrade).
+    same routine, proven inside one real upgrade).
     Suppress the whole step with -SkipKeytab.
 
     Conditional by design:
@@ -949,9 +949,12 @@ function Test-ConfigFile {
 # authenticate. CAUTION: a live check with a wrong password is a real auth
 # attempt and, repeated, can contribute to account lockout. So it is skipped
 # when the offline checks have already failed the pre-flight.
+# Messages: every warning or problem, and the checks skipped, not requested
+# or that could not run (printed at WARN).
+# Passed: what a check that ran found right (printed at OK).
 function Test-ServiceAccount {
     param([string]$Account,[string]$Password,[switch]$Live)
-    $r = [pscustomobject]@{ Ok=$true; HardFail=$false; Messages=@() }
+    $r = [pscustomobject]@{ Ok=$true; HardFail=$false; Messages=@(); Passed=@() }
 
     if ($Account -notmatch '^[^\\/@]+\\[^\\/@]+$') {
         $r.Messages += "username is not in DOMAIN\user format: '$Account'"
@@ -977,7 +980,7 @@ function Test-ServiceAccount {
             $ctx = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Domain', $domain)
             try {
                 if ($ctx.ValidateCredentials($user, $Password)) {
-                    $r.Messages += "credentials validated against domain '$domain'"
+                    $r.Passed += "credentials validated against domain '$domain'"
                 } else {
                     $r.Messages += "domain '$domain' rejected the credentials for '$Account' (wrong username or password)"
                     $r.Ok = $false; $r.HardFail = $true
@@ -1653,6 +1656,7 @@ try {
     if ($ServiceAccount -and $needServiceAccount) {
         $sa = Test-ServiceAccount -Account $ServiceAccount -Password $svcPw -Live:$ValidateServiceAccount
         foreach ($m in $sa.Messages) { Write-Audit -Level WARN -Message "Service account: $m" }
+        foreach ($m in $sa.Passed)   { Write-Audit -Level OK -Message "Service account: $m" }
         if ($sa.Ok) {
             Write-Audit -Level OK -Message "Service account pre-flight passed."
         } else {
