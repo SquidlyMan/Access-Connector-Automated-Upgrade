@@ -13,7 +13,9 @@ $here = $PSScriptRoot
 $repo = Split-Path -Parent $PSScriptRoot
 $files = @(if ($env:FLEET_FUNC_FILES) { $env:FLEET_FUNC_FILES -split ';' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() } }
            else { (Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1') })
-$fnNames = @('Invoke-ConnectorDiscovery','ConvertTo-DiscoveredRows','Export-DiscoveredCsv','Get-SshBaseArgs','Get-SshTarget','Invoke-SshPs','ConvertFrom-RemoteErrorText')
+# Protect-Text: Invoke-SshPs and ConvertFrom-RemoteErrorText mask a text before they change it (no
+# password is registered here, so it changes nothing)
+$fnNames = @('Invoke-ConnectorDiscovery','ConvertTo-DiscoveredRows','Export-DiscoveredCsv','Get-SshBaseArgs','Get-SshTarget','Invoke-SshPs','ConvertFrom-RemoteErrorText','Protect-Text')
 $varNames = @('script:FleetColumns','script:DiscoverRemoteScript')
 
 $script:Failed = 0

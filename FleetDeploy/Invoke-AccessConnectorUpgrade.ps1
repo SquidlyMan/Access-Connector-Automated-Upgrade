@@ -45,7 +45,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.5.5'
+$script:Version  = '1.5.6'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -262,7 +262,7 @@ function Show-Help {
     Show-Disclaimer
     Write-UiSection 'SYNOPSIS'
     Write-UiText 'Upgrades Omnissa Access Connectors one at a time per tenant, to the version of the installer named in the fleet file, and stops if a connector is not healthy afterwards. When the fleet file names a patch folder (JavaPatchDir) it also applies the Java4Shell patch (HW-283446) after the install.'
-    Write-UiText 'On connectors with the Kerberos Auth service and a PFX, an upgrade ends by putting the PFX certificate back on that service and checking that it is the one served: the vendor installer does not carry it through an upgrade and makes a certificate of its own. (Not yet proven inside a real upgrade; -Mode RepairCertificate, which uses the same routine, is.)'
+    Write-UiText 'On connectors with the Kerberos Auth service and a PFX, an upgrade ends by putting the PFX certificate back on that service and checking that it is the one served: the vendor installer does not carry it through an upgrade and makes a certificate of its own. (Proven inside one real upgrade; -Mode RepairCertificate uses the same routine.)'
     Write-UiSection 'DESCRIPTION'
     Write-UiText 'Reads a fleet file (.psd1) listing tenants and their connectors. For each connector it copies the installer, the tenant config file, the trust certificates, the Kerberos PFX and the patch to local disk on the connector, then runs Invoke-ConnectorUpgradeLocal.ps1 there. That helper runs Install-AccessConnector.ps1, the vendor patch script and a health check.'
     Write-UiText 'Passwords are asked once per tenant at hidden prompts. In SSH mode they travel inside the SSH session on standard input; they are never placed on a command line by this script, in the fleet file or in a log. (The vendor installer itself receives them on its own command line on the connector and records them, base64-encoded, in its own log; that is an installer limitation. This tool replaces them with asterisks in that log after every install. A connector whose event log would keep them is refused: see NOTES.)'
@@ -278,7 +278,7 @@ function Show-Help {
     Write-UiText 'The installer, config file, certificates and PFX are looked for beside the folder this script is run from. When a tenant''s files are not there, the run stops before anything is contacted and the error names another copy of the folder that has them, with the cd command to use. Other copies are looked for on every mounted volume (macOS) or drive (Windows): at this folder''s own path, and at each path listed under StagingFolders in the fleet file.'
     Write-UiSection 'MODES'
     Write-UiParam 'SSH (default)' 'Runs from macOS, Linux or Windows using ssh and scp with key sign-in. Connectors without the Kerberos service: the installer runs as the SSH account. Kerberos connectors: it runs on the connector as a one-time scheduled task under a domain admin account you are asked for (see -RunAsCredential), because only a full sign-in can rebuild the keytab.'
-    Write-UiParam 'WinRM' 'Runs from Windows over PowerShell remoting with a domain credential per tenant. Kerberos connectors use the same scheduled task with that sign-in, or run directly with -Authentication CredSSP. A sign-in that a connector refuses (a wrong user name or password, say) stops that tenant, and the run unless -ContinueOtherTenants, in a dry run too.'
+    Write-UiParam 'WinRM' 'Runs from Windows over PowerShell remoting with a domain credential per tenant. Kerberos connectors use the same scheduled task with that sign-in. (-Authentication CredSSP would run them directly instead, but it has never been tried with this tool: see -Authentication.) A sign-in that a connector refuses (a wrong user name or password, say) stops that tenant, and the run unless -ContinueOtherTenants, in a dry run too. On connectors with Kerberos Auth Service WinRM can fail with 0x80090322 (wrong principal); the run then names the likely cause, how to check it, and two ways on: SSH, or Microsoft''s spn_prefix value on this machine (docs/Troubleshooting.md). A run that selects such a group says so in a note before anything is asked.'
     Write-UiParam 'Stage' 'Copies everything and writes Run-Upgrade.cmd on each connector. You then sign in to the connector as a domain admin and run it, or schedule it with -Schedule on the helper. No passwords are asked here.'
     Write-UiParam 'Verify' 'Reports version, services and patch state for each connector over SSH. It installs nothing and changes no connector setting, but it takes the same staging folder step as Stage first (it makes the folder when it is missing, checks and locks it, and can refuse it), then copies only the helper script into it.'
     Write-UiParam 'RepairKeytab' 'Installs nothing. On each Kerberos connector, over SSH, runs the vendor setupKerberos.ps1 as a one-time scheduled task under a domain admin account, then restarts the Kerberos service. Use it when Verify shows keytab EMPTY. With -DryRun it only tests the sign-in.'
@@ -301,7 +301,7 @@ function Show-Help {
     Write-UiParam '-RemoteStageDir <p>' 'Folder on each connector. Default C:\ProgramData\AccessConnectorUpdate. A full path whose folder names hold only letters, digits, dot, dash and underscore (no spaces). A folder that is or holds a link (junction or symbolic link) is refused, whatever its name. Only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, over SSH and WinRM alike, and refused when another account owns anything in it, or any account but Administrators and SYSTEM has an entry of its own there. Give a folder whose parent only administrators can change, as C:\ProgramData.'
     Write-UiParam '-Credential <cred>' 'WinRM only: one credential for every tenant. Default: asked per tenant.'
     Write-UiParam '-RunAsCredential <c>' 'Kerberos connectors: the domain admin account the upgrade runs under on each connector, as a one-time scheduled task, so the Kerberos keytab can be rebuilt. Default: asked per tenant in SSH mode; WinRM mode reuses its sign-in.'
-    Write-UiParam '-Authentication <a>' 'WinRM only: Negotiate (default), Kerberos, CredSSP or Default.'
+    Write-UiParam '-Authentication <a>' 'WinRM only: Negotiate (default), Kerberos, CredSSP or Default. CredSSP has never been tried with this tool. It delegates your credentials to each connector; in Microsoft''s words, "CredSSP caches credentials on the remote server" and "You should enable CredSSP only in the most trusted environments."'
     Write-UiParam '-Parallel' 'Upgrade every selected connector at the same time. Fastest, but each tenant is fully offline while it runs and a failure cannot stop the others, except a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task on a Kerberos connector: the connectors not yet started are then left alone. One difference: the first Kerberos connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: a mistyped password tried on many connectors at once counts as many failed sign-ins and can lock the account out; tried once first, it costs one failed sign-in. If that first connector ends before it gets to its task, the next one is tried on its own too. Over WinRM without -RunAsCredential the account is the sign-in itself, which is already tried one connector at a time.'
     Write-UiParam '-ParallelTenants' 'Run tenants side by side, still one connector at a time inside each tenant, so every tenant with two or more connectors keeps one online. As with -Parallel, the first Kerberos connector under each domain admin account (typed for a tenant, or -RunAsCredential) starts on its own, a few seconds before the others: the same password tried in several tenants at once could lock the account out.'
     Write-UiParam '-ContinueOtherTenants' 'After a failure, stop that tenant but carry on with the others. Default: stop everything. Ignored with -Parallel. Otherwise (one at a time or with -ParallelTenants), a -RunAsCredential that cannot start the task is tried once in each tenant.'
@@ -349,8 +349,8 @@ function Show-Help {
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -ImportFleet ./fleet.xlsx -DryRun'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -ImportFleet ./fleet.xlsx'
     Write-Host ''
-    Write-UiCaption '# Whole fleet from Windows over WinRM with CredSSP'
-    Write-UiCmd '.\Invoke-AccessConnectorUpgrade.ps1 -Mode WinRM -Authentication CredSSP'
+    Write-UiCaption '# Dry run from Windows over WinRM (a tenant without Kerberos Auth)'
+    Write-UiCmd '.\Invoke-AccessConnectorUpgrade.ps1 -Mode WinRM -Tenant TENANT2 -DryRun'
     Write-Host ''
     Write-UiCaption '# Stage only, then run Run-Upgrade.cmd on each connector yourself'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Mode Stage -Tenant TENANT1'
@@ -380,7 +380,8 @@ function Show-Help {
     Write-UiText '-ImportFleet writes the fleet file (and keeps a replaced one as <file>.bak-<date>); exit code 0 when it was written, or with -DryRun when the spreadsheet is usable, otherwise 1. -Mode Discover writes the draft spreadsheet; exit code 1 when any host could not be read.'
     Write-UiText '-Mode Verify: exit code 1 when a connector could not be read or its line is red (a service not running, the Kerberos keytab empty or missing, or, for a group with a Pfx, a certificate that is not a proper one), with an error-log entry for each red connector naming what is red. Yellow lines (nothing installed, a Java process without the patch flag) keep exit code 0.'
     Write-UiSection 'LOGGING'
-    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome, under a header line written once when the file is made. It names the accounts used on the connectors (accounts=, for example ssh:administrator,runas:EXAMPLE\admin; names only, never a password). Error log (-ErrorLog): the detail of each failure, appended; for an error the script did not expect, also its line, statement and call stack. Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector; a password shorter than 4 characters only in those installer logs, because anywhere else it cannot be told from ordinary text.'
+    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome, under a header line written once when the file is made. It names the accounts used on the connectors (accounts=, for example ssh:administrator,runas:EXAMPLE\admin; names only, never a password). Error log (-ErrorLog): the detail of each failure, appended; for an error the script did not expect, also its line, statement and call stack. Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector, also where the white space inside one was changed (two spaces made one, a tab, a line break and an indent). A password shorter than 4 characters, or of only white space, is masked only in those installer logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.'
+    Write-UiText 'In -Mode WinRM, each session that could not be opened also gets one line in the error log, marked [winrm], before the failure''s own entry: the error as PowerShell gave it, as key=value pairs (the connector, the -Authentication value used, the exception type, the transport error code and the HResult as number and 0x hex, WinRM''s own transport message, the error id, inner exceptions, and the error''s message on one line, which holds WinRM''s own text inside PowerShell''s "Connecting to remote server ..." sentence). It is there for a problem report, so that one WinRM failure can be told from another by more than its text. It is written only there, never on screen, and only in a run with -ErrorLog: use that switch in WinRM mode, to have the line when a session fails. The tool does not add the account''s name to the line. It does not remove a name that WinRM''s own text holds either, and the line always names the connector: replace host, domain and account names in it before you send it to anyone.'
     Write-UiText 'With -AuditLog every run writes its line, also a run refused before it starts (a wrong -Mode, or Windows PowerShell 5.1). An error the script did not expect ends with outcome=FAILED and stage=unexpected, and exit code 1; a run stopped by Ctrl+C still writes its line, with outcome=FAILED and stage=interrupted. -Help writes no log.'
     Write-UiText 'With -AllowPasswordsInEventLog the audit line has allowPasswordsInEventLog=True, and its detail names each connector where a policy below was on (passwordsInEventLog=); the helper''s audit line on such a connector names the policies.'
     Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
@@ -411,18 +412,36 @@ function Show-Help {
 # ------------------------------------------------------------ secrets + logs
 function Register-Secret { param([string]$Value)
     # Every password is kept, whatever its length, so that the installer logs are cleaned of it,
-    # one of only white space too. The list is kept longest first, so a password that contains
-    # another is masked whole.
+    # one of only white space too. The list is kept longest first, by the characters that are
+    # not white space, then by full length: a password that contains another, as typed or with
+    # its white space changed, comes before it, so it is masked whole.
     if ([string]::IsNullOrEmpty($Value) -or $script:SecretValues.Contains($Value)) { return }
+    $n = ($Value -replace '\s', '').Length
     $i = 0
-    while ($i -lt $script:SecretValues.Count -and $script:SecretValues[$i].Length -ge $Value.Length) { $i++ }
+    while ($i -lt $script:SecretValues.Count) {
+        $o = $script:SecretValues[$i]; $on = ($o -replace '\s', '').Length
+        if ($on -lt $n -or ($on -eq $n -and $o.Length -lt $Value.Length)) { break }
+        $i++ }
     $script:SecretValues.Insert($i, $Value) }
 function Protect-Text { param([string]$Text)
-    # Masks every password of 4 characters or more. A shorter one, or one of only white space,
-    # would hide ordinary text wherever it occurs, so it is masked only in the vendor installer's
-    # logs, where Protect-InstallerLog finds it by its encoded forms.
+    # Masks every password of 4 characters or more, in the order Register-Secret keeps them. One
+    # that holds white space and 4 or more characters that are not is also found where that
+    # white space was changed (two spaces folded to one, a tab, a line break and an indent, or
+    # cut off its ends): by the pieces between its white space, in order, with any run of white
+    # space between them. A shorter password, or one of only white space, would hide ordinary
+    # text wherever it occurs, so it is masked only in the vendor installer's logs, where
+    # Protect-InstallerLog finds it by its encoded forms; for the same reason one with fewer
+    # than 4 characters that are not white space is found only as typed. Mask a text before it
+    # is folded, trimmed, cut or split.
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
-    foreach ($sv in $script:SecretValues) { if ($sv.Length -ge 4 -and $sv.Trim()) { $Text = $Text.Replace($sv, '********') } }
+    foreach ($sv in $script:SecretValues) {
+        if ($sv.Length -lt 4 -or -not $sv.Trim()) { continue }
+        $Text = $Text.Replace($sv, '********')
+        if ($sv -match '\s' -and ($sv -replace '\s', '').Length -ge 4) {
+            $parts = foreach ($p in ($sv.Trim() -split '\s+')) { if ($p) { [regex]::Escape($p) } }
+            $Text = [regex]::Replace($Text, (@($parts) -join '\s+'), '********')
+        }
+    }
     return $Text }
 function ConvertTo-PlainText { param([securestring]$S)
     if (-not $S) { return '' }
@@ -483,9 +502,10 @@ function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Mana
     $m = (($m.Trim()) -replace ':\s*\r?\n\s*', ': ') -replace '\s*\r?\n\s*', ' | '   # one line in the log
     $lines = @("$stamp [ERROR]$(if ($Stage) { " [$Stage]" }) $m")
     if ($Record) {
-        $lines += "$stamp [ERROR]   at line $($Record.InvocationInfo.ScriptLineNumber): " + (Protect-Text ([string]$Record.InvocationInfo.Line).Trim())
+        # each masked before it is trimmed or split into lines
+        $lines += "$stamp [ERROR]   at line $($Record.InvocationInfo.ScriptLineNumber): " + (Protect-Text ([string]$Record.InvocationInfo.Line)).Trim()
         # where it was called from: function names, script paths and line numbers, no values
-        if ($Record.ScriptStackTrace) { $lines += @(([string]$Record.ScriptStackTrace -split '\r?\n') | Where-Object { $_.Trim() } | ForEach-Object { "$stamp [TRACE]   " + (Protect-Text $_.Trim()) }) }
+        if ($Record.ScriptStackTrace) { $lines += @(((Protect-Text ([string]$Record.ScriptStackTrace)) -split '\r?\n') | Where-Object { $_.Trim() } | ForEach-Object { "$stamp [TRACE]   " + $_.Trim() }) }
     }
     if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value "# $($script:Name) error log - created $stamp" }
     Add-Content -LiteralPath $script:ErrorPath -Value $lines -Encoding utf8 }
@@ -505,7 +525,8 @@ function Write-AuditEntry { param([ValidateSet('SUCCESS','FAILED')][string]$Outc
     # the names of the accounts used on the connectors, never a password
     if ($script:AuditAccounts.Count) { $f['accounts'] = Protect-Text (@($script:AuditAccounts) -join ',') }
     $f['durationSec'] = [math]::Round(((Get-Date) - $script:Started).TotalSeconds, 1)
-    if ($Detail) { $f['detail'] = (Protect-Text ($Detail -replace '\s+', ' ')).Trim() }
+    # masked before its white space is folded
+    if ($Detail) { $f['detail'] = ((Protect-Text $Detail) -replace '\s+', ' ').Trim() }
     $line = ($f.GetEnumerator() | ForEach-Object { $v = [string]$_.Value
         if ($v -match '[\s"]') { '{0}="{1}"' -f $_.Key, ($v -replace '"', "'") } else { '{0}={1}' -f $_.Key, $v } }) -join ' '
     if (-not (Test-Path -LiteralPath $script:AuditPath)) { Add-Content -LiteralPath $script:AuditPath -Encoding utf8 -Value ("# $($script:Name) audit log - append only - created " + (Get-Date).ToString('o')) }
@@ -591,10 +612,11 @@ function Show-SshErrors { param($Task, [string]$HostName)
     # ssh's own messages (cannot connect, key refused) arrive apart from the connector's output.
     if (-not $Task) { return }
     $text = ''
-    try { $text = [string]$Task.GetAwaiter().GetResult() } catch { return }
+    # masked whole, before it is split into lines and each is trimmed and wrapped
+    try { $text = Protect-Text ([string]$Task.GetAwaiter().GetResult()) } catch { return }
     foreach ($l in ($text -split "`r?`n")) {
         if ([string]::IsNullOrWhiteSpace($l) -or $l -match '^#< CLIXML|^<Objs ') { continue }
-        foreach ($wl in (Get-HangingLines -Text (Protect-Text ("ssh ($HostName): " + $l.Trim())) -Hang 4 -Width ($script:UiWidth - 4))) {
+        foreach ($wl in (Get-HangingLines -Text ("ssh ($HostName): " + $l.Trim()) -Hang 4 -Width ($script:UiWidth - 4))) {
             Write-Host ('    ' + $script:ui.Warn + $wl + $script:ui.Reset) }
         Reset-UiSpacing
     }
@@ -608,20 +630,28 @@ function ConvertFrom-RemoteErrorText { param([string]$Text)
     # The messages in what ssh passed on from standard error, one per line, trimmed: ssh's own
     # lines as they are, and the text of each error record Windows PowerShell sent as CLIXML (a
     # '#< CLIXML' line, then '<Objs ...>'), without the position lines PowerShell puts under an
-    # error. Progress records and terminal colour codes are dropped.
+    # error. Progress records and terminal colour codes are dropped. Each text is masked before
+    # it is changed: ssh's own line as it came; the error elements of one '<Objs ...>' line once
+    # they are decoded and put together, each on a line of its own (Windows PowerShell writes an
+    # error one line to an element and wraps a long line, so a password can be split across two
+    # elements). The CLIXML line itself is not masked, so that a password cannot break its markup.
     $esc = [string][char]27
     $out = [System.Collections.Generic.List[string]]::new()
     foreach ($l in ([string]$Text -split '\r\n|\r|\n')) {
         $t = ($l -replace "$esc\[[0-9;?]*[A-Za-z]", '').Trim()
         if (-not $t -or $t -eq '#< CLIXML') { continue }
-        if ($t -notmatch '^<Objs ') { $out.Add($t); continue }
+        if ($t -notmatch '^<Objs ') { $t = ((Protect-Text $l) -replace "$esc\[[0-9;?]*[A-Za-z]", '').Trim(); if ($t) { $out.Add($t) }; continue }
+        $rec = ''
         foreach ($m in [regex]::Matches($t, '<S S="Error">(.*?)</S>')) {
             $v = [System.Net.WebUtility]::HtmlDecode($m.Groups[1].Value)
             try { $v = [System.Xml.XmlConvert]::DecodeName($v) } catch { }
-            foreach ($vl in (($v -replace "$esc\[[0-9;?]*[A-Za-z]", '') -split '\r\n|\r|\n')) {
-                $vt = $vl.Trim()
-                if ($vt -and $vt -notmatch '^(At line:\d+ char:\d+|At \S.*:\d+ char:\d+|\+( |$))') { $out.Add($vt) }
-            }
+            $rec += $v
+            if ($v -notmatch '[\r\n]$') { $rec += "`n" }
+        }
+        $rec = Protect-Text $rec
+        foreach ($vl in (($rec -replace "$esc\[[0-9;?]*[A-Za-z]", '') -split '\r\n|\r|\n')) {
+            $vt = $vl.Trim()
+            if ($vt -and $vt -notmatch '^(At line:\d+ char:\d+|At \S.*:\d+ char:\d+|\+( |$))') { $out.Add($vt) }
         }
     }
     return $out.ToArray() }
@@ -666,7 +696,7 @@ function Invoke-SshPs { param($Conn, [string]$ScriptText, [int]$TimeoutSec = 0, 
         if ($res.TimedOut) { $errs = @("no answer within $TimeoutSec seconds") + $errs }
         $res.Errors = $errs
     } catch {
-        $res.Errors = @('ssh could not be run: ' + ([string]$_.Exception.Message -replace '\s+', ' ').Trim())
+        $res.Errors = @('ssh could not be run: ' + ((Protect-Text ([string]$_.Exception.Message)) -replace '\s+', ' ').Trim())
     } finally { if ($p) { try { $p.Dispose() } catch { } } }
     return $res }
 function Get-SshHint { param([string]$Reason, [string]$User, [string]$HostName, [string]$KeyFile)
@@ -717,11 +747,12 @@ function Get-SshStepError { param($Conn, $Result, [string]$What, [string]$KeyFil
     #   could not <What>: <the remote error>'.
     $h = [string]$Conn.Host
     $marks = @('ok', 'signin-ok')
-    $lines = @(@($Result.Lines) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+    # each line masked before it is trimmed, joined and cut to 500 characters
+    $lines = @(@($Result.Lines) | ForEach-Object { (Protect-Text ([string]$_)).Trim() } | Where-Object { $_ })
     # each line once (a script that fails the same way for each of several folders repeats itself)
     $seen = [System.Collections.Generic.HashSet[string]]::new()
     $out = @($lines | Where-Object { $_ -notin $marks -and $seen.Add($_) })
-    $errs = @(@($Result.Errors) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and $seen.Add($_) })
+    $errs = @(@($Result.Errors) | ForEach-Object { (Protect-Text ([string]$_)).Trim() } | Where-Object { $_ -and $seen.Add($_) })
     $answered = @($lines | Where-Object { $_ -in $marks }).Count -gt 0
     $notRun = ($null -eq $Result.ExitCode) -and (-not $Result.TimedOut)
     if ($notRun -or ((($Result.TimedOut) -or ($Result.ExitCode -eq 255)) -and ($lines.Count -eq 0))) {
@@ -763,6 +794,8 @@ function Test-WinRMSignInRefused { param($Failure)
     # exception or a message.
     if ($null -eq $Failure) { return $false }
     # 0x8009030E as a signed 32-bit HRESULT (-2146893042) and as the same bits read unsigned
+    # (2148074254), which never matches a signed 32-bit ErrorCode or HResult. On 2026-12-12 the
+    # refused sign-in's ErrorCode was 1312, not in this list: its words made it count.
     $codes = @(5, 1326, 1327, 1330, 1331, 1907, 1909, -2146893042, 2148074254)
     $words = 'access is denied|access denied|logon failure|logon attempt failed|user name or password is incorrect|unknown user name or bad password|account is currently locked out|referenced account is currently locked|account is currently disabled|password has expired|password must be changed|logon session does not exist|0x8009030e'
     # Not matched: 'credentials are not valid on the target server, or if the server identity could
@@ -785,17 +818,175 @@ function Test-WinRMSignInRefused { param($Failure)
     }
     foreach ($t in $texts) { if ($t -match $words) { return $true } }
     return $false }
+function Test-WinRMWrongPrincipal { param($Failure)
+    # True when a WinRM session (New-PSSession) could not be opened because of SEC_E_WRONG_PRINCIPAL
+    # (0x80090322): Kerberos made the ticket for an account other than the one the connector's
+    # WinRM service runs as (the computer). Seen on 2026-12-09 on connectors with Kerberos Auth
+    # Service: the vendor's Kerberos set-up maps HTTP/<host>, the name WinRM asks a ticket for, to
+    # an Active Directory user account of its own. Not a refused sign-in: no account or password
+    # was refused; the connector did not get as far as judging the account. (Seen on 2026-12-12:
+    # the domain controller issued the ticket, so it had accepted the account, and the connector
+    # could not decrypt it: Kerberos event 4, KRB_AP_ERR_MODIFIED, on the admin machine. There the
+    # exception's ErrorCode was WinRM's own 0x8033809D, so the error was known by the code in
+    # WinRM's text.) $Failure is an ErrorRecord, an exception or a message.
+    if ($null -eq $Failure) { return $false }
+    # 0x80090322 as a signed 32-bit HRESULT (-2146893022) and as the same bits read unsigned
+    # (2148074274), which never matches a signed 32-bit ErrorCode or HResult
+    $codes = @(-2146893022, 2148074274)
+    $texts = [System.Collections.Generic.List[string]]::new()
+    $ex = $null
+    if ($Failure -is [System.Management.Automation.ErrorRecord]) {
+        if ($Failure.ErrorDetails -and $Failure.ErrorDetails.Message) { $texts.Add([string]$Failure.ErrorDetails.Message) }
+        $ex = $Failure.Exception
+    }
+    elseif ($Failure -is [System.Exception]) { $ex = $Failure }
+    else { $texts.Add([string]$Failure) }
+    for ($i = 0; $ex -and $i -lt 10; $i++) {
+        if ($ex -is [System.Management.Automation.Remoting.PSRemotingTransportException] -and ([long]$ex.ErrorCode -in $codes)) { return $true }
+        if ([long]$ex.HResult -in $codes) { return $true }
+        $texts.Add([string]$ex.Message)
+        $ex = $ex.InnerException
+    }
+    foreach ($t in $texts) { if ($t -match '0x80090322') { return $true } }
+    return $false }
+function Get-WinRMWrongPrincipalMessage { param([string]$HostName)
+    # What a run says for 0x80090322 on a connector of a group with KerberosAuthService. The tool
+    # knows only the error and the fleet entry, so the cause is given as the likely one, with the
+    # check that shows it, then two ways on (wording approved by the owner on 2026-12-12): -Mode
+    # SSH, or Microsoft's spn_prefix value (option 3 of its article on this error) set on the
+    # machine that runs this script, so that WinRM asks for WSMAN/<host>, a name that belongs on the
+    # connector's computer account (the five lab connectors' accounts held it; setspn -C -L shows
+    # it). In the lab WinRM passed dry runs that way; a real upgrade over it is not yet proven.
+    # docs/Troubleshooting.md has the check, the steps, what it costs and the undo.
+    return ("WinRM could not sign in to $HostName by its name (0x80090322, wrong principal): Kerberos made the ticket " +
+        "for another account. Likely cause: this connector's group has Kerberos Auth Service, and its set-up gives " +
+        "the name HTTP/$HostName, the name WinRM asks for, to an Active Directory account of its own. To check, run " +
+        "setspn -Q HTTP/$HostName on a domain machine: it names the account that holds the name. Use -Mode SSH for " +
+        "this group, or set Microsoft's spn_prefix value on this machine so that WinRM asks for WSMAN/$HostName " +
+        "instead (see docs/Troubleshooting.md). Nothing was changed on $HostName.") }
+function Get-WinRMKerberosNote { param([string]$Group)
+    # The plan note of -Mode WinRM for each selected group with Kerberos Auth Service: said before
+    # YES and before any account or password is asked, in a dry run too, whatever the
+    # -Authentication value. It stops nothing. What happens after a sign-in that fails depends on
+    # the run (a dry run goes on to each connector, a real run stops at that connector and, unless
+    # -ContinueOtherTenants, starts nothing more; -Parallel has started them all), so the note
+    # says only what holds in each: every connector of the group that is tried fails at the
+    # sign-in, the first contact with it, with nothing changed there. Its last sentence names the
+    # two ways on at the strength each has (wording approved by the owner on 2026-12-12): SSH
+    # works, and WinRM has passed dry runs only, with Microsoft's spn_prefix value set on the
+    # machine that runs this script.
+    return ("[note] -Mode WinRM: $Group has Kerberos Auth Service. WinRM may not be able to sign in to its connectors " +
+        "by name (0x80090322): the Kerberos set-up can give the name WinRM asks for to an account of its own. If so, " +
+        "each of its connectors the run tries fails at the sign-in, with nothing changed on it. -Mode SSH works for " +
+        "such a group; WinRM has passed dry runs with Microsoft's spn_prefix value set on this machine (see " +
+        "docs/Troubleshooting.md).") }
 function Get-WinRMSignInReason { param($Failure)
-    # The connector's own reason in a failed New-PSSession, without the remoting boilerplate.
+    # The connector's own reason in a failed New-PSSession, for the screen, the row (summary and
+    # CSV) and the failure's own error-log entry: without PowerShell's '[<host>] ' and
+    # 'Connecting to remote server <host> failed with the following error message :' in front,
+    # and without WinRM's general advice, the sentences in $advice below, each taken out
+    # wherever it is, on its own, and only where it is there word for word (as a whole sentence,
+    # in the same letter case, once white space is folded). Kept: everything else, such as the
+    # error code and Windows' own reason, PowerShell's 'Other Possible Cause: ...' and the
+    # Kerberos 'Possible causes are: ...' list. A text that is advice only is given as it is
+    # (after the two prefixes). Masked before its white space is folded and before any sentence
+    # is taken out, so that a password with two spaces, a tab or a line break in it is still
+    # found, and one that is a word of the advice stays masked. Whether a sign-in was refused is
+    # judged on the failure itself (Test-WinRMSignInRefused), and the error log's [winrm] line
+    # keeps the whole text.
+    $advice = @(
+        'This can occur if the provided credentials are not valid on the target server, or if the server identity could not be verified.',
+        'If you trust the server identity, add the server name to the TrustedHosts list, and then retry the request.',
+        'If you trust the server identity, add the server name to the TrustedHosts list, and then try the request again.',
+        'Use winrm.cmd to view or edit the TrustedHosts list.',
+        'Note that computers in the TrustedHosts list might not be authenticated.',
+        'For more information about how to edit the TrustedHosts list, run the following command: winrm help config.',
+        'For more information, see the about_Remote_Troubleshooting Help topic.')
     $m = ''
     if ($Failure -is [System.Management.Automation.ErrorRecord]) { $m = $(if ($Failure.ErrorDetails -and $Failure.ErrorDetails.Message) { [string]$Failure.ErrorDetails.Message } else { [string]$Failure.Exception.Message }) }
     elseif ($Failure -is [System.Exception]) { $m = [string]$Failure.Message }
     else { $m = [string]$Failure }
-    $m = ($m -replace '\s+', ' ').Trim()
+    $m = ((Protect-Text $m) -replace '\s+', ' ').Trim()
     $m = $m -replace '^\[[^\]]+\]\s*', ''
-    $m = $m -replace '^Connecting to remote server \S+ failed with the following error message ?: ?', ''
-    $m = $m -replace '\s*For more information, see the about_Remote_Troubleshooting Help topic\.?$', ''
-    return $m.Trim() }
+    $m = ($m -replace '^Connecting to remote server \S+ failed with the following error message ?: ?', '').Trim()
+    # each sentence with the one space before it, so that the folded text stays folded
+    $short = $m
+    foreach ($a in $advice) { $short = $short -creplace (' ?(?<!\S)' + [regex]::Escape($a) + '(?!\S)'), '' }
+    $short = $short.Trim()
+    if ($short) { return $short }
+    return $m }
+function Get-WinRMFailureDetail { param($Failure, [string]$HostName, [string]$Authentication)
+    # The error a failed New-PSSession gave, as it was, in one line of key=value pairs for the
+    # error log (values written as the audit line writes them; 'none' where there is none): the
+    # connector, the -Authentication value the run used, the exception's full type name, its
+    # transport error code (ErrorCode) and its HResult, each as the number and as 0x hex, its
+    # transport message (TransportMessage, the text WinRM itself gave, which a transport
+    # exception carries; 'none' for an exception without one), the error id
+    # (FullyQualifiedErrorId), the type, codes and transport message of up to three inner
+    # exceptions, and the exception's message with its white space folded (for New-PSSession,
+    # WinRM's own text inside PowerShell's 'Connecting to remote server ...' sentence). Why: for
+    # a refused sign-in, and for 0x80090322 on a group with Kerberos Auth, the run shows its own
+    # message, and the row of any other failure keeps the text only, so without this line the
+    # type, the codes, the transport message and the id are kept nowhere. The account and its
+    # password are not given to it; the registered passwords are read only to mask each value.
+    # $Failure is an ErrorRecord, an exception or a message.
+    $pairs = [System.Collections.Generic.List[string]]::new()
+    # Each value is masked before its white space is folded and a double quote in it is turned
+    # into a single quote: after that, a password that holds a double quote would no longer be
+    # found (Write-ErrorEntry masks the finished line once more). After the mask and before the
+    # fold, every control character (\p{Cc}: a NUL, an escape and the like, not only white
+    # space) becomes a space, so none reaches the log file. Seen on 2026-12-12: WinRM's
+    # TransportMessage ended in white space and a NUL (U+0000), and without this the value
+    # was written with a trailing space and the NUL inside its quotes.
+    $add = { param([string]$Key, $Value)
+        $v = (((Protect-Text ([string]$Value)) -replace '\p{Cc}', ' ') -replace '\s+', ' ').Trim()
+        if (-not $v) { $v = 'none' }
+        if ($v -match '[\s"]') { $pairs.Add(('{0}="{1}"' -f $Key, ($v -replace '"', "'"))) } else { $pairs.Add("$Key=$v") } }
+    # A code as the number and as the eight hex digits Windows and its documents write it in.
+    # Only a whole number in the signed 32-bit range gets both, also when it is given as a text
+    # that reads back as that number (' 53 '). Anything else (a number outside that range, the
+    # same bits read unsigned included, a number with a fraction, True, or a text such as '053',
+    # '0x35' or 'E_FAIL 42') is written as it is, with no hex form: the cast would fail, or make
+    # a number of it (2 of 2.5, 1 of True, 0 of an empty text) that the error did not give.
+    $addCode = { param([string]$Key, $Code)
+        $n = $null
+        if ($null -ne $Code) { try { $n = [int]$Code; if ([string]$n -ne ([string]$Code).Trim()) { $n = $null } } catch { $n = $null } }
+        if ($null -eq $n) { & $add $Key $Code; & $add ($Key + 'Hex') '' }
+        else { & $add $Key $n; & $add ($Key + 'Hex') ('0x{0:X8}' -f $n) } }
+    # one exception: its type, its ErrorCode (a transport exception has one, and so have some
+    # others, a COM error for one), its HResult and its TransportMessage (a transport exception
+    # has that property; it is empty, so 'none', when WinRM gave no text)
+    $addException = { param([string]$Prefix, $One)
+        & $add ($Prefix + 'type') $One.GetType().FullName
+        & $addCode ($Prefix + 'code') $(if ($One.PSObject.Properties['ErrorCode']) { $One.ErrorCode })
+        & $addCode ($Prefix + 'hresult') $One.HResult
+        & $add ($Prefix + 'transport') $(if ($One.PSObject.Properties['TransportMessage']) { $One.TransportMessage }) }
+    $ex = $null; $id = ''; $text = ''
+    if ($Failure -is [System.Management.Automation.ErrorRecord]) { $ex = $Failure.Exception; $id = [string]$Failure.FullyQualifiedErrorId }
+    elseif ($Failure -is [System.Exception]) { $ex = $Failure }
+    else { $text = [string]$Failure }
+    & $add 'host' $HostName
+    & $add 'auth' $Authentication
+    if ($ex) { $text = [string]$ex.Message; & $addException '' $ex }
+    else { & $add 'type' ''; & $addCode 'code' $null; & $addCode 'hresult' $null; & $add 'transport' '' }
+    & $add 'id' $id
+    # inner exceptions: how many there are (counted to ten), then the first three
+    $inner = @(); $next = $(if ($ex) { $ex.InnerException })
+    for ($i = 0; $next -and $i -lt 10; $i++) { $inner += $next; $next = $next.InnerException }
+    & $add 'inner' $inner.Count
+    for ($i = 0; $i -lt $inner.Count -and $i -lt 3; $i++) { & $addException "inner$($i + 1)." $inner[$i] }
+    & $add 'message' $text
+    return ($pairs -join ' ') }
+function Write-WinRMFailureDetail { param($Failure, [string]$HostName, [string]$Authentication)
+    # Get-WinRMFailureDetail's line, to the error log only (stage 'winrm'): nothing on the screen,
+    # nothing in the summary, and nothing at all in a run without -ErrorLog. It never throws: a
+    # line that cannot be built or written must not change how the failed session itself ends.
+    # 'Stop' here, whatever the caller's preference: a write that fails (Add-Content) is an error
+    # that does not stop the command, and under 'Continue' it would pass the catch below and
+    # reach the screen.
+    $ErrorActionPreference = 'Stop'
+    if (-not $script:ErrorPath) { return }
+    try { Write-ErrorEntry (Get-WinRMFailureDetail -Failure $Failure -HostName $HostName -Authentication $Authentication) 'winrm' -LogOnly } catch { } }
 function Copy-ScpTo { param($Conn, [string[]]$LocalFiles, [string]$RemoteDir)
     $dest = (Get-SshTarget $Conn) + ':' + ($RemoteDir -replace '\\', '/') + '/'
     & scp -q @(Get-SshBaseArgs) @LocalFiles $dest 2>$null
@@ -910,10 +1101,11 @@ function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also
     $mk = "& {`n" + (Get-StageFolderScript) + "`n'$mark' + (Protect-StageFolder -Path " + (& $q $RemoteStageDir) + ' -RunAs ' + (& $q (Get-StageRunAs $T)) + ")`n}"
     $r = Invoke-SshPs $Conn $mk -ViaInput
     $ans = [string](@($r.Lines | ForEach-Object { [string]$_ } | Where-Object { $_.StartsWith($mark) }) | Select-Object -Last 1)
-    if ($ans) { $ans = $ans.Substring($mark.Length).Trim() }
+    # the answer masked before it is trimmed (Get-SshStepError masks the other lines first too)
+    if ($ans) { $ans = (Protect-Text $ans.Substring($mark.Length)).Trim() }
     if ($ans -and $ans -ne 'ok') { throw (Protect-Text "signed in to $($Conn.Host) over SSH, but could not prepare ${RemoteStageDir}: $ans. Nothing was copied.") }
     if ($r.ExitCode -ne 0 -or $ans -ne 'ok') {
-        $r.Lines = @($r.Lines | ForEach-Object { $l = [string]$_; if ($l.StartsWith($mark)) { $l.Substring($mark.Length).Trim() } else { $l } })
+        $r.Lines = @($r.Lines | ForEach-Object { $l = [string]$_; if ($l.StartsWith($mark)) { (Protect-Text $l.Substring($mark.Length)).Trim() } else { $l } })
         $m = Get-SshStepError -Conn $Conn -Result $r -What "prepare $RemoteStageDir" -KeyFile $SshKey
         if ($m -like "signed in to * over SSH, but could not prepare *") { $m = $m.TrimEnd(); if ($m -notmatch '[.!?]$') { $m += '.' }; $m += ' Nothing was copied.' }
         throw $m
@@ -2958,6 +3150,14 @@ if ($Mode -in 'SSH','Stage','Verify','RepairKeytab','RepairCertificate') {
     if ($SshKey -and -not (Test-Path -LiteralPath $SshKey)) { Stop-Run "SSH key not found: $SshKey" 'precheck' }
 }
 if ($Mode -eq 'WinRM' -and -not $IsWindows) { Stop-Run '-Mode WinRM needs Windows. Use -Mode SSH from this system.' 'precheck' }
+# -Mode WinRM and a group with Kerberos Auth Service: WinRM may not sign in to its connectors by
+# name (0x80090322, met in the lab). Said once for each such group, with the other notes, before
+# YES and before any account or password is asked, in a dry run too; it stops nothing. The test
+# of Services is the one the start loop uses before it names that cause, on the group of each
+# connector in the plan, as there (so a second group of the same name is not left out).
+if ($Mode -eq 'WinRM') {
+    $noteGroups = [System.Collections.Generic.List[object]]::new()
+    foreach ($ng in $plan) { if (-not $noteGroups.Contains($ng.Tenant)) { $noteGroups.Add($ng.Tenant); if ($ng.Tenant.Services -match 'KerberosAuthService') { Say (Get-WinRMKerberosNote $ng.Tenant.Name) 'WARN' } } } }
 if (($Mode -in 'SSH','WinRM') -and ($plan.Tenant.Services -match 'KerberosAuthService')) {
     if ($SkipDomainCheck) { Say '[note] -SkipDomainCheck: Kerberos connectors will be upgraded even if the keytab cannot be rebuilt. Run setupKerberos.ps1 on each one afterwards, signed in as a domain admin.' 'WARN' }
     elseif (-not ($Mode -eq 'WinRM' -and $Authentication -eq 'CredSSP')) { Say 'Kerberos connectors selected: on each one the upgrade runs as a one-time scheduled task under a domain admin account, so the Kerberos keytab can be rebuilt.' } }
@@ -3249,7 +3449,18 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
     $cred = $creds[$t.Name]
     try { $session = New-PSSession -ComputerName $X.Host -Credential $cred -Authentication $Authentication -ErrorAction Stop }
     catch {
+        # First the error as New-PSSession gave it, to the error log only: of the three cases
+        # below, two put it in the run's own words and the third passes on its text alone. It
+        # changes nothing else.
+        Write-WinRMFailureDetail -Failure $_ -HostName $X.Host -Authentication $Authentication
         if (Test-WinRMSignInRefused $_) { throw (Protect-Text ("Could not sign in to $($X.Host) over WinRM as $($cred.UserName): " + (Get-WinRMSignInReason $_))) }
+        # Not a refused sign-in, so it does not stop the connectors not yet started here, as one
+        # does: named, with the two ways on. A dry run then goes on to the next connector. In a
+        # real run the health gate stops at it as at any connector that does not finish healthy:
+        # the connectors of its tenant not yet started are left alone and, unless
+        # -ContinueOtherTenants, every connector not yet started; with -Parallel all were started
+        # at once.
+        if (($t.Services -match 'KerberosAuthService') -and (Test-WinRMWrongPrincipal $_)) { throw (Protect-Text (Get-WinRMWrongPrincipalMessage $X.Host)) }
         throw
     }
     try {

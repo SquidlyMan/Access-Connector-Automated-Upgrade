@@ -35,7 +35,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.5.5'
+$script:Version  = '1.5.6'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -137,7 +137,7 @@ function Show-Help {
     Show-Disclaimer
     Write-UiSection 'SYNOPSIS'
     Write-UiText 'Runs on an Access Connector server: upgrades the connector to the staged installer version, applies the Java4Shell patch (HW-283446) when the job asks for it, and checks health.'
-    Write-UiText 'After an upgrade of a connector with the Kerberos Auth service and a PFX, it also puts the PFX certificate back: the vendor installer does not carry it through an upgrade and makes a certificate of its own instead. (Not yet proven inside a real upgrade; -RepairCertificate, which uses the same routine, is.)'
+    Write-UiText 'After an upgrade of a connector with the Kerberos Auth service and a PFX, it also puts the PFX certificate back: the vendor installer does not carry it through an upgrade and makes a certificate of its own instead. (Proven inside one real upgrade; -RepairCertificate uses the same routine.)'
     Write-UiSection 'DESCRIPTION'
     Write-UiText 'Reads a job file written by Invoke-AccessConnectorUpgrade.ps1, runs Install-AccessConnector.ps1 from the same folder against locally staged files, then runs the vendor Java4shellPatch.bat and confirms the connector services are running with -XX:-UseBASE64Intrinsics active.'
     Write-UiText 'The job file can also carry installer settings from the fleet file (install folder, FIPS mode, service ports, outbound proxy); they are passed to Install-AccessConnector.ps1 unchanged. A connector already installed with a different FIPS setting is refused: FIPS mode cannot be changed after install.'
@@ -201,7 +201,7 @@ function Show-Help {
     Write-UiSection 'OUTPUT'
     Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. Exit code 0 = success, 1 = failed.'
     Write-UiSection 'LOGGING'
-    Write-UiText 'Audit log (-AuditLog; default Logs\connector-upgrade-audit.log beside this script): one key=value line per run, appended, never truncated, under a header line written once when the file is made. A run refused for its switches says why in its detail. Error log (-ErrorLog; default Logs\connector-upgrade-errors.log): the detail of each failure, one line each, appended; where an error was caught, also its line, statement and call stack. Neither contains passwords.'
+    Write-UiText 'Audit log (-AuditLog; default Logs\connector-upgrade-audit.log beside this script): one key=value line per run, appended, never truncated, under a header line written once when the file is made. A run refused for its switches says why in its detail. Error log (-ErrorLog; default Logs\connector-upgrade-errors.log): the detail of each failure, one line each, appended; where an error was caught, also its line, statement and call stack. Passwords are masked in both, as on screen, also where the white space inside one was changed (two spaces made one, a tab, a line break). A password shorter than 4 characters, or of only white space, is masked only in the vendor installer''s logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
     Write-UiText 'With -AllowPasswordsInEventLog, on a server where a policy below is on, the audit line has allowPasswordsInEventLog= with the policies, and the result says where the passwords may be kept. When the work runs in the run-as task (-RunAsTask, -RunAsUser), the result relayed from the task also names the logs this script found before starting it: the task runs under another account, and a keytab repair checks no policy there.'
     Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
@@ -229,18 +229,36 @@ function Show-Help {
 # ------------------------------------------------------------ secrets + logs
 function Register-Secret { param([string]$Value)
     # Every password is kept, whatever its length, so that the installer logs are cleaned of it,
-    # one of only white space too. The list is kept longest first, so a password that contains
-    # another is masked whole.
+    # one of only white space too. The list is kept longest first, by the characters that are
+    # not white space, then by full length: a password that contains another, as typed or with
+    # its white space changed, comes before it, so it is masked whole.
     if ([string]::IsNullOrEmpty($Value) -or $script:SecretValues.Contains($Value)) { return }
+    $n = ($Value -replace '\s', '').Length
     $i = 0
-    while ($i -lt $script:SecretValues.Count -and $script:SecretValues[$i].Length -ge $Value.Length) { $i++ }
+    while ($i -lt $script:SecretValues.Count) {
+        $o = $script:SecretValues[$i]; $on = ($o -replace '\s', '').Length
+        if ($on -lt $n -or ($on -eq $n -and $o.Length -lt $Value.Length)) { break }
+        $i++ }
     $script:SecretValues.Insert($i, $Value) }
 function Protect-Text { param([string]$Text)
-    # Masks every password of 4 characters or more. A shorter one, or one of only white space,
-    # would hide ordinary text wherever it occurs, so it is masked only in the vendor installer's
-    # logs, where Protect-InstallerLog finds it by its encoded forms.
+    # Masks every password of 4 characters or more, in the order Register-Secret keeps them. One
+    # that holds white space and 4 or more characters that are not is also found where that
+    # white space was changed (two spaces folded to one, a tab, a line break and an indent, or
+    # cut off its ends): by the pieces between its white space, in order, with any run of white
+    # space between them. A shorter password, or one of only white space, would hide ordinary
+    # text wherever it occurs, so it is masked only in the vendor installer's logs, where
+    # Protect-InstallerLog finds it by its encoded forms; for the same reason one with fewer
+    # than 4 characters that are not white space is found only as typed. Mask a text before it
+    # is folded, trimmed, cut or split.
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
-    foreach ($sv in $script:SecretValues) { if ($sv.Length -ge 4 -and $sv.Trim()) { $Text = $Text.Replace($sv, '********') } }
+    foreach ($sv in $script:SecretValues) {
+        if ($sv.Length -lt 4 -or -not $sv.Trim()) { continue }
+        $Text = $Text.Replace($sv, '********')
+        if ($sv -match '\s' -and ($sv -replace '\s', '').Length -ge 4) {
+            $parts = foreach ($p in ($sv.Trim() -split '\s+')) { if ($p) { [regex]::Escape($p) } }
+            $Text = [regex]::Replace($Text, (@($parts) -join '\s+'), '********')
+        }
+    }
     return $Text }
 function ConvertTo-PlainText { param([securestring]$S)
     if (-not $S) { return $null }
@@ -274,9 +292,10 @@ function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Mana
     $m = (([string]$m).Trim() -replace ':\s*\r?\n\s*', ': ') -replace '\s*\r?\n\s*', ' | '   # one line in the log
     $lines = @("$stamp [ERROR]$st $m")
     if ($Record) {
-        if ($Record.InvocationInfo -and $Record.InvocationInfo.ScriptLineNumber) { $lines += "$stamp [ERROR]   at line $($Record.InvocationInfo.ScriptLineNumber): " + (Protect-Text ([string]$Record.InvocationInfo.Line).Trim()) }
+        # each masked before it is trimmed or split into lines
+        if ($Record.InvocationInfo -and $Record.InvocationInfo.ScriptLineNumber) { $lines += "$stamp [ERROR]   at line $($Record.InvocationInfo.ScriptLineNumber): " + (Protect-Text ([string]$Record.InvocationInfo.Line)).Trim() }
         # where it was called from: function names, script paths and line numbers, no values
-        if ($Record.ScriptStackTrace) { foreach ($tl in ([string]$Record.ScriptStackTrace -split '\r?\n')) { if ($tl.Trim()) { $lines += "$stamp [TRACE]   " + (Protect-Text $tl.Trim()) } } }
+        if ($Record.ScriptStackTrace) { foreach ($tl in ((Protect-Text ([string]$Record.ScriptStackTrace)) -split '\r?\n')) { if ($tl.Trim()) { $lines += "$stamp [TRACE]   " + $tl.Trim() } } }
     }
     Add-Content -LiteralPath $script:ErrorPath -Encoding utf8 -Value $lines }
 function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail)
@@ -287,7 +306,8 @@ function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Det
     if (@($script:PasswordLogPolicies).Count) { $f['allowPasswordsInEventLog'] = (@($script:PasswordLogPolicies) -join ',') }
     if ($Stage) { $f['stage'] = $Stage }
     $f['durationSec'] = [math]::Round(((Get-Date) - $script:Started).TotalSeconds, 1)
-    if ($Detail) { $f['detail'] = (Protect-Text ($Detail -replace '\s+', ' ')).Trim() }
+    # masked before its white space is folded
+    if ($Detail) { $f['detail'] = ((Protect-Text $Detail) -replace '\s+', ' ').Trim() }
     $line = ($f.GetEnumerator() | ForEach-Object { $v = [string]$_.Value
         if ($v -match '[\s"]') { '{0}="{1}"' -f $_.Key, ($v -replace '"', "'") } else { '{0}={1}' -f $_.Key, $v } }) -join ' '
     if (-not (Test-Path -LiteralPath $script:AuditPath)) { Add-Content -LiteralPath $script:AuditPath -Encoding utf8 -Value ("# $($script:Name) audit log - append only - created " + (Get-Date).ToString('o')) }
@@ -358,7 +378,7 @@ function Test-DomainReach {
         if ($s.FindOne()) { return $true }
         $script:DomainReachDetail = 'the directory search returned nothing'
         return $false
-    } catch { $script:DomainReachDetail = ([string]$_.Exception.Message -replace '\s+', ' ').Trim(); return $false }
+    } catch { $script:DomainReachDetail = ((Protect-Text ([string]$_.Exception.Message)) -replace '\s+', ' ').Trim(); return $false }
 }
 # Protect-StageFolder makes the staging folder $Path when it is missing, with its Logs,
 # TrustedCerts and Java4shellPatch subfolders, and, for a folder named AccessConnectorUpdate,
@@ -645,7 +665,7 @@ function Invoke-KeytabRepair { param([string]$Here, [string]$LogDir, [bool]$Chec
         try { $all = [string](Get-Content -Raw -LiteralPath $setupLog); if ($all.Length -gt $logBefore) { $added = $all.Substring($logBefore) } else { $added = $all } } catch { }
     }
     $safe = { param($l) ($l -notmatch '(?i)keylength|0x[0-9a-f]{12}|[-/]pass') }
-    @($added -split "`r?`n") | Where-Object { $_ -match 'RESULT|ERROR|exit code|[Ff]ailed' -and (& $safe $_) } | Select-Object -Last 8 | ForEach-Object { Say ('  vendor log: ' + ([string]$_).Trim()) }
+    @($added -split "`r?`n") | Where-Object { $_ -match 'RESULT|ERROR|exit code|[Ff]ailed' -and (& $safe $_) } | Select-Object -Last 8 | ForEach-Object { Say ('  vendor log: ' + (Protect-Text ([string]$_)).Trim()) }
     $after = Get-ConnectorState
     # Judge the vendor run by what it reported, not only by the size of the file it left.
     if ($null -ne $code -and $code -ne 0) { $problems += "the vendor script ended with exit code $code" }
@@ -654,7 +674,7 @@ function Invoke-KeytabRepair { param([string]$Here, [string]$LogDir, [bool]$Chec
     if ($problems.Count) {
         # show the end of the vendor script's own console output, which often names the cause
         foreach ($f in $out, "$out.err") {
-            if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Tail 6 | Where-Object { $_ -and (& $safe $_) } | ForEach-Object { Say ('  vendor output: ' + ([string]$_).Trim()) 'WARN' } }
+            if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Tail 6 | Where-Object { $_ -and (& $safe $_) } | ForEach-Object { Say ('  vendor output: ' + (Protect-Text ([string]$_)).Trim()) 'WARN' } }
         }
         $problems += "see $out, $out.err and $setupLog on this server"
     } else {
@@ -739,8 +759,8 @@ function Get-ServedCertificate { param([int]$Port = 443, [int]$TimeoutMs = 15000
         if ($r.Thumbprint -notmatch '^[0-9A-F]{40}$') { throw 'the certificate could not be read' }
         $r.Ok = $true
     } catch {
-        $r.Message = ([string]$_.Exception.Message -replace '\s+', ' ').Trim()
-        if ($_.Exception.InnerException) { $r.Message += ' / ' + ([string]$_.Exception.InnerException.Message -replace '\s+', ' ').Trim() }
+        $r.Message = ((Protect-Text ([string]$_.Exception.Message)) -replace '\s+', ' ').Trim()
+        if ($_.Exception.InnerException) { $r.Message += ' / ' + ((Protect-Text ([string]$_.Exception.InnerException.Message)) -replace '\s+', ' ').Trim() }
     } finally { if ($ssl) { try { $ssl.Dispose() } catch { } }; if ($tcp) { try { $tcp.Close() } catch { } } }
     return $r }
 function Wait-ServedCertificate { param([int]$Port, [int]$Seconds = 180)
@@ -759,7 +779,7 @@ function Get-EksHealth { param([int]$Port)
         $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
         $b = ([string]$sr.ReadToEnd()).Trim(); $sr.Dispose(); $resp.Close()
         return $b
-    } catch { return ('no answer: ' + ([string]$_.Exception.Message -replace '\s+', ' ').Trim()) } }
+    } catch { return ('no answer: ' + ((Protect-Text ([string]$_.Exception.Message)) -replace '\s+', ' ').Trim()) } }
 function Read-PfxInfo { param([string]$Path, [securestring]$Password)
     # Opens the PFX in memory only (nothing is added to a Windows certificate store).
     $r = [pscustomobject]@{ Ok=$false; Thumbprint=''; Subject=''; Issuer=''; NotBefore=$null; NotAfter=$null; Names=@(); Count=0; Message='' }
@@ -778,7 +798,7 @@ function Read-PfxInfo { param([string]$Path, [securestring]$Password)
         $r.NotBefore = $leaf.NotBefore; $r.NotAfter = $leaf.NotAfter
         $r.Names = @(Get-CertNames $leaf)
         $r.Ok = $true
-    } catch { $r.Message = ([string]$_.Exception.Message -replace '\s+', ' ').Trim() }
+    } catch { $r.Message = ((Protect-Text ([string]$_.Exception.Message)) -replace '\s+', ' ').Trim() }
     finally { if ($col) { foreach ($c in $col) { try { $c.Reset() } catch { } } } }
     return $r }
 function Test-CertificatePlan { param([string]$Root, [string]$PfxPath, [securestring]$Password, [bool]$Reapply, [int]$WaitSeconds = 60)
@@ -1008,7 +1028,7 @@ function Set-KerberosCertificate { param([string]$Root, [string]$PfxPath, [secur
         elseif ($null -eq $run.Code) { $problems += 'the vendor script did not run to its end'; $fatal = $true }
         elseif ($run.Failed) { $problems += "the vendor script reported 'Failed to install the Kerberos Auth Service'"; $fatal = $true }
         elseif ($run.Code -ne 0) { Say ("The vendor script ended with exit code {0}. That code comes from its last step, which re-registers the Windows service that already exists; the result is judged by what the service serves." -f $run.Code) }
-        if ($fatal) { @(([string]$run.Text) -split "`r?`n") | Where-Object { $_.Trim() -and $_ -notmatch '__VENDOR_EXIT__|(?i)passw' } | Select-Object -Last 8 | ForEach-Object { Say ('  vendor output: ' + ([string]$_).Trim()) 'WARN' } }
+        if ($fatal) { @(([string]$run.Text) -split "`r?`n") | Where-Object { $_.Trim() -and $_ -notmatch '__VENDOR_EXIT__|(?i)passw' } | Select-Object -Last 8 | ForEach-Object { Say ('  vendor output: ' + (Protect-Text ([string]$_)).Trim()) 'WARN' } }
     }
 
     $served = $null
@@ -1656,7 +1676,9 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         # remove only what this run created
         if ($madeSecrets) { Remove-Item -LiteralPath $sfPath -Force -ErrorAction SilentlyContinue }
         if ($madeTask) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }
-        $msg = Protect-Text ("Could not start the task as $RunAsUser" + ': ' + (([string]$startError.Exception.Message) -replace '\s+', ' ').Trim())
+        # the error masked before its white space is folded
+        $startWhy = ((Protect-Text ([string]$startError.Exception.Message)) -replace '\s+', ' ').Trim()
+        $msg = Protect-Text ("Could not start the task as $RunAsUser" + ': ' + $startWhy)
         Write-ErrorEntry $msg 'runas' -Record $startError
         Write-Result -Result ([pscustomobject]@{ Status='Error'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$msg }) -LogDir $null
         Write-AuditEntry 'FAILED' 'runas' $msg
@@ -1836,7 +1858,7 @@ if ($Schedule) {
     } catch {
         $plain = $null; $o = $null
         $schedError = $_
-        $reason = (([string]$_.Exception.Message) -replace '\s+', ' ').Trim()
+        $reason = ((Protect-Text ([string]$_.Exception.Message)) -replace '\s+', ' ').Trim()
         # remove only what this run wrote
         $left = ''
         if ($madeSecrets) {
