@@ -9,10 +9,12 @@
 #   3. the command line (stray words, a quoted folder that ends in a backslash) and how a failed
 #      run ends (the installed version read again);
 #   4. the refusal inside an SSH session, and what still runs there (-CheckOnly);
-#   5. the launcher Install-PowerShell7.cmd: its batch code as text (CRLF, ASCII, version, when
-#      it waits: for a key on failure, or after a restart code when double-clicked; up to 60
-#      seconds after a success in a window of its own only; the exit code of the elevated
-#      window passed back), and the two PowerShell lines it runs, against stand-ins.
+#   5. the launcher Install-PowerShell7.cmd: its batch code as text (CRLF, ASCII, version, how
+#      its variables start), what it does once its arguments are read, run by a small
+#      interpreter of the statements used there for each way to start it (it waits only in a
+#      window of its own: up to 60 seconds after a success, for a key after a failure or a
+#      restart code; the exit code of the elevated window passed back), the two PowerShell
+#      lines it runs, against stand-ins, and the words of its header and of -Help.
 # Each case starts the simulation copy in a new pwsh. TMPDIR is a folder inside the temporary
 # folder, and SSH_CONNECTION and SSH_CLIENT are cleared, so a run of this suite over SSH sees
 # the same results. Needs pwsh, python3 and bash; contacts no host.
@@ -482,7 +484,10 @@ function Start-Process { param($FilePath, $ArgumentList, $Verb, [switch]$PassThr
     Write-Rec ('Start-Process FilePath=' + $FilePath + ' ArgumentList=' + (@($ArgumentList) -join ',') + ' Verb=' + $Verb + ' PassThru=' + $PassThru + ' Wait=' + $Wait + ' ErrorAction=' + $ErrorAction)
     $s = [string]$env:SIM_ELEVATE
     if ($s -eq 'cancel') { throw (New-Object System.InvalidOperationException 'This command cannot be run due to the error: The operation was canceled by the user.') }
-    if ($s -eq 'nohandle') { return $null }
+    # Windows started the new process but gave no handle to it: the real Start-Process, with
+    # -PassThru or -Wait, then stops with this error (StartProcessCommand, CannotStarttheProcess,
+    # in PowerShell's source); it never returns nothing (review PS7-2)
+    if ($s -eq 'nohandle') { throw (New-Object System.InvalidOperationException 'This command cannot be run completely because the system cannot find all the information required.') }
     if ($s -eq 'nocode') { return (New-SimProcess $null) }
     if ($s -eq 'codethrows') { return (New-SimProcess 0 -CodeThrows) }
     if ($s -match '^ok:(-?\d+)$') { return (New-SimProcess ([int]$Matches[1])) }
@@ -506,19 +511,251 @@ if (-not $Exact) {
 Set-Content -LiteralPath $ExitFile -Value 'ended without an exit statement'
 PS7_LAUNCHER_PS
 
+# ---------------------------------------------------------------------- cmd_flow.py
+cat > "$T/cmd_flow.py" <<'PS7_CMD_FLOW'
+# Runs the part of Install-PowerShell7.cmd that decides what happens once its arguments are read,
+# from :checks to the end, the way cmd.exe would, for each way the launcher can be started and
+# each exit code, and prints PASS or FAIL per way. There is no cmd.exe here: this interprets only
+# the statements that part uses (labels, goto, set "X=...", if [not] defined, if [not] exist, if
+# [not] errorlevel, if [/i] [not] "a"=="b", echo, pause, timeout, exit /b, fltmc and the lines
+# that start powershell.exe), and stops on any other, so that a new kind of statement there needs
+# a matching change here. What fltmc and powershell.exe return comes from the case: the script's
+# exit code, the elevated window's (the elevation line passes it back), and the double-click
+# test's verdict (0 = Explorer started this window for the launcher).
+import re, sys
+
+class Unsupported(Exception):
+    pass
+
+PS1 = 'C:\\Tools\\Install-PowerShell7.ps1'
+PSEXE = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+
+def run(lines, start, env, case):
+    labels = {}
+    for i, l in enumerate(lines):
+        s = l.strip()
+        if s.startswith(':') and not s.startswith('::'):
+            labels[s.split()[0].lower()] = i
+    env = dict((k.upper(), v) for k, v in env.items())
+    state = {'el': 0}
+    events = []
+
+    def expand(s):
+        def rep(m):
+            if m.group(1).upper() == 'ERRORLEVEL':
+                return str(state['el'])
+            return env.get(m.group(1).upper(), '')
+        s = re.sub(r'%([A-Za-z0-9_]+)%', rep, s.replace('%*', '<ARGS>'))
+        if '%' in s:
+            raise Unsupported('expansion in: ' + s)
+        return s
+
+    def do(st):
+        m = re.match(r'if\s+(not\s+)?defined\s+(\S+)\s+(.+)$', st, re.I)
+        if m:
+            c = m.group(2).upper() in env
+            return do(m.group(3)) if c != bool(m.group(1)) else None
+        m = re.match(r'if\s+(not\s+)?exist\s+"([^"]*)"\s+(.+)$', st, re.I)
+        if m:
+            c = case['exists'].get(m.group(2), False)
+            return do(m.group(3)) if c != bool(m.group(1)) else None
+        m = re.match(r'if\s+(not\s+)?errorlevel\s+(\d+)\s+(.+)$', st, re.I)
+        if m:
+            c = state['el'] >= int(m.group(2))
+            return do(m.group(3)) if c != bool(m.group(1)) else None
+        m = re.match(r'if\s+(/i\s+)?(not\s+)?"([^"]*)"=="([^"]*)"\s+(.+)$', st, re.I)
+        if m:
+            c = (m.group(3).lower() == m.group(4).lower()) if m.group(1) else (m.group(3) == m.group(4))
+            return do(m.group(5)) if c != bool(m.group(2)) else None
+        if re.match(r'if\s', st, re.I):
+            raise Unsupported(st)
+        m = re.match(r'goto\s+(:\S+)$', st, re.I)
+        if m:
+            return ('goto', m.group(1).lower())
+        m = re.match(r'exit\s+/b\s+(-?\d+)$', st, re.I)
+        if m:
+            return ('exit', int(m.group(1)))
+        m = re.match(r'set\s+"([A-Za-z0-9_]+)=(.*)"$', st, re.I)
+        if m:
+            if m.group(2) == '':
+                env.pop(m.group(1).upper(), None)
+            else:
+                env[m.group(1).upper()] = m.group(2)
+            # a SET that works is reported to clear the errorlevel in a .cmd file (not in a
+            # .bat); not checked here, and the launcher never reads it after a SET
+            state['el'] = 0
+            return None
+        if st.lower() == 'echo.':
+            events.append('echo:')
+            return None
+        if st.lower().startswith('echo '):
+            events.append('echo:' + st[5:])
+            return None
+        if st.lower() == 'pause':
+            events.append('pause')
+            return None
+        m = re.match(r'timeout\s+/t\s+(\d+)\s+>nul\s+2>&1$', st, re.I)
+        if m:
+            events.append('timeout ' + m.group(1))
+            return None
+        if re.match(r'fltmc\s+>nul\s+2>&1$', st, re.I):
+            events.append('fltmc')
+            state['el'] = 0 if case['admin'] else 1
+            return None
+        if env.get('PSEXE') and st.startswith('"' + env['PSEXE'] + '" '):
+            if not case['exists'].get(env['PSEXE'], False):
+                events.append('ran a powershell.exe that is not there')
+                state['el'] = 9009
+                return None
+            if ' -Command "' in st and 'Start-Process' in st:
+                events.append('elevation line')
+                state['el'] = case['elevate']
+                return None
+            if ' -Command "' in st and 'Get-CimInstance' in st:
+                events.append('double-click test')
+                state['el'] = case['own']
+                return None
+            if (' -File "' + env.get('PS1', '') + '"') in st:
+                events.append('script')
+                state['el'] = case['script']
+                return None
+        raise Unsupported(st)
+
+    pc = labels[start] + 1
+    for _ in range(2000):
+        if pc >= len(lines):
+            raise Unsupported('ran past the end of the file')
+        s = lines[pc].strip()
+        pc += 1
+        if not s or s.startswith(':') or re.match(r'rem(\s|$)', s, re.I):
+            continue
+        r = do(expand(s))
+        if r is None:
+            continue
+        if r[0] == 'exit':
+            return events, r[1]
+        if r[1] not in labels:
+            raise Unsupported('no label ' + r[1])
+        pc = labels[r[1]] + 1
+    raise Unsupported('no end after 2000 statements')
+
+def waits(ev):
+    return [e for e in ev if e == 'pause' or e.startswith('timeout')]
+
+lines = open(sys.argv[1], 'rb').read().decode('ascii').split('\r\n')
+base = {'PS1': PS1, 'PSEXE': PSEXE, 'PS7_SELF': 'C:\\Tools\\Install-PowerShell7.cmd', 'RC': '1', 'SystemRoot': 'C:\\Windows'}
+both = {PS1: True, PSEXE: True}
+fails = 0
+
+def report(name, problems):
+    global fails
+    if problems:
+        fails += 1
+        print('FAIL launcher flow: ' + name + ': ' + ' | '.join(problems[:4]))
+    else:
+        print('PASS launcher flow: ' + name)
+
+def case_run(env_extra, **c):
+    env = dict(base)
+    env.update(env_extra)
+    case = {'admin': True, 'elevate': 0, 'own': 1, 'script': 0, 'exists': both}
+    case.update(c)
+    try:
+        return run(lines, ':checks', env, case)
+    except Unsupported as e:
+        return None, 'cannot run: ' + str(e)
+
+# The script runs in this window: the waits per exit code, the exit code passed back as is, the
+# double-click test run only where it can decide, and what each exit code says.
+starts = [
+    ('double-clicked by an administrator (Explorer started it): a window of its own', {}, 0, True, True),
+    ('its own elevated window (/elevated): a window of its own', {'ELEVATEDRUN': '1', 'HASARGS': '1'}, 1, True, False),
+    ('typed in an elevated console, no arguments: no wait', {}, 1, False, True),
+    ('from PowerShell, a script, a scheduled task or a logon script, as an administrator: no wait', {}, 1, False, True),
+    ('the process table cannot be read (the test ends with 1): no wait', {}, 1, False, True),
+    ('with arguments, even where Explorer started it (a file dropped on it): no wait', {'HASARGS': '1'}, 0, False, False),
+    ('as SYSTEM, no arguments (a startup script): no wait', {'NOPAUSE': '1'}, 0, False, False),
+    ('with -NoPause: no wait', {'HASARGS': '1', 'NOPAUSE': '1'}, 0, False, False),
+]
+for name, extra, own, waitshere, testruns in starts:
+    problems = []
+    for code in (0, 1, 1603, 3010, 1641):
+        ev, rc = case_run(extra, own=own, script=code)
+        if ev is None:
+            problems.append(str(code) + ': ' + rc)
+            continue
+        want = []
+        if waitshere:
+            want = ['timeout 60'] if code == 0 else ['pause']
+        if waits(ev) != want:
+            problems.append('%d: waits %s, want %s' % (code, waits(ev), want))
+        if rc != code:
+            problems.append('%d: exit code %d' % (code, rc))
+        if ev.count('script') != 1 or 'elevation line' in ev:
+            problems.append('%d: events %s' % (code, ev))
+        if (ev.count('double-click test') == 1) != testruns or ev.count('double-click test') > 1:
+            problems.append('%d: double-click test run %d time(s)' % (code, ev.count('double-click test')))
+        err = 'echo:[ERROR] Install-PowerShell7 did not succeed (exit code %d).' % code
+        rst = 'echo:[WARN] PowerShell 7 is installed. Restart Windows to finish the'
+        fin = 'echo:[INFO] Finished. This window closes in 60 seconds, or at once when you'
+        if (err in ev) != (code not in (0, 3010, 1641)) or (rst in ev) != (code in (3010, 1641)) or (fin in ev) != (waitshere and code == 0):
+            problems.append('%d: messages %s' % (code, [e for e in ev if e.startswith('echo:[')]))
+        if ('echo:[INFO] Install-PowerShell7.ps1 returned %d' % code) not in ev:
+            problems.append('%d: the script\'s exit code not said' % code)
+    report(name, problems)
+
+# A window without administrator rights, no arguments: it asks for elevation, waits for the
+# elevated window (the elevation line does), passes its exit code back and does not wait itself,
+# wherever it was started; the elevated window is a window of its own (above).
+for name, own in (('double-clicked', 0), ('typed in a console', 1), ('started by a script', 1)):
+    problems = []
+    for code in (0, 1, 1603, 3010, 1641, -1073741510):
+        ev, rc = case_run({}, admin=False, own=own, elevate=code)
+        if ev is None:
+            problems.append(str(code) + ': ' + rc)
+            continue
+        if waits(ev) or rc != code or 'script' in ev or 'double-click test' in ev or ev.count('elevation line') != 1:
+            problems.append('%d: waits %s, exit code %d, events %s' % (code, waits(ev), rc, ev))
+        if ('echo:[INFO] The elevated window has ended, with exit code %d.' % code) not in ev:
+            problems.append('%d: the elevated window\'s exit code not said' % code)
+    report('no administrator rights, ' + name + ': asks for elevation, waits for the elevated window, passes back its exit code (0, 1, 1603, 3010, 1641, -1073741510), no wait of its own', problems)
+    # 1223 from the elevation line: Windows did not start the elevated window (or gave no handle)
+    ev, rc = case_run({}, admin=False, own=own, elevate=1223)
+    problems = []
+    if ev is None:
+        problems.append(rc)
+    else:
+        want = ['pause'] if own == 0 else []
+        if waits(ev) != want or rc != 1 or 'script' in ev:
+            problems.append('waits %s (want %s), exit code %d, events %s' % (waits(ev), want, rc, ev))
+        if 'echo:[ERROR] Windows did not start the elevated window, or gave this window no' not in ev or 'echo:[ERROR] Install-PowerShell7 did not succeed (exit code 1).' not in ev:
+            problems.append('messages %s' % [e for e in ev if e.startswith('echo:[')])
+    report('no administrator rights, ' + name + ', no elevated window (1223): says so, exit code 1, ' + ('waits for a key (a window of its own)' if own == 0 else 'no wait'), problems)
+
+# The script or Windows PowerShell is not there.
+ev, rc = case_run({}, own=0, exists={PS1: False, PSEXE: True})
+report('the script not beside it, double-clicked: says so, waits for a key, exit code 1', [] if ev is not None and waits(ev) == ['pause'] and rc == 1 and 'script' not in ev and 'echo:[ERROR] Install-PowerShell7.ps1 was not found next to this launcher:' in ev else ['%s %s' % (ev, rc)])
+ev, rc = case_run({}, own=1, exists={PS1: False, PSEXE: True})
+report('the script not beside it, typed in a console: says so, no wait, exit code 1', [] if ev is not None and waits(ev) == [] and rc == 1 and 'script' not in ev else ['%s %s' % (ev, rc)])
+ev, rc = case_run({}, own=0, exists={PS1: True, PSEXE: False})
+report('Windows PowerShell not there: says so, exit code 1, and runs no double-click test (it cannot), so no wait', [] if ev is not None and waits(ev) == [] and rc == 1 and 'double-click test' not in ev and 'ran a powershell.exe that is not there' not in ev and 'echo:[ERROR] Windows PowerShell was not found: "' + PSEXE + '"' in ev else ['%s %s' % (ev, rc)])
+sys.exit(1 if fails else 0)
+PS7_CMD_FLOW
+
 # ---------------------------------------------------------------------- cmd_cases.sh
 cat > "$T/cmd_cases.sh" <<'PS7_LAUNCHER'
 #!/bin/bash
-# Checks of the launcher, Install-PowerShell7.cmd. There is no cmd.exe here, so its batch code is
-# checked as text: ASCII and CRLF throughout, its version, that it waits for a key only after a
-# failure (issue 13) or after a restart code when started without arguments, that after a
-# success (0) it waits up to 60 seconds only in a window of its own (review FP-8: the elevated
-# window it opened, or a double-click), that NOPAUSE (-NoPause, or SYSTEM) never waits, that a
-# window that asked for elevation waits for the elevated one and passes its exit code back
-# (review FP-15), and that the exit code is passed back on every path. The two PowerShell lines
-# it runs are taken out of it and run here against stand-ins (launcher_ps.ps1): the elevation
-# with every outcome Windows can give, and the double-click test with the process tables of
-# each way the launcher can be started.
+# Checks of the launcher, Install-PowerShell7.cmd. There is no cmd.exe here. Its batch code is
+# checked as text (ASCII and CRLF throughout, its version, how its variables start, the waits it
+# has), and the part that decides what happens once the arguments are read, from :checks to the
+# end, is run by cmd_flow.py for each way the launcher can be started and each exit code (review
+# FP-8, FP-15, PS7-1; the owner's decision of 2026-12-12): it waits only in a window of its own
+# (the elevated window it opened, or an Explorer double-click), up to 60 seconds after a success
+# and for a key after a failure or a restart code; a window that asks for elevation waits for the
+# elevated one and passes its exit code back; it never waits anywhere else. The two PowerShell
+# lines it runs are taken out of it and run against stand-ins (launcher_ps.ps1): the elevation
+# with every outcome Windows can give, and the double-click test with the process tables of each
+# way the launcher can be started. Its header and the script's -Help are checked for the words.
 set -u
 T="$(cd "$(dirname "$0")" && pwd)"
 CMD="$1"; PS1="$2"
@@ -536,19 +773,8 @@ chk 'launcher: version line matches the script ($script:Version)' 'printf "%s\n"
 chk 'launcher and script: version 1.0.3' '[ "$v" = "1.0.3" ]'
 # The code lines only (no REM, no blank lines), so that comments cannot satisfy a check.
 CODE=$(printf '%s\n' "$TXT" | grep -viE '^[[:space:]]*(rem( |$)|$)')
-np=$(printf '%s\n' "$CODE" | grep -ciE '^[[:space:]]*pause[[:space:]]*$')
-chk 'launcher: exactly one pause' '[ "$np" = 1 ]'
+chk 'launcher: exactly one pause and one timeout: timeout /t 60 without /nobreak (a key ends it), both its streams to nul (with its input redirected it ends at once, silently)' '[ "$(printf "%s\n" "$CODE" | grep -ciE "^[[:space:]]*pause[[:space:]]*$")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -ci "timeout")" = 1 ] && printf "%s\n" "$CODE" | grep -qxF "timeout /t 60 >nul 2>&1" && ! printf "%s\n" "$CODE" | grep -qi "nobreak"'
 chk 'launcher: no pause tied to a double-click any more' '! printf "%s\n" "$CODE" | grep -qiE "defined INTERACTIVE|set .INTERACTIVE="'
-DONE=$(printf '%s\n' "$CODE" | sed -n '/^:done/,/^exit \/b %RC%$/p')
-before=$(printf '%s\n' "$DONE" | sed '/^pause/,$d')
-first=$(printf '%s\n' "$before" | grep -m1 -E '^if "%RC%"==|^if defined NOPAUSE|^goto ')
-chk 'launcher: 0 goes to :success first, before the pause and before NOPAUSE is looked at' '[ "$first" = "if \"%RC%\"==\"0\" goto :success" ]'
-RST=$(printf '%s\n' "$before" | sed -n '/^:restart$/,$p')
-chk 'launcher: 3010 says to restart, and waits only when started without arguments' 'printf "%s\n" "$before" | grep -qxF "if \"%RC%\"==\"3010\" goto :restart" && printf "%s\n" "$RST" | grep -q "^echo \[WARN\] PowerShell 7 is installed. Restart Windows" && printf "%s\n" "$RST" | grep -qxF "if defined NOPAUSE exit /b %RC%" && printf "%s\n" "$RST" | grep -qxF "if defined HASARGS if not defined ELEVATEDRUN exit /b %RC%"'
-chk 'launcher: 1641 goes the way of 3010' 'printf "%s\n" "$before" | grep -qxF "if \"%RC%\"==\"1641\" goto :restart"'
-chk 'launcher: NOPAUSE ends before the pause' 'printf "%s\n" "$before" | grep -qxF "if defined NOPAUSE exit /b %RC%"'
-chk 'launcher: the pause is in the :done block' 'printf "%s\n" "$DONE" | grep -qx "pause"'
-chk 'launcher: the exit code is passed back after the pause' '[ "$(printf "%s\n" "$DONE" | tail -1)" = "exit /b %RC%" ]'
 chk 'launcher: -NoPause found among the arguments, by its first four characters (-NoPa, -NoPause:$true)' 'printf "%s\n" "$CODE" | grep -qxF "set \"ARG=%~1\"" && printf "%s\n" "$CODE" | grep -qxF "if /i \"%ARG:~0,4%\"==\"-NoP\" set \"NOPAUSE=1\"" && [ "$(grep -cE "^[[:space:]]*\[[a-z]+\]\\\$NoP" "$PS1")" = 1 ]'
 chk 'launcher: argument scan keeps its own path (shift /1)' 'printf "%s\n" "$CODE" | grep -qx "shift /1" && ! printf "%s\n" "$CODE" | grep -qix "shift"'
 chk 'launcher: SYSTEM never waits' 'printf "%s\n" "$CODE" | grep -qxF "if /i \"%USERNAME%\"==\"%COMPUTERNAME%\$\" set \"NOPAUSE=1\""'
@@ -556,31 +782,17 @@ chk 'launcher: no CALL to a label with the arguments (CALL answers /? itself)' '
 chk 'launcher: arguments still reach the script whole' 'printf "%s\n" "$CODE" | grep -qF -- "-File \"%PS1%\" %*"'
 chk 'launcher: an empty first argument counts as an argument' 'printf "%s\n" "$CODE" | grep -qxF "if not [%1]==[] set \"HASARGS=1\""'
 chk 'script: accepts -NoPause' 'grep -qF "[switch]\$NoPause," "$PS1"'
-# 1.0.3, review FP-8: after a success, a wait of at most 60 seconds, in a window of its own only.
-# The :success block, line by line: NOPAUSE, then the elevated window (always its own), then a
-# start with arguments (never a double-click), then the double-click test (the PowerShell line,
-# run against stand-ins below), whose exit code 0 alone leads to the wait.
-SUCC=$(printf '%s\n' "$CODE" | sed -n '/^:success$/,$p')
-chk 'launcher: :success is reached only from 0, and only :success leads to the 60-second wait' '[ "$(printf "%s\n" "$CODE" | grep -c "goto :success")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -cx ":success")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -c "goto :linger")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -cx ":linger")" = 1 ] && printf "%s\n" "$SUCC" | grep -qx "if defined ELEVATEDRUN goto :linger"'
-SEQ=$(printf '%s\n' "$SUCC" | python3 -I -c "
-import sys
-want = [':success', 'if defined NOPAUSE exit /b %RC%', 'if defined ELEVATEDRUN goto :linger', 'if defined HASARGS exit /b %RC%',
-        'PS:Get-CimInstance', 'if not \"%ERRORLEVEL%\"==\"0\" exit /b %RC%', ':linger', 'ECHO', 'ECHO', 'timeout /t 60 >nul 2>&1', 'exit /b %RC%']
-got = sys.stdin.read().splitlines()
-pre = '\"%PSEXE%\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"'
-ok = len(got) == len(want)
-for g, w in zip(got, want):
-    if w.startswith('PS:'): ok = ok and g.startswith(pre) and g.endswith('\"') and w[3:] in g
-    elif w == 'ECHO': ok = ok and g.startswith('echo ')
-    else: ok = ok and g == w
-print('ok' if ok else 'differs: ' + ' | '.join(got))")
-chk 'launcher: the :success block, line by line: NOPAUSE ends, the elevated window waits, arguments end, the double-click test, then the wait' '[ "$SEQ" = ok ]'
-chk 'launcher: the success wait is timeout /t 60 without /nobreak (a key ends it), with both its streams to nul (with its input redirected it ends at once, silently)' '[ "$(printf "%s\n" "$CODE" | grep -ci "timeout")" = 1 ] && printf "%s\n" "$SUCC" | grep -qxF "timeout /t 60 >nul 2>&1" && ! printf "%s\n" "$CODE" | grep -qi "nobreak"'
-chk 'launcher: the success wait says how long it waits, and how to end it' 'printf "%s\n" "$SUCC" | tr "\n" " " | grep -qF "echo [INFO] Finished. This window closes in 60 seconds, or at once when you echo        press a key."'
-chk 'launcher: no pause after a success' '! printf "%s\n" "$SUCC" | grep -qix "pause"'
+# The flow below starts at :checks with these variables as the top of the file leaves them, so
+# the top is checked here: NOPAUSE and ELEVATEDRUN start empty (a value left in the environment
+# would make every run wait, or none) and only their own lines set them; PSEXE is set before
+# :checks, so that the end can run the double-click test on every path.
+chk 'launcher: NOPAUSE and ELEVATEDRUN start empty, and only their own lines set them' 'printf "%s\n" "$CODE" | grep -qxF "set \"NOPAUSE=\"" && printf "%s\n" "$CODE" | grep -qxF "set \"ELEVATEDRUN=\"" && [ "$(printf "%s\n" "$CODE" | grep -ciE "set \"?NOPAUSE=[^\"]")" = 2 ] && [ "$(printf "%s\n" "$CODE" | grep -ciE "set \"?ELEVATEDRUN=[^\"]")" = 1 ] && printf "%s\n" "$CODE" | grep -qxF "if /i \"%~1\"==\"/elevated\" set \"ELEVATEDRUN=1\""'
+chk 'launcher: HASARGS and RAN start empty and RC at 1, before the arguments are read' 'printf "%s\n" "$CODE" | grep -qxF "set \"HASARGS=\"" && printf "%s\n" "$CODE" | grep -qxF "set \"RAN=\"" && printf "%s\n" "$CODE" | grep -qxF "set \"RC=1\"" && [ "$(printf "%s\n" "$CODE" | grep -n -m1 -xF "set \"RC=1\"" | cut -d: -f1)" -lt "$(printf "%s\n" "$CODE" | grep -n -m1 -x ":scanargs" | cut -d: -f1)" ]'
+chk 'launcher: PSEXE set before :checks, and only there' '[ "$(printf "%s\n" "$CODE" | grep -c "set \"PSEXE=")" = 2 ] && [ "$(printf "%s\n" "$CODE" | grep -n "set \"PSEXE=" | tail -1 | cut -d: -f1)" -lt "$(printf "%s\n" "$CODE" | grep -n -m1 -x ":checks" | cut -d: -f1)" ]'
 chk 'launcher: its own path in PS7_SELF, set once, before both PowerShell lines' '[ "$(printf "%s\n" "$CODE" | grep -cF "PS7_SELF=")" = 1 ] && [ "$(printf "%s\n" "$CODE" | grep -n -m1 -xF "set \"PS7_SELF=%~f0\"" | cut -d: -f1)" -lt "$(printf "%s\n" "$CODE" | grep -n -m1 -F -- "-Command \"" | cut -d: -f1)" ]'
-# 1.0.3, review FP-15: the window that asked for elevation waits for the elevated one and passes
-# its exit code back; 1223 alone (no elevated window started) leads to the refusal.
+chk 'launcher: the success wait says how long it waits, and how to end it' 'printf "%s\n" "$CODE" | sed -n "/^:linger$/,\$p" | tr "\n" " " | grep -qF "echo [INFO] Finished. This window closes in 60 seconds, or at once when you echo        press a key."'
+# The elevation, line by line (review FP-15): the PowerShell line, its exit code kept, 1223 alone
+# (no elevated window it could wait for) to the error, any other code passed back at once.
 ELEV=$(printf '%s\n' "$CODE" | sed -n '/^fltmc /,/^goto :done$/p')
 ESEQ=$(printf '%s\n' "$ELEV" | python3 -I -c "
 import sys
@@ -593,8 +805,11 @@ for g, w in zip(got, want):
     if w.startswith('PS:'): ok = ok and g.startswith(pre) and g.endswith('\"') and w[3:] in g
     else: ok = ok and g == w
 print('ok' if ok else 'differs: ' + ' | '.join(got))")
-chk 'launcher: elevation, line by line: the PowerShell line, its exit code kept, 1223 to the refusal, any other code passed back at once (no second wait)' '[ "$ESEQ" = ok ]'
-chk 'launcher: the refusal still says so, waits for a key and returns 1' 'printf "%s\n" "$ELEV" | grep -q "^echo \[ERROR\] No administrator rights" && printf "%s\n" "$ELEV" | grep -qxF "set \"RC=1\""'
+chk 'launcher: elevation, line by line: the PowerShell line, its exit code kept, 1223 to the error, any other code passed back at once (no second wait)' '[ "$ESEQ" = ok ]'
+# review PS7-2: 1223 comes from any error of Start-Process, a refusal or a start without a handle
+# (which Start-Process -PassThru and -Wait report as an error too), so the message names both and
+# does not say the rights were refused
+chk 'launcher: no elevated window to wait for: says so in words that hold for a refusal and for a start without a handle, then returns 1' 'printf "%s\n" "$ELEV" | tr "\n" " " | grep -qF "echo [ERROR] Windows did not start the elevated window, or gave this window no echo         way to wait for it (the reason is above). Right-click echo         Install-PowerShell7.cmd and choose Run as administrator, or run it echo         from an elevated cmd.exe." && printf "%s\n" "$ELEV" | grep -qxF "set \"RC=1\"" && ! printf "%s\n" "$CODE" | grep -qF "No administrator rights"'
 # The two PowerShell lines, as powershell.exe receives them: the text between -Command " and
 # the closing quote (cmd.exe changes nothing in them: no percent sign, no quote).
 python3 -I - "$CMD" "$T/ps-elevate.ps1" "$T/ps-ownwindow.ps1" <<'PYX'
@@ -622,6 +837,9 @@ P51=$(PS_A="$T/ps-elevate.ps1" PS_B="$T/ps-ownwindow.ps1" pwsh -NoLogo -NoProfil
     $n += @($a.FindAll({ param($x) $x.GetType().Name -in "TernaryExpressionAst","PipelineChainAst" -or ($x -is [System.Management.Automation.Language.BinaryExpressionAst] -and "$($x.Operator)" -eq "QuestionQuestion") -or (($x -is [System.Management.Automation.Language.MemberExpressionAst] -or $x -is [System.Management.Automation.Language.IndexExpressionAst]) -and $x.NullConditional) }, $true)).Count }
   "parse errors $bad, PowerShell 7-only constructs $n"')
 chk 'launcher: the PowerShell lines parse, and use nothing Windows PowerShell 5.1 lacks' '[ "$P51" = "parse errors 0, PowerShell 7-only constructs 0" ]'
+# review PS7-2: Start-Process -PassThru and -Wait never return nothing (a start without a handle
+# is an error), so the line has no branch for that, and nothing says "without a handle"
+chk 'elevation: no branch for a missing process object, which Start-Process never returns (review PS7-2)' '! grep -qE "[-]not [$]e[^.A-Za-z]" "$T/ps-elevate.ps1" && ! grep -qi "without a handle" "$T/ps-elevate.ps1"'
 # psrun <line> KEY=VALUE...  ->  PRC (the whole exit code), PREC (what the stand-ins were asked), POUT
 psrun() {
   local sn="$1"; shift
@@ -641,7 +859,7 @@ chk 'elevation: the line calls no method of the process object (Constrained Lang
 psrun "$T/ps-elevate.ps1" PS7_SELF="$SELF" SIM_ELEVATE=cancel
 [ "$PRC" = 1223 ] && printf '%s' "$POUT" | grep -qF '[ERROR] This command cannot be run due to the error: The operation was canceled by the user.' && ok "elevation: the prompt declined: the reason shown, 1223 (no elevated window)" || { bad "elevation declined: got '$PRC'"; printf '%s\n' "$POUT" | sed 's/^/    /'; }
 psrun "$T/ps-elevate.ps1" PS7_SELF="$SELF" SIM_ELEVATE=nohandle
-[ "$PRC" = 1 ] && printf '%s' "$POUT" | grep -qF '[WARN] Windows started the elevated window without a handle to it, so this window cannot wait for it.' && ok "elevation: no handle to the elevated window: said so, 1 (not 0, not 1223)" || { bad "elevation without a handle: got '$PRC'"; printf '%s\n' "$POUT" | sed 's/^/    /'; }
+[ "$PRC" = 1223 ] && printf '%s' "$POUT" | grep -qF '[ERROR] This command cannot be run completely because the system cannot find all the information required.' && ! printf '%s' "$POUT" | grep -qi 'handle' && ok "elevation: started without a handle (Start-Process stops with an error, as the real one does): its message shown, 1223, as for a refusal" || { bad "elevation without a handle: got '$PRC'"; printf '%s\n' "$POUT" | sed 's/^/    /'; }
 for s in nocode codethrows; do
   psrun "$T/ps-elevate.ps1" PS7_SELF="$SELF" SIM_ELEVATE="$s"
   [ "$PRC" = 1 ] && printf '%s' "$POUT" | grep -qF '[WARN] The exit code of the elevated window could not be read.' && ok "elevation: the exit code cannot be read ($s): said so, 1 (a missing code is not taken for 0)" || { bad "elevation $s: got '$PRC'"; printf '%s\n' "$POUT" | sed 's/^/    /'; }
@@ -675,7 +893,23 @@ own 1 'the parent ID now belongs to a newer explorer.exe (the real parent has en
 own 1 'the parent is gone: not its own' SIM_PARENT=
 own 1 'the process table cannot be read: not its own' SIM_CIM=throw
 own 1 'no path of its own to compare: not its own' PS7_SELF=
-printf '%s\n' "$PREC" > /dev/null
+# What happens after the arguments are read, for each way to start it (cmd_flow.py; see there).
+FLOW=$(python3 -I "$T/cmd_flow.py" "$CMD" 2>&1); frc=$?
+printf '%s\n' "$FLOW"
+np=$(printf '%s\n' "$FLOW" | grep -c '^PASS '); nf=$(printf '%s\n' "$FLOW" | grep -c '^FAIL ')
+pass=$((pass + np)); fail=$((fail + nf))
+[ "$frc" = 0 ] && [ "$np" -ge 17 ] || { [ "$nf" -gt 0 ] || bad "launcher flow: the simulation did not finish (exit $frc, $np cases)"; }
+# The words (review PS7-1): a console or script that starts it without arguments and without
+# administrator rights is not let go at once; it waits until the elevated window closes. And the
+# waits after a failure or a restart code follow the same rule as the one after a success.
+HDR=$(printf '%s\n' "$TXT" | sed -n '2,/^REM ====/p' | sed 's/^REM *//' | tr '\n' ' ' | tr -s ' ')
+chk 'launcher header: a console or script without rights waits for the elevated window, which waits up to 60 seconds after a success; no "ends at once after 0"' 'printf "%s" "$HDR" | grep -qF "Without arguments, in a window without administrator rights (double- clicked, typed in a console, or started by a script), it asks Windows for them: the work runs in a new, elevated window, and the window or script that started it waits until that one closes, then passes its exit code back. So a console or a script is held up until then: up to 60 seconds after a success, or until a key is pressed in the elevated window after a failure or a restart code" && ! printf "%s" "$HDR" | grep -qiF "ends at once after 0"'
+chk 'launcher header: every wait only in a window of its own, never anywhere else' 'printf "%s" "$HDR" | grep -qF "When it waits: only in a window of its own, that is the elevated window it opened, or one that Explorer opened to run this file without arguments" && printf "%s" "$HDR" | grep -qF "and waits for a key after 3010 or 1641 (installed, a restart is needed) and after a failure" && printf "%s" "$HDR" | grep -qF "It never waits anywhere else: typed in a console, from a script or PowerShell, in a scheduled task or by Group Policy, with arguments, as SYSTEM, or with -NoPause"'
+HLP=$(NO_COLOR=1 pwsh -NoLogo -NoProfile -File "$PS1" -Help 2>&1)
+hw=$(printf '%s\n' "$HLP" | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')
+HLP=$(printf '%s' "$HLP" | tr '\n' ' ' | tr -s ' ')
+chk 'script -Help (STARTING IT): the window or script that started the launcher waits until the elevated window closes; every wait only in a window of its own' '[ "$hw" -le 78 ] && printf "%s" "$HLP" | grep -qF "the window or script that started the launcher waits until that window closes, then passes its exit code back" && printf "%s" "$HLP" | grep -qF "The launcher waits only in a window of its own: the elevated window it opened, or one that Explorer opened to run it without arguments" && printf "%s" "$HLP" | grep -qF "after 3010 or 1641 (installed, a restart is needed) it says to restart Windows and waits for a key" && printf "%s" "$HLP" | grep -qF "It never waits anywhere else: typed in a console, from a script or PowerShell, in a scheduled task or by Group Policy, with arguments, as SYSTEM, or with -NoPause" && printf "%s" "$HLP" | grep -qF "So a console or a script that starts it without arguments and without administrator rights is held up until the elevated window closes: up to 60 seconds after a success"'
+chk 'script -Help: nothing says it ends at once after 0 in a console, or that a restart code waits whenever it was started without arguments' '! printf "%s" "$HLP" | grep -qiF "ends at once after 0" && ! printf "%s" "$HLP" | grep -qF "waits for a key when it was started without arguments" && ! printf "%s" "$HLP" | grep -qF "do not wait for a key after a failure or a restart code"'
 echo "launcher: $pass passed, $fail failed"
 [ "$fail" = 0 ]
 PS7_LAUNCHER

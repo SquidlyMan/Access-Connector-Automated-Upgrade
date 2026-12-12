@@ -232,7 +232,7 @@ Check 'Match block with PasswordAuthentication yes reported as on' ($ln -and ((G
 Check 'no Match block at all: kept on' (-not (Run-Config $base) -and $script:R.PasswordSignIn -match 'no Match Group administrators block') $script:R.PasswordSignIn
 
 # ---- F3 firewall left alone without -AllowFrom; limited before enabled with it
-$global:Profiles = @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; AllowLocalFirewallRules = 'NotConfigured' })
+$global:Profiles = @('Domain','Private','Public' | ForEach-Object { [pscustomobject]@{ Name = $_; Enabled = 'True'; AllowLocalFirewallRules = 'NotConfigured' } })
 $global:GpoIgnoresLocal = $false
 Reset-Run; $script:Specs = @()
 $global:FW = @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP' -Enabled 'False' -Active $false); 'SSH-Jump' = (New-FwRule 'SSH-Jump' -RA @('192.0.2.10')) }
@@ -311,7 +311,7 @@ Set-SshFirewallScope *> $null
 Check 'with -AllowFrom: one problem, the limit is not in force' ($script:Problems.Count -eq 1 -and $script:Problems[0] -match 'limit to 10.0.0.0/24 is not in force. Set it in that policy') ($script:Problems -join '|')
 Check 'Group Policy ignoring local rules: the profiles read as on, local rules ignored (1.0.5)' ($script:R.FirewallProfiles -eq 'Domain:on-local-rules-ignored,Private:on-local-rules-ignored,Public:on-local-rules-ignored') $script:R.FirewallProfiles
 $global:GpoIgnoresLocal = $false
-$global:Profiles = @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; AllowLocalFirewallRules = 'NotConfigured' })
+$global:Profiles = @('Domain','Private','Public' | ForEach-Object { [pscustomobject]@{ Name = $_; Enabled = 'True'; AllowLocalFirewallRules = 'NotConfigured' } })
 
 # ---- F9 other rules of any protocol and port
 function Run-Other { param($Other)
@@ -346,7 +346,7 @@ Check 'other rules unreadable: warning, no problem' ($script:Problems.Count -eq 
 # of its own, then writes the audit line as Complete-Run does.
 function New-Profile { param([string]$Name, [string]$Enabled, [string]$Local = 'NotConfigured') [pscustomobject]@{ Name = $Name; Enabled = $Enabled; AllowLocalFirewallRules = $Local } }
 function Use-TestLogs {
-    $d = Join-Path $work ('logs-' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $d
+    $d = Join-Path $work ('logs-' + [guid]::NewGuid().ToString('N')); $null = [System.IO.Directory]::CreateDirectory($d)
     $script:AuditPath = Join-Path $d 'audit.log'; $script:ErrorPath = Join-Path $d 'errors.log'
     $script:AuditDefault = $false; $script:ErrorDefault = $false; $script:AuditWritten = $false }
 function Read-TestLogs { param([string]$Outcome = 'SUCCESS')
@@ -380,7 +380,7 @@ $offRow = 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP); NOT in force: Window
 $offWarn = 'Windows Firewall is off for every profile (Domain, Private and Public), so it does not limit TCP 22 on any network, and the limit to 10.0.0.0/24 is not in force. This script does not turn the firewall on.'
 # every profile off, -AllowFrom: the rule is limited as asked, nothing claims it is in force
 $c = Invoke-FirewallCase $off3 @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
-Check 'firewall off (every profile), -AllowFrom: the rule limited, no "In force" line, the row says NOT in force' (($global:FwLog -join '; ') -eq 'SCOPED OpenSSH-Server-In-TCP 10.0.0.0/24' -and $c.Out -notmatch '\[INFO \] In force' -and $c.Out -match 'NOT in force: Windows Firewall is off for every profile \(Domain, Private and Public\), so no rule limits TCP 22\.' -and $script:R.Firewall -eq $offRow) ($c.Out + ' | ' + $script:R.Firewall)
+Check 'firewall off (every profile), -AllowFrom: the rule limited, no "In force" line, the row says NOT in force' (($global:FwLog -join '; ') -eq 'SCOPED OpenSSH-Server-In-TCP 10.0.0.0/24' -and $c.Out -cnotmatch 'In force:' -and $c.Out -match 'NOT in force: Windows Firewall is off for every profile \(Domain, Private and Public\), so no rule limits TCP 22\.' -and $script:R.Firewall -eq $offRow) ($c.Out + ' | ' + $script:R.Firewall)
 Check 'firewall off (every profile), -AllowFrom: one warning that the limit is not in force, no problem (the run can end SUCCESS)' ($script:Problems.Count -eq 0 -and $script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq $offWarn) (($script:Problems -join '|') + ' | ' + ($script:Warnings -join '|'))
 $al = $c.Audit
 Check 'firewall off (every profile), -AllowFrom: the audit line has the profiles, the row, and the warning counted and in full' ($c.AuditLines -eq 1 -and (Get-AuditField $al 'outcome') -eq 'SUCCESS' -and (Get-AuditField $al 'firewallProfiles') -eq 'Domain:off,Private:off,Public:off' -and (Get-AuditField $al 'firewall') -eq $offRow -and (Get-AuditField $al 'warnings') -eq '1' -and (Get-AuditField $al 'warn') -eq $offWarn -and (Get-AuditField $al 'allowFrom') -eq '10.0.0.0/24') $al
@@ -388,7 +388,7 @@ Check 'firewall off (every profile), -AllowFrom: the error log has the warning a
 Check 'the audit line: the new fields come after the 1.0.4 ones (durationSec before firewallProfiles, warnings, warn)' ($al.IndexOf(' durationSec=') -gt 0 -and $al.IndexOf(' firewallProfiles=') -gt $al.IndexOf(' durationSec=') -and $al.IndexOf(' firewall=') -gt $al.IndexOf(' firewallProfiles=') -and $al.IndexOf(' warnings=') -gt $al.IndexOf(' firewall=') -and $al.IndexOf(' warn=') -gt $al.IndexOf(' warnings=')) $al
 # every profile off, no -AllowFrom: said, not warned; still no "In force" claim
 $c = Invoke-FirewallCase $off3 @() @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
-Check 'firewall off (every profile), no -AllowFrom: no "In force" line, the row says NOT in force, the state said, no warning' ($global:FwLog.Count -eq 0 -and $c.Out -notmatch '\[INFO \] In force' -and $c.Out -match 'Windows Firewall is off for every profile \(Domain, Private and Public\), so it does not limit TCP 22 on any network\.' -and $script:R.Firewall -eq 'TCP 22 from any address (OpenSSH-Server-In-TCP); NOT in force: Windows Firewall is off for every profile (Domain, Private and Public)' -and $script:Warnings.Count -eq 0 -and $script:Problems.Count -eq 0) ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
+Check 'firewall off (every profile), no -AllowFrom: no "In force" line, the row says NOT in force, the state said, no warning' ($global:FwLog.Count -eq 0 -and $c.Out -cnotmatch 'In force:' -and $c.Out -match 'Windows Firewall is off for every profile \(Domain, Private and Public\), so it does not limit TCP 22 on any network\.' -and $script:R.Firewall -eq 'TCP 22 from any address (OpenSSH-Server-In-TCP); NOT in force: Windows Firewall is off for every profile (Domain, Private and Public)' -and $script:Warnings.Count -eq 0 -and $script:Problems.Count -eq 0) ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
 Check 'firewall off (every profile), no -AllowFrom: the audit line has the state and warnings=0 (no warn field); no error log' ((Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:off,Private:off,Public:off' -and (Get-AuditField $c.Audit 'firewall') -eq $script:R.Firewall -and (Get-AuditField $c.Audit 'warnings') -eq '0' -and $null -eq (Get-AuditField $c.Audit 'warn') -and $c.Errors.Count -eq 0) ($c.Audit + ' || ' + ($c.Errors -join ' | '))
 # every profile off, no -AllowFrom, no rule lets TCP 22 in: nothing blocks it, so no "most likely blocked"
 $c = Invoke-FirewallCase $off3 @() @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP' -Enabled 'False' -Active $false) }
@@ -396,17 +396,35 @@ Check 'firewall off (every profile), no -AllowFrom, no rule lets TCP 22 in: no "
 # one profile off, -AllowFrom: in force where the firewall is on, not on that profile
 $c = Invoke-FirewallCase $publicOff @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
 $pubWarn = 'Windows Firewall is off for the Public profile, so it does not limit TCP 22 on networks of that type, and the limit to 10.0.0.0/24 is not in force on them. This script does not turn the firewall on.'
-Check 'Public profile off, -AllowFrom: in force where the firewall is on, NOT in force on Public, one warning, no problem' ($c.Out -match 'In force where Windows Firewall is on: TCP 22 from 10\.0\.0\.0/24 \(OpenSSH-Server-In-TCP\)\. NOT in force on the Public profile, where it is off\.' -and $c.Out -notmatch '\[INFO \] In force:' -and $script:R.Firewall -eq 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP); NOT in force on the Public profile, where Windows Firewall is off' -and $script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq $pubWarn -and $script:Problems.Count -eq 0 -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:on,Private:on,Public:off') ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
+Check 'Public profile off, -AllowFrom: in force where the firewall is on, NOT in force on Public, one warning, no problem' ($c.Out -match 'In force where Windows Firewall is on: TCP 22 from 10\.0\.0\.0/24 \(OpenSSH-Server-In-TCP\)\. NOT in force on the Public profile, where it is off\.' -and $c.Out -cnotmatch 'In force:' -and $script:R.Firewall -eq 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP); NOT in force on the Public profile, where Windows Firewall is off' -and $script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq $pubWarn -and $script:Problems.Count -eq 0 -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:on,Private:on,Public:off') ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
 # two profiles off, no -AllowFrom, no rule: blocked only where the firewall is on
 $c = Invoke-FirewallCase $twoOff @() @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP' -Enabled 'False' -Active $false) }
 Check 'Private and Public off, no -AllowFrom, no rule lets TCP 22 in: "most likely blocked" only where the firewall is on' ($script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq 'No enabled inbound firewall rule lets TCP 22 in, so SSH connections are most likely blocked wherever Windows Firewall is on (it is off for the Private and Public profiles). Give -AllowFrom with the networks that may connect, or enable rule OpenSSH-Server-In-TCP.' -and $script:R.Firewall -eq 'no enabled rule lets TCP 22 in; Windows Firewall is off for the Private and Public profiles, so it blocks nothing there' -and $c.Out -match 'Windows Firewall is off for the Private and Public profiles, so it does not limit TCP 22 on networks of those types\.') (($script:Warnings -join '|') + ' | ' + $script:R.Firewall)
 # no profile readable: nothing claimed either way; without -AllowFrom the 1.0.4 warning stays
 $c = Invoke-FirewallCase @() @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
-Check 'firewall profiles unreadable, -AllowFrom: a warning that whether the limit is in force is not known, no "In force" line, no problem' ($script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq 'Whether Windows Firewall is on could not be read for every profile, so whether the limit to 10.0.0.0/24 is in force is not known.' -and $c.Out -notmatch '\[INFO \] In force' -and $script:R.Firewall -eq 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP); whether Windows Firewall is on could not be read for every profile, so whether this is in force is not known' -and $script:Problems.Count -eq 0 -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'unreadable') ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
+Check 'firewall profiles unreadable, -AllowFrom: a warning that whether the limit is in force is not known, no "In force" line, no problem' ($script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq 'Whether Windows Firewall is on could not be read for every profile, so whether the limit to 10.0.0.0/24 is in force is not known.' -and $c.Out -cnotmatch 'In force:' -and $script:R.Firewall -eq 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP); whether Windows Firewall is on could not be read for every profile, so whether this is in force is not known' -and $script:Problems.Count -eq 0 -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'unreadable') ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
 $c = Invoke-FirewallCase @() @() @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP' -Enabled 'False' -Active $false) }
 Check 'firewall profiles unreadable, no -AllowFrom, no rule lets TCP 22 in: the 1.0.4 "most likely blocked" warning stays' ($script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq 'No enabled inbound firewall rule lets TCP 22 in, so SSH connections are most likely blocked. Give -AllowFrom with the networks that may connect, or enable rule OpenSSH-Server-In-TCP.') ($script:Warnings -join '|')
 $c = Invoke-FirewallCase @((New-Profile 'Domain' 'True'), (New-Profile 'Private' 'NotConfigured'), (New-Profile 'Public' 'False')) @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
-Check 'a profile in a state other than on or off: counted as not read, its state named, no "In force" line' ($script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq 'Whether Windows Firewall is on could not be read for every profile (Domain:on,Private:unknown,Public:off), so whether the limit to 10.0.0.0/24 is in force is not known.' -and $c.Out -notmatch '\[INFO \] In force' -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:on,Private:unknown,Public:off') ($c.Out + ' | ' + ($script:Warnings -join '|'))
+Check 'a profile in a state other than on or off: counted as not read, its state named, no "In force" line' ($script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq 'Whether Windows Firewall is on could not be read for every profile (Domain:on,Private:unknown,Public:off), so whether the limit to 10.0.0.0/24 is in force is not known.' -and $c.Out -cnotmatch 'In force:' -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:on,Private:unknown,Public:off') ($c.Out + ' | ' + ($script:Warnings -join '|'))
+# review FW-1 (a): the profiles count as read only when Domain, Private and Public each came back
+# on or off. With only some of them back, all off, the run said "off for every profile (Domain and
+# Private)" and "on any network".
+$c = Invoke-FirewallCase @((New-Profile 'Domain' 'False'), (New-Profile 'Private' 'False')) @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
+Check 'two profiles back, both off (Public missing): not "off for every profile"; Public unknown, so whether the limit is in force is not known' ($script:Warnings.Count -eq 1 -and $script:Warnings[0] -eq 'Whether Windows Firewall is on could not be read for every profile (Domain:off,Private:off,Public:unknown), so whether the limit to 10.0.0.0/24 is in force is not known.' -and $c.Out -notmatch 'off for every profile' -and $c.Out -cnotmatch 'In force:' -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:off,Private:off,Public:unknown' -and $script:R.Firewall -eq 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP); whether Windows Firewall is on could not be read for every profile, so whether this is in force is not known') ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
+$c = Invoke-FirewallCase @((New-Profile 'Domain' 'False')) @() @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP' -Enabled 'False' -Active $false) }
+Check 'one profile back, off, no -AllowFrom, no rule: not "blocks nothing" as if every profile were off; "most likely blocked" wherever the firewall is on' ($c.Out -notmatch 'off for every profile' -and $c.Out -notmatch 'blocks nothing' -and $script:Warnings.Count -eq 1 -and $script:Warnings[0] -match 'most likely blocked wherever Windows Firewall is on \(it is off for the Domain profile\)' -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:off,Private:unknown,Public:unknown' -and $script:R.Firewall -eq 'no enabled rule lets TCP 22 in; whether Windows Firewall is on could not be read for every profile') ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
+$c = Invoke-FirewallCase @((New-Profile 'Domain' 'True'), (New-Profile 'Private' 'True')) @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
+Check 'Domain and Private on, Public missing: no "In force:" claim, the rules said to be in the enforced policy' ($c.Out -cnotmatch 'In force:' -and $c.Out -match 'In the policy Windows enforces: TCP 22 from 10\.0\.0\.0/24 \(OpenSSH-Server-In-TCP\)\.' -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:on,Private:on,Public:unknown') ($c.Out)
+# review FW-1 (c): where Group Policy ignores local rules, a local rule is not in force although
+# the firewall is on there; "In force where Windows Firewall is on" counted such a profile as on.
+$global:GpoIgnoresLocal = $false
+$c = Invoke-FirewallCase @((New-Profile 'Domain' 'True' 'False'), (New-Profile 'Private' 'False'), (New-Profile 'Public' 'False')) @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
+Check 'Group Policy ignores local rules on Domain, Private and Public off, the local rule still in the enforced policy: the line and the row leave Domain out for local rules' ($c.Out -match 'In force where Windows Firewall is on: TCP 22 from 10\.0\.0\.0/24 \(OpenSSH-Server-In-TCP\)\. NOT in force on the Private and Public profiles, where it is off\. Local rules, such as OpenSSH-Server-In-TCP, are not in force on the Domain profile, where Group Policy ignores them\.' -and $script:R.Firewall -eq 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP); NOT in force on the Private and Public profiles, where Windows Firewall is off; local rules not in force on the Domain profile, where Group Policy ignores them' -and (Get-AuditField $c.Audit 'firewall') -eq $script:R.Firewall -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:on-local-rules-ignored,Private:off,Public:off' -and $script:Problems.Count -eq 0) ($c.Out + ' | ' + $script:R.Firewall + ' | ' + ($script:Problems -join '|'))
+$c = Invoke-FirewallCase @((New-Profile 'Domain' 'True' 'False'), (New-Profile 'Private' 'True'), (New-Profile 'Public' 'True')) @() @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
+Check 'Group Policy ignores local rules on Domain, Private and Public on: "In force", with local rules left out on Domain, in the line and the row' ($c.Out -match '\[INFO \] In force: TCP 22 from any address \(OpenSSH-Server-In-TCP\)\. Local rules, such as OpenSSH-Server-In-TCP, are not in force on the Domain profile, where Group Policy ignores them\.' -and $script:R.Firewall -eq 'TCP 22 from any address (OpenSSH-Server-In-TCP); local rules not in force on the Domain profile, where Group Policy ignores them') ($c.Out + ' | ' + $script:R.Firewall)
+$c = Invoke-FirewallCase @((New-Profile 'Domain' 'True' 'False'), (New-Profile 'Private' 'True'), (New-Profile 'Public' 'True')) @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') } -WhatIf
+Check 'Group Policy ignores local rules on Domain, -WhatIf: the would-be row says the local rule is not in force there' ($script:R.Firewall -eq 'would be TCP 22 from 10.0.0.0/24; local rules not in force on the Domain profile, where Group Policy ignores them') $script:R.Firewall
 # the firewall on for every profile: as in 1.0.4, plus the state in the audit line
 $c = Invoke-FirewallCase $on3 @('10.0.0.0/24') @{ 'OpenSSH-Server-In-TCP' = (New-FwRule 'OpenSSH-Server-In-TCP') }
 Check 'firewall on (every profile), -AllowFrom: unchanged: "In force:" line, the row as in 1.0.4, no warning, no error log' ($c.Out -match '\[INFO \] In force: TCP 22 from 10\.0\.0\.0/24 \(OpenSSH-Server-In-TCP\)\.' -and $script:R.Firewall -eq 'TCP 22 from 10.0.0.0/24 (OpenSSH-Server-In-TCP)' -and $script:Warnings.Count -eq 0 -and $script:Problems.Count -eq 0 -and $c.Errors.Count -eq 0) ($c.Out + ' | ' + $script:R.Firewall)
@@ -419,7 +437,7 @@ Check 'firewall off (every profile), -AllowFrom -WhatIf: nothing changed, the wo
 $c = Invoke-FirewallCase $off3 @('10.0.0.0/24') @{} -WhatIf -Pending
 Check 'firewall off (every profile), install pending (-WhatIf), -AllowFrom: the would-be row says NOT in force, the warning given' ($global:FwLog.Count -eq 0 -and $script:R.Firewall -eq 'would be TCP 22 from 10.0.0.0/24; NOT in force: Windows Firewall is off for every profile (Domain, Private and Public)' -and $script:Warnings.Count -eq 1 -and (Get-AuditField $c.Audit 'firewallProfiles') -eq 'Domain:off,Private:off,Public:off') ($script:R.Firewall + ' | ' + ($script:Warnings -join '|'))
 Check 'the result object of a remote run carries FirewallProfiles' ((New-Object psobject -Property $script:R).PSObject.Properties.Name -contains 'FirewallProfiles')
-$global:Profiles = @((New-Profile 'Domain' 'True'))
+$global:Profiles = $on3
 # Warnings in the logs: each once, with the step the main block is in; key text never written.
 # The script takes no password, so there is none to mask; keys are what it must never log in
 # full: a public key's data and private key text are replaced, a SHA256 fingerprint is kept.
@@ -445,10 +463,93 @@ Check 'logs: key data replaced by a mark, private key text replaced whole, in bo
 Check 'logs: a SHA256 fingerprint and "a PRIVATE key" in a message are kept' ($logged.Contains($fp) -and (Get-AuditField $l.Audit 'detail') -match '-AllowFrom holds a PRIVATE key\. Nothing of it was shown or logged\.') $l.Audit
 Check 'logs: the screen and the summary keep the warnings as given (only the log files are masked)' ($script:Warnings[0] -eq ('A made-up warning that names a key in full: ' + $k1)) ''
 Check 'Protect-LogText: nothing to change in an ordinary line, an empty line stays empty' ((Protect-LogText 'Rule OpenSSH-Server-In-TCP: TCP 22 now only from 10.0.0.0/24.') -eq 'Rule OpenSSH-Server-In-TCP: TCP 22 now only from 10.0.0.0/24.' -and (Protect-LogText '') -eq '') ''
+# Review LOG-1 and TEST-1: every logged value stays on one line. A Windows message ends with a line
+# break (a NUL can follow it), and a firewall rule's display name, read from the policy in force,
+# is not this script's to choose. As first built, 1.0.5 folded white space in detail= and warn=
+# but not in firewall=, and no control character anywhere: a line break in a rule's display name
+# split the audit entry in two, and a lone CR or a NUL stayed in an [ERROR] line. Each case writes
+# the logs as the run does and reads the files back, line by line.
+$brk = "first line`r`nsecond`tline  with`0a NUL`rand a lone CR`n"
+$folded = 'first line second line with a NUL and a lone CR'
+Check 'Format-LogText: line breaks and control characters become single spaces, " | " between lines when asked, empty lines left out, key text still masked' ((Format-LogText "a`r`n`r`nb`tc`0d`r") -ceq 'a b c d' -and (Format-LogText "a`r`n`r`nb`tc`0d`r" ' | ') -ceq 'a | b c d' -and (Format-LogText ('x ' + $k1Blob)) -ceq 'x [key data, not logged]' -and (Format-LogText '') -eq '' -and (Format-LogText "`r`n`t") -eq '') ''
+Reset-Run; Use-TestLogs; $script:stage = 'firewall'
+& { Add-Warning ('A made-up warning: ' + $brk) } *> $null
+$l = Read-TestLogs 'SUCCESS'
+Remove-Variable -Name stage -Scope Script
+Check 'logs: a warning with line breaks, a tab, a NUL and a lone CR: one audit line, warn= folded to single spaces' ($l.AuditLines -eq 1 -and (Get-AuditField $l.Audit 'warn') -ceq ('A made-up warning: ' + $folded) -and (Get-AuditField $l.Audit 'warnings') -eq '1') $l.Audit
+Check 'logs: the same warning: one [WARN] line in the error log, folded the same way' ($l.Errors.Count -eq 1 -and $l.Errors[0] -cmatch ('^\S+ \[WARN\] \[firewall\] ' + [regex]::Escape('A made-up warning: ' + $folded) + '$')) ($l.Errors -join ' || ')
+Reset-Run; Use-TestLogs
+& { Add-Problem ('A made-up problem: ' + $brk) 'keys' } *> $null
+$l = Read-TestLogs 'FAILED'
+Check 'logs: a problem with line breaks: one [ERROR] line, its lines joined with " | " and the rest folded; one audit line, detail= folded' ($l.Errors.Count -eq 1 -and $l.Errors[0] -cmatch ('^\S+ \[ERROR\] \[keys\] ' + [regex]::Escape('A made-up problem: first line | second line with a NUL | and a lone CR') + '$') -and $l.AuditLines -eq 1 -and (Get-AuditField $l.Audit 'detail') -ceq ('A made-up problem: ' + $folded)) ($l.Audit + ' || ' + ($l.Errors -join ' | '))
+# a rule's display name with a line break, what looks like another audit entry, a tab and key data
+$k3Blob = ($k3 -split ' ')[1]
+$odd = New-FwRule 'Custom-SSH' -RA @('192.0.2.10')
+$odd.DisplayName = "SSH jump`r`n2026-12-12T00:00:00 user=x outcome=SUCCESS`t" + $k3Blob
+$c = Invoke-FirewallCase $on3 @() @{ 'Custom-SSH' = $odd }
+Check 'logs: a rule display name with a line break, a tab and key data: one audit line, firewall= folded and its key data replaced' ($c.AuditLines -eq 1 -and (Get-AuditField $c.Audit 'firewall') -ceq "TCP 22 from 192.0.2.10 ('SSH jump 2026-12-12T00:00:00 user=x outcome=SUCCESS [key data, not logged]')" -and -not $c.Audit.Contains($k3Blob.Substring(0, 40))) $c.Audit
+$odd.DisplayName = 'SSH ' + ($priv -join "`r`n")
+$c = Invoke-FirewallCase $on3 @() @{ 'Custom-SSH' = $odd }
+Check 'logs: private key text in a rule display name: firewall= replaced whole, on one line' ($c.AuditLines -eq 1 -and (Get-AuditField $c.Audit 'firewall') -ceq '[text that held a private key, not logged]' -and $c.Audit -cnotmatch 'PRIVATE KEY' -and -not $c.Audit.Contains($privBody[0].Substring(0, 40))) $c.Audit
+Reset-Run; Use-TestLogs; $script:R.PasswordSignIn = "off, but on for the accounts selected by Match User backup`rx (line 9)"
+$l = Read-TestLogs 'SUCCESS'
+$script:R.PasswordSignIn = ''
+Check 'logs: any other value with a line break (passwordSignIn, from an sshd_config Match line) stays on the line too' ($l.AuditLines -eq 1 -and (Get-AuditField $l.Audit 'passwordSignIn') -ceq 'off, but on for the accounts selected by Match User backup x (line 9)') $l.Audit
+# Review LOG-3: on a first install without -AllowFrom the install step warns that the rule it added
+# stays open, before C:\ProgramData\ssh is there. As first built, that warning's [WARN] line made
+# the folder through the default error log (Test-LogReady), so under -Confirm New-SshFolder found
+# it and neither asked nor said "Made ...". The line now waits for the folder and is written once:
+# after New-SshFolder made it (the main block), or, when that was declined, when the run ends
+# (Complete-Run, which may make it as for the audit line).
+$lateDir = Join-Path $work 'ProgramData-ssh-late'
+$keep = @{ Dir = $script:SshDir; Err = $script:ErrorPath; Def = $script:ErrorDefault; Admin = $script:IsAdmin }
+$global:Steps = New-Object System.Collections.Generic.List[string]
+function Invoke-FirstInstallWarning { param([string]$Answer)
+    Reset-Run; $script:SshDir = $lateDir; $script:ErrorDefault = $true; $script:IsAdmin = $true; $script:SshDirOpen = ''; $script:LogWarned = $false
+    $script:ErrorPath = Join-Path (Join-Path $lateDir 'logs') 'Install-OpenSSHServer-errors.log'
+    $script:HeldErrorLines.Clear(); $global:Steps.Clear()
+    if (Test-Path -LiteralPath $lateDir) { [System.IO.Directory]::Delete($lateDir, $true) }
+    return (& {
+        function Get-SshFolderProblem { return $null }
+        function Initialize-SshFolder { param([switch]$NoStop)
+            $by = ''; if ($NoStop) { $by = ' by the log' }
+            if (-not (Test-Path -LiteralPath $script:SshDir)) { $global:Steps.Add('folder made' + $by); $null = [System.IO.Directory]::CreateDirectory($script:SshDir) } }
+        function Confirm-Change { param($Target, $Action) $global:Steps.Add('asked: ' + $Action); return ($Answer -eq 'yes') }
+        function Read-ErrorLog { if (Test-Path -LiteralPath $script:ErrorPath) { @(Get-Content -LiteralPath $script:ErrorPath | Where-Object { $_ -notlike '#*' }) } else { @() } }
+        $stage = 'install'
+        Add-Warning 'No -AllowFrom: rule OpenSSH-Server-In-TCP, which the install added, lets TCP 22 in from any address, and stays so. Give -AllowFrom to limit TCP 22 before sshd first starts.' *> $null
+        $global:Steps.Add('after the warning: folder ' + (Test-Path -LiteralPath $script:SshDir) + ', held ' + $script:HeldErrorLines.Count)
+        $stage = 'folder'
+        $said = ((New-SshFolder 6>&1 | Out-String) -replace '\s+', ' ')
+        if ($said -match 'Made ') { $global:Steps.Add('said Made') }
+        Write-ErrorLogLines @() -Hold
+        $global:Steps.Add('after New-SshFolder: [WARN] lines ' + @(Read-ErrorLog).Count + ', held ' + $script:HeldErrorLines.Count)
+        Write-ErrorLogLines @() *> $null
+        $global:Steps.Add('when the run ends: [WARN] lines ' + @(Read-ErrorLog).Count + ', held ' + $script:HeldErrorLines.Count)
+        Read-ErrorLog }) }
+$asked = 'asked: Make it as sshd makes it, so that no other account can make it first'
+$el = @(Invoke-FirstInstallWarning 'yes')
+Check 'first install, -Confirm, yes: the early warning makes no folder; New-SshFolder asks, makes it and says so; the [WARN] line then written once' (($global:Steps -join ' / ') -eq ('after the warning: folder False, held 1 / ' + $asked + ' / folder made / said Made / after New-SshFolder: [WARN] lines 1, held 0 / when the run ends: [WARN] lines 1, held 0') -and $el.Count -eq 1 -and $el[0] -match '^\S+ \[WARN\] \[install\] No -AllowFrom: rule OpenSSH-Server-In-TCP, which the install added') (($global:Steps -join ' / ') + ' || ' + ($el -join ' | '))
+$el = @(Invoke-FirstInstallWarning 'no')
+Check 'first install, -Confirm, no: the folder is not made then, nor by the log; the [WARN] line waits and is written once when the run ends' (($global:Steps -join ' / ') -eq ('after the warning: folder False, held 1 / ' + $asked + ' / after New-SshFolder: [WARN] lines 0, held 1 / folder made by the log / when the run ends: [WARN] lines 1, held 0') -and $el.Count -eq 1 -and $el[0] -match '^\S+ \[WARN\] \[install\] No -AllowFrom') (($global:Steps -join ' / ') + ' || ' + ($el -join ' | '))
+# a named error log has nothing to wait for: its folder was made at the start
+Reset-Run; Use-TestLogs; $script:SshDir = $lateDir; $script:HeldErrorLines.Clear()
+if (Test-Path -LiteralPath $lateDir) { [System.IO.Directory]::Delete($lateDir, $true) }
+& { $stage = 'install'; Add-Warning 'A made-up warning before the folder is there.' } *> $null
+$named = @(Get-Content -LiteralPath $script:ErrorPath | Where-Object { $_ -notlike '#*' })
+Check 'a named error log (-ErrorLog): the [WARN] line written at once, nothing held, no folder made' ($named.Count -eq 1 -and $script:HeldErrorLines.Count -eq 0 -and -not (Test-Path -LiteralPath $lateDir)) ($named -join ' | ')
+$script:ErrorPath = $null; $script:AuditPath = $null; $script:AuditWritten = $false
+$script:SshDir = $keep.Dir; $script:ErrorPath = $keep.Err; $script:ErrorDefault = $keep.Def; $script:IsAdmin = $keep.Admin; $script:SshDirOpen = ''; $script:LogWarned = $false
+if (Test-Path -LiteralPath $lateDir) { [System.IO.Directory]::Delete($lateDir, $true) }
 # -Help says it (the help width is checked by tools/check_scripts.sh), and the version is the new one
 Check 'Install-OpenSSHServer.ps1 carries version 1.0.5' ($script:Version -eq '1.0.5') $script:Version
 $h = ((Show-Help 6>&1 | Out-String) -replace '\s+', ' ')
-Check 'help: Firewall off in NOTES, the new audit fields and [WARN] lines in LOGGING, FirewallProfiles and the exit code in OUTPUT' ($h -match 'Firewall off\. Where Windows Firewall is off for a profile, it filters nothing on networks of that type' -and $h -match 'The script does not turn the firewall on' -and $h -match 'firewallProfiles= \(each profile on or off\)' -and $h -match 'warnings= \(how many\) and warn=' -and $h -match 'one \[WARN\] line per warning' -and $h -match 'FirewallProfiles' -and $h -match 'A warning does not change the exit code') ''
+Check 'help: Firewall off in NOTES, the new audit fields and [WARN] lines in LOGGING, FirewallProfiles and the exit code in OUTPUT' ($h -match 'Firewall off\. Where Windows Firewall is off for a profile, it filters nothing on networks of that type' -and $h -match 'The script does not turn the firewall on' -and $h -match 'firewallProfiles= \(the state of each profile, as FirewallProfiles under OUTPUT\)' -and $h -match 'warnings= \(how many\) and warn=' -and $h -match 'one \[WARN\] line per warning' -and $h -match 'A warning does not change the exit code') ''
+# review FW-1 (d): FirewallProfiles holds more than on and off; LOG-1, LOG-3: one line per entry,
+# and a [WARN] line given before C:\ProgramData\ssh is there waits for it
+Check 'help: every value FirewallProfiles can hold is named (on, off, on-local-rules-ignored, unknown, unreadable)' ($h -match 'FirewallProfiles is the state of each profile: on, off, on-local-rules-ignored \(on, with Group Policy ignoring local rules there\) or unknown \(not read\), for example Domain:on,Private:off,Public:off; it is unreadable when no profile could be read\.' -and $h -notmatch 'each profile on or off') ''
+Check 'help: logged text stays on one line, and an early [WARN] line waits for C:\ProgramData\ssh rather than make it' ($h -match 'Line breaks, tabs and other control characters in what is logged become spaces, so each entry stays on its line\.' -and $h -match 'The \[WARN\] line of a warning given before C:\\ProgramData\\ssh is there waits until it is, or until the run ends, so that the log does not make that folder before the step that makes it') ''
+Check 'help: Group Policy ignoring local rules: the In force line and the row say so; the run fails only when the rule is not in the enforced policy' ($h -match 'its In force line and Firewall row say that local rules are not in force on that profile\. With -AllowFrom the run fails when the rule is then not in the policy Windows enforces' -and $h -notmatch 'With -AllowFrom the run then fails, because the limit is not in force') ''
 
 # ---- F8 default shell already PowerShell 7
 function Get-ItemProperty { param($Path, $Name, $ErrorAction) if ($global:RegShell) { [pscustomobject]@{ DefaultShell = $global:RegShell } } else { throw 'no value' } }
@@ -474,6 +575,15 @@ $global:FailReg = $false
 Reset-Run; $script:Shell = 'PowerShell7'; $global:RegShell = $null
 Set-SshDefaultShell *> $null
 Check 'PowerShell7: note kept once' (@($script:Warnings | Where-Object { $_ -eq $script:Pwsh7Note }).Count -eq 1)
+# review LOG-2: as a warning, the PowerShell 7 note also gets its [WARN] line (help: one [WARN]
+# line per warning); as first built, 1.0.5 counted it in warnings= and warn= but wrote no [WARN]
+# line for it. Given twice (the step run again), it is still one warning and one line.
+Reset-Run; Use-TestLogs; $script:Shell = 'PowerShell7'; $global:RegShell = $null; $script:stage = 'shell'
+Set-SshDefaultShell *> $null
+Set-SshDefaultShell *> $null
+$l = Read-TestLogs 'SUCCESS'
+Remove-Variable -Name stage -Scope Script
+Check 'PowerShell7: the note counted once, in warn= and as one [WARN] line in the error log' ((Get-AuditField $l.Audit 'warnings') -eq '1' -and (Get-AuditField $l.Audit 'warn') -ceq $script:Pwsh7Note -and $l.Errors.Count -eq 1 -and $l.Errors[0] -cmatch ('^\S+ \[WARN\] \[shell\] ' + [regex]::Escape($script:Pwsh7Note) + '$')) ($l.Audit + ' || ' + ($l.Errors -join ' | '))
 
 # ---- #8 first install: the install's any-address rule is limited before sshd first starts
 $script:Cap = [pscustomobject]@{ Name = 'OpenSSH.Server~~~~0.0.1.0' }
@@ -536,6 +646,21 @@ Check 'main: sshd_config step again after the start only when there was nothing 
 $fnInstall = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Install-SshServer' }, $true))[0]
 $inner = @($fnInstall.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() })
 Check 'Install-SshServer calls Limit-InstallRule and never starts sshd' (($inner -contains 'Limit-InstallRule') -and -not ($inner -contains 'Start-Service') -and -not ($inner -contains 'Start-SshdOnce')) ($inner -join ',')
+# review LOG-3: the [WARN] lines wait for C:\ProgramData\ssh (Write-ErrorLogLines -Hold), and only
+# they do; the main block writes them right after New-SshFolder, and Complete-Run before the
+# audit line, so that each is written once on every way out
+function Get-FnCalls { param([string]$Fn, [string]$Cmd)
+    $f = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Fn }, $true))[0]
+    return @($f.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq $Cmd }, $true) | Sort-Object { $_.Extent.StartOffset }) }
+function Test-HoldSwitch { param($Call) return (@($Call.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Hold' }).Count -eq 1) }
+$wW = @(Get-FnCalls 'Write-WarnEntry' 'Write-ErrorLogLines'); $wE = @(Get-FnCalls 'Write-ErrorEntry' 'Write-ErrorLogLines')
+Check 'the [WARN] lines wait for the folder (-Hold), the [ERROR] lines do not' ($wW.Count -eq 1 -and (Test-HoldSwitch $wW[0]) -and $wE.Count -eq 1 -and -not (Test-HoldSwitch $wE[0])) (($wW + $wE | ForEach-Object { $_.Extent.Text }) -join ' | ')
+$cF = @(Get-FnCalls 'Complete-Run' 'Write-ErrorLogLines'); $cA = @(Get-FnCalls 'Complete-Run' 'Write-AuditEntry')
+Check 'Complete-Run writes the [WARN] lines still waiting, before the audit line' ($cF.Count -eq 1 -and -not (Test-HoldSwitch $cF[0]) -and $cA.Count -eq 1 -and $cF[0].Extent.StartOffset -lt $cA[0].Extent.StartOffset) (($cF | ForEach-Object { $_.Extent.Text }) -join ' | ')
+$mainFlush = @($calls | Where-Object { $_.GetCommandName() -eq 'Write-ErrorLogLines' })
+$newCall = @($calls | Where-Object { $_.GetCommandName() -eq 'New-SshFolder' })
+$nextAfterNew = @($calls | Where-Object { $newCall.Count -and $_.Extent.StartOffset -gt $newCall[0].Extent.EndOffset } | Sort-Object { $_.Extent.StartOffset } | Select-Object -First 1)
+Check 'main: right after New-SshFolder, the [WARN] lines that waited for the folder are written (-Hold: only once it is there)' ($mainFlush.Count -eq 1 -and $newCall.Count -eq 1 -and $nextAfterNew.Count -eq 1 -and $nextAfterNew[0].GetCommandName() -eq 'Write-ErrorLogLines' -and (Test-HoldSwitch $nextAfterNew[0])) (($mainFlush | ForEach-Object { $_.Extent.Text + ' (line ' + $_.Extent.StartLineNumber + ')' }) -join ' | ')
 
 # ---- #8 (1.0.2): installed but never started. sshd_config is made from sshd_config_default
 # and set before sshd first starts, so sshd first starts with password sign-in off. Since 1.0.3
