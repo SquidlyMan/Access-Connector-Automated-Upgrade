@@ -15,7 +15,7 @@ $files = @(if ($env:FLEET_FUNC_FILES) { $env:FLEET_FUNC_FILES -split ';' | Where
            else { (Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1') })
 # Protect-Text: Invoke-SshPs and ConvertFrom-RemoteErrorText mask a text before they change it (no
 # password is registered here, so it changes nothing)
-$fnNames = @('Invoke-ConnectorDiscovery','ConvertTo-DiscoveredRows','Export-DiscoveredCsv','Get-SshBaseArgs','Get-SshTarget','Invoke-SshPs','ConvertFrom-RemoteErrorText','Protect-Text')
+$fnNames = @('Invoke-ConnectorDiscovery','ConvertTo-DiscoveredRows','Test-FleetNameSame','Export-DiscoveredCsv','Get-SshBaseArgs','Get-SshTarget','Invoke-SshPs','ConvertFrom-RemoteErrorText','Protect-Text')
 $varNames = @('script:FleetColumns','script:DiscoverRemoteScript')
 
 $script:Failed = 0
@@ -409,6 +409,32 @@ Test-Case 'a connector that differs from its fleet entry takes -2; the one that 
     $ok = New-Data -Reg @{ WS1_SYSLOG_HOSTNAME = 'syslog.example.local:514' }
     $rows = @(ConvertTo-DiscoveredRows -Results @((New-Result 'c1.example.local' $bad -Entry $entry), (New-Result 'c2.example.local' $ok -Entry $entry)) -StagingRoot $stage)
     Want-Eq ((@($rows | ForEach-Object { $_['Host'] + '=' + $_['Group'] })) -join ',') 'c1.example.local=TENANT1-2,c2.example.local=TENANT1' 'groups (row order kept)'
+}
+Test-Case 'two fleet entries of one Name (any case, spaces around it; 1.5.7): the draft never gives two groups one Group name: with the same settings they are one group, with other settings the second gets -2' {
+    $e1 = @{ Name = 'TENANT1'; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c1.example.local' }) }
+    $e2 = @{ Name = 'tenant1'; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c2.example.local' }) }
+    $e3 = @{ Name = ' TENANT1 '; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c3.example.local' }) }
+    $same = New-Data -Reg @{ WS1_SYSLOG_HOSTNAME = 'syslog.example.local:514' }
+    $other = New-Data -Reg @{ WS1_SYSLOG_HOSTNAME = 'syslog.example.local:514' } -Props @{ USER_AUTH_SVC_PORT = '9090' }
+    $rows = @(ConvertTo-DiscoveredRows -Results @((New-Result 'c1.example.local' $same -Entry $e1), (New-Result 'c2.example.local' $same -Entry $e2), (New-Result 'c3.example.local' $same -Entry $e3)) -StagingRoot $stage)
+    Want-Eq ((@($rows | ForEach-Object { $_['Host'] + '=' + $_['Group'] })) -join ',') 'c1.example.local=TENANT1,c2.example.local=TENANT1,c3.example.local=TENANT1' 'the same settings: one group, the first spelling'
+    $rows = @(ConvertTo-DiscoveredRows -Results @((New-Result 'c1.example.local' $same -Entry $e1), (New-Result 'c2.example.local' $other -Entry $e2)) -StagingRoot $stage)
+    $g = @($rows | ForEach-Object { $_['Group'] })
+    Want-Eq ($g -join ',') 'TENANT1,tenant1-2' 'other settings: a name of its own'
+    Want (@($g).Count -eq @($g | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique).Count) "two Group names differ only in letter case: $($g -join ', ')"
+    # two names PowerShell finds equal (-Tenant, and the fleet-name check), though the ordinal
+    # comparison does not: the Kelvin sign is a K. One group with the same settings, -2 with others.
+    $kx = [string][char]0x212A + 'X'
+    $k1 = @{ Name = $kx; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c1.example.local' }) }
+    $k2 = @{ Name = 'kx'; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c2.example.local' }) }
+    $rows = @(ConvertTo-DiscoveredRows -Results @((New-Result 'c1.example.local' $same -Entry $k1), (New-Result 'c2.example.local' $same -Entry $k2)) -StagingRoot $stage)
+    Want-Eq ((@($rows | ForEach-Object { $_['Group'] })) -join ',') "$kx,$kx" 'the Kelvin sign, the same settings: one group'
+    $rows = @(ConvertTo-DiscoveredRows -Results @((New-Result 'c1.example.local' $same -Entry $k1), (New-Result 'c2.example.local' $other -Entry $k2)) -StagingRoot $stage)
+    Want-Eq ((@($rows | ForEach-Object { $_['Group'] })) -join ',') "$kx,kx-2" 'the Kelvin sign, other settings: a name of its own'
+    # a -2 name that a fleet entry already has, written in another case: -3
+    $k3 = @{ Name = 'TENANT1-2'; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c3.example.local' }) }
+    $rows = @(ConvertTo-DiscoveredRows -Results @((New-Result 'c1.example.local' $same -Entry $e1), (New-Result 'c2.example.local' $other -Entry $e2), (New-Result 'c3.example.local' $same -Entry $k3)) -StagingRoot $stage)
+    Want-Eq ((@($rows | ForEach-Object { $_['Group'] })) -join ',') 'TENANT1,tenant1-3,TENANT1-2' 'a -2 name taken by a fleet entry'
 }
 Test-Case 'several installers: Installer and InstallerVersion blank, fill note' {
     $rows = @(ConvertTo-DiscoveredRows -Results @(New-Result 'connector1.example.local' (New-Data)) -StagingRoot $stageTwoExe)

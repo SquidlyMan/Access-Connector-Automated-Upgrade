@@ -404,7 +404,7 @@ param(
 
 # The wrapper is released with the two FleetDeploy scripts and carries their version.
 $script:Name         = 'Install-AccessConnector.ps1'
-$script:Version      = '1.5.6'
+$script:Version      = '1.5.7'
 $script:UiWidth      = 78
 $script:Started      = Get-Date
 $script:AuditPath    = $null     # -AuditLog: one line per run, append only

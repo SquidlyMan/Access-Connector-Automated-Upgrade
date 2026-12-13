@@ -45,7 +45,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.5.6'
+$script:Version  = '1.5.7'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -460,9 +460,26 @@ function Get-QuotedSecretProblem { param([System.Collections.IDictionary]$Secret
 # which connectors and logs, and which passwords to change. $Kept: objects with Host and Logs, as
 # the helper's PasswordsInEventLog names them. Module logging also keeps the Windows password of
 # the account a scheduled task ran as (Register-ScheduledTask -Password).
+function Test-PasswordsInPowerShellLog { param($Result)
+    # True when a helper's result says that the PowerShell event log (module logging) may keep the
+    # passwords of its run: its field PasswordsInPowerShellLog, which the helper sets from its own
+    # list of those logs before the result is masked (1.5.7). The log names in PasswordsInEventLog
+    # are masked, so a password that is part of 'PowerShell event log' ('Shell', 'event') would hide
+    # a test of the name (before 1.5.7 the advice read the name). A result without the field, from
+    # a helper before 1.5.7 or where that log is not among them, is judged by the names, as before.
+    if ($null -eq $Result) { return $false }
+    $field = $Result.PSObject.Properties['PasswordsInPowerShellLog']
+    if ($field) { return ($field.Value -eq $true) }
+    $logs = $null; $named = $Result.PSObject.Properties['PasswordsInEventLog']; if ($named) { $logs = $named.Value }
+    return [bool](@(@($logs) | Where-Object { [string]$_ -like 'PowerShell event log*' }).Count) }
 function Get-PasswordChangeAdvice { param([object[]]$Kept)
+    # $Kept: for each connector, Host, Logs (the event logs its result names) and PowerShellLog
+    # (Test-PasswordsInPowerShellLog on its result), which adds the run-as account's password to
+    # the advice; an entry without PowerShellLog is judged by its Logs.
     $lines = @(foreach ($k in $Kept) { '  ' + $k.Host + ': ' + (@($k.Logs) -join ', ') })
-    $task = [bool](@($Kept | ForEach-Object { @($_.Logs) } | Where-Object { $_ -like 'PowerShell event log*' }).Count)
+    $task = [bool](@($Kept | Where-Object {
+        $said = $_.PSObject.Properties['PowerShellLog']
+        if ($said) { $said.Value -eq $true } else { @(@($_.Logs) | Where-Object { [string]$_ -like 'PowerShell event log*' }).Count -gt 0 } }).Count)
     return ("-AllowPasswordsInEventLog: the passwords given to this run may be kept in an event log on $(@($Kept).Count) connector(s):`n" + ($lines -join "`n") + "`n" +
         'Change the passwords this run used, so that what those logs keep is of no use: the configuration file, PFX, service account and proxy passwords, as this run used them' +
         $(if ($task) { ', and the Windows password of the account a scheduled task ran as (-RunAsCredential, its prompt, or the WinRM sign-in), which the PowerShell event log keeps too.' } else { '.' })) }
@@ -733,7 +750,7 @@ function Add-SshHint { param([string]$Message, [string]$Hint)
     if (-not $Hint) { return $Message }
     $m = $Message.TrimEnd()
     return $m + $(if ($m -match '[.!?]$') { '' } else { '.' }) + ' Hint: ' + $Hint }
-function Get-SshStepError { param($Conn, $Result, [string]$What, [string]$KeyFile)
+function Get-SshStepError { param($Conn, $Result, [string]$What, [string]$KeyFile, [string]$SignedInEnd)
     # One line, masked, for an Invoke-SshPs step that did not work, told apart by what came back
     # on standard output:
     # - nothing, and ssh could not be run, ended with exit code 255 or ran out of time: ssh did not
@@ -744,7 +761,10 @@ function Get-SshStepError { param($Conn, $Result, [string]$What, [string]$KeyFil
     #   but ssh then ended with exit code <n>: <reason>', or '... but the session did not end
     #   within <n> seconds'.
     # - anything else: ssh signed in and the script failed. 'signed in to <host> over SSH, but
-    #   could not <What>: <the remote error>'.
+    #   could not <What>: <the remote error>', then $SignedInEnd when it is given (after a full
+    #   stop, once the line is masked; Send-PayloadSsh: ' Nothing was copied.'). The case is known
+    #   here, so the caller need not read it from the masked line, where a password that is one of
+    #   its words ('signed', 'could') would hide it (before 1.5.7 Send-PayloadSsh matched the line).
     $h = [string]$Conn.Host
     $marks = @('ok', 'signin-ok')
     # each line masked before it is trimmed, joined and cut to 500 characters
@@ -776,6 +796,11 @@ function Get-SshStepError { param($Conn, $Result, [string]$What, [string]$KeyFil
         if ($detail.Length -gt 500) { $detail = $detail.Substring(0, 500) + ' ...' }
         if (-not $detail) { $detail = "the connector did not confirm it (exit code $($Result.ExitCode))" }
         $msg = "signed in to $h over SSH, but could not ${What}: $detail"
+        if ($SignedInEnd) {
+            $msg = (Protect-Text $msg).TrimEnd()
+            if ($msg -notmatch '[.!?]$') { $msg += '.' }
+            return ($msg + $SignedInEnd)
+        }
     }
     return (Protect-Text $msg) }
 function Test-SshSignInCheckNeeded { param([string]$Mode)
@@ -1106,9 +1131,7 @@ function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also
     if ($ans -and $ans -ne 'ok') { throw (Protect-Text "signed in to $($Conn.Host) over SSH, but could not prepare ${RemoteStageDir}: $ans. Nothing was copied.") }
     if ($r.ExitCode -ne 0 -or $ans -ne 'ok') {
         $r.Lines = @($r.Lines | ForEach-Object { $l = [string]$_; if ($l.StartsWith($mark)) { (Protect-Text $l.Substring($mark.Length)).Trim() } else { $l } })
-        $m = Get-SshStepError -Conn $Conn -Result $r -What "prepare $RemoteStageDir" -KeyFile $SshKey
-        if ($m -like "signed in to * over SSH, but could not prepare *") { $m = $m.TrimEnd(); if ($m -notmatch '[.!?]$') { $m += '.' }; $m += ' Nothing was copied.' }
-        throw $m
+        throw (Get-SshStepError -Conn $Conn -Result $r -What "prepare $RemoteStageDir" -KeyFile $SshKey -SignedInEnd ' Nothing was copied.')
     }
     if ($RunnerOnly) { Copy-ScpTo $Conn (@((Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1')) + @($Also)) $RemoteStageDir; Reset-StagedCopy $Conn; return }
     $payload = Get-Payload $T
@@ -1230,6 +1253,47 @@ function Format-TenantOptions { param($T)
         $parts += $px
     }
     return ($parts -join ', ') }
+function Test-FleetNameSame { param([string]$A, [string]$B)
+    # True when two fleet entry Names are one Name to a run: compared without the spaces before and
+    # after them, which -Tenant takes off what it is given, and without regard to letter case, as
+    # the run compares them (-Tenant by PowerShell's own comparison, the run's tables by the ordinal
+    # one); two names that either finds equal are one Name. Get-FleetNameProblems and the draft of
+    # -Mode Discover (ConvertTo-DiscoveredRows) compare Names with this.
+    $x = ([string]$A).Trim(); $y = ([string]$B).Trim()
+    return ([string]::Equals($x, $y, [StringComparison]::OrdinalIgnoreCase) -or $x -eq $y) }
+function Get-FleetNameProblems { param([object[]]$Entries)
+    # What keeps the fleet entries from each having a Name of its own, one line each: 'entry <n>
+    # has no Name' for an entry whose Name is missing or blank, and for each Name that more than
+    # one entry has, those entries with the Name as each writes it: "'TENANT1' (entry 1),
+    # 'tenant1' (entry 3)". Entries are counted from 1, in the order of the fleet file. Names are
+    # compared as the run compares them (Test-FleetNameSame): without regard to letter case and
+    # without the spaces before and after them. Nothing when every entry has a Name of its own. An
+    # entry that is nothing at all ($null: a fleet file without Tenants gives one) is passed over,
+    # its number kept.
+    $list = @($Entries)
+    $shown = [System.Collections.Generic.List[string]]::new()
+    $key = [System.Collections.Generic.List[string]]::new()
+    foreach ($e in $list) {
+        $n = ''
+        if ($e -is [System.Collections.IDictionary] -and $null -ne $e['Name']) { $n = [string]$e['Name'] }
+        $shown.Add($n); $key.Add($n.Trim())
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $told = @{}
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        if ($null -eq $list[$i]) { continue }
+        if (-not $key[$i]) { $lines.Add("entry $($i + 1) has no Name"); continue }
+        if ($told.ContainsKey($i)) { continue }
+        $same = @($i)
+        for ($j = $i + 1; $j -lt $list.Count; $j++) {
+            if (-not $key[$j] -or $told.ContainsKey($j)) { continue }
+            if (Test-FleetNameSame $key[$i] $key[$j]) { $same += $j }
+        }
+        if ($same.Count -lt 2) { continue }
+        foreach ($j in $same) { $told[$j] = $true }
+        $lines.Add((@($same | ForEach-Object { "'" + $shown[$_] + "' (entry " + ($_ + 1) + ')' }) -join ', '))
+    }
+    return @($lines) }
 
 function Get-StagingGaps { param([string]$Root, $T)
     # The files tenant $T needs that are not under $Root.
@@ -1816,6 +1880,12 @@ function ConvertFrom-FleetRows { param($Table, [string]$StagingRoot)
     if (-not $rowsIn.Count) {
         if (-not $tableBad) { $problems.Add('the sheet holds no connector rows, only a header') }
         return [pscustomobject]@{ Tenants = $tenants; Problems = [string[]]$problems.ToArray(); Warnings = [string[]]$warnings.ToArray() } }
+    # Group and Host are matched case-sensitively (-cnotmatch, since 1.5.7), so only the ASCII
+    # letters listed pass. Matched without regard to case, as before, a few other letters pass too,
+    # matching an ASCII letter when case is ignored (the Kelvin sign matches k): a Group written with
+    # the Kelvin sign was a group of its own here, where groups are joined by the ordinal comparison,
+    # but the same Name to -Tenant and to the fleet-name check (Get-FleetNameProblems), which compare
+    # as PowerShell does. For ASCII names the two comparisons agree.
     $nameRx = '^[A-Za-z0-9][A-Za-z0-9._-]*$'
     $groupCols = @($script:FleetColumns | Where-Object { $_ -notin 'Group','Host','SshUser','Notes' })
     $groups = [System.Collections.Generic.List[object]]::new()
@@ -1829,11 +1899,11 @@ function ConvertFrom-FleetRows { param($Table, [string]$StagingRoot)
         foreach ($k in @($cell.Keys)) { if ($k -ne 'Services' -and $cell[$k] -match '[\r\n]') { $problems.Add("row $rn ${k}: the cell holds a line break; put the value on one line"); $broken = $true } }
         $hn = [string]$cell['Host']; $gn = [string]$cell['Group']
         if (-not $hn) { $problems.Add("row ${rn}: the row has values but no Host"); continue }
-        if (-not $broken -and $hn -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { $problems.Add("row $rn Host: '$hn' is not a DNS name or IPv4 address") }
+        if (-not $broken -and $hn -cnotmatch $nameRx) { $problems.Add("row $rn Host: '$hn' is not a DNS name or IPv4 address") }
         if ($seen.ContainsKey($hn)) { $problems.Add("row $rn Host: $hn is also in row $($seen[$hn]); list each connector once"); continue }
         $seen[$hn] = $rn
         if (-not $gn) { $problems.Add("row $rn Group: empty; give the group (the fleet entry Name) this connector belongs to"); continue }
-        if ($gn -notmatch $nameRx) { $problems.Add("row $rn Group: '$gn' may hold only letters, digits, dots, dashes and underscores, and must start with a letter or digit") }
+        if ($gn -cnotmatch $nameRx) { $problems.Add("row $rn Group: '$gn' may hold only letters, digits, dots, dashes and underscores, and must start with a letter or digit") }
         if ($byName.ContainsKey($gn)) {
             $g = $byName[$gn]
             if ($g.Name -cne $gn) { $warnings.Add("row $rn Group: '$gn' is taken as '$($g.Name)' (row $($g.Rows[0])); group names are not case-sensitive") }
@@ -2582,20 +2652,26 @@ function ConvertTo-DiscoveredRows { param($Results, [string]$StagingRoot, [strin
         $items.Add([pscustomobject]@{ Row = $row; Base = $base; Diff = $nDiff; Sig = (@($groupCols | ForEach-Object { ([string]$row[$_]).ToLowerInvariant() }) -join $sep) })
     }
 
-    # Rows that would share a Group but differ in any group setting: -2, -3 ... (see the ordering below)
-    $used = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($it in $items) { if ($it.Base) { $null = $used.Add($it.Base) } }
-    $seen = @{}
+    # Rows that would share a Group but differ in any group setting: -2, -3 ... (see the ordering
+    # below). Group names are compared as a run compares Names (Test-FleetNameSame), so no two
+    # groups of the draft have one Name, also where two fleet entries have one (since 1.5.7; Verify
+    # and Discover only note such a fleet file). Before, by the ordinal comparison alone, which
+    # keeps apart two names that -Tenant finds equal (the Kelvin sign and a K).
+    $used = [System.Collections.Generic.List[string]]::new()
+    foreach ($it in $items) { if ($it.Base) { $used.Add($it.Base) } }
+    $taken = { param([string]$Name) foreach ($u in $used) { if (Test-FleetNameSame $u $Name) { return $true } }; return $false }
+    $seen = [System.Collections.Generic.List[object]]::new()
     # the rows closest to their fleet entry claim its name; rows that differ more take -2, -3 ...
     $order = @($items | Sort-Object -Property Diff -Stable)
     foreach ($it in $order) {
         if (-not $it.Base) { continue }
-        if (-not $seen.ContainsKey($it.Base)) { $seen[$it.Base] = [System.Collections.Generic.List[object]]::new() }
-        $list = $seen[$it.Base]
+        $slot = $null; foreach ($s in $seen) { if (Test-FleetNameSame $s.Base $it.Base) { $slot = $s; break } }
+        if (-not $slot) { $slot = [pscustomobject]@{ Base = $it.Base; List = [System.Collections.Generic.List[object]]::new() }; $seen.Add($slot) }
+        $list = $slot.List
         $hit = $null; foreach ($x in $list) { if ($x.Sig -ceq $it.Sig) { $hit = $x; break } }
         if (-not $hit) {
             $name = $it.Base
-            if ($list.Count) { $n = $list.Count + 1; do { $name = "$($it.Base)-$n"; $n++ } while ($used.Contains($name)); $null = $used.Add($name) }
+            if ($list.Count) { $n = $list.Count + 1; do { $name = "$($it.Base)-$n"; $n++ } while (& $taken $name); $used.Add($name) }
             $hit = [pscustomobject]@{ Sig = $it.Sig; Name = $name }; $list.Add($hit)
         }
         $it.Row['Group'] = $hit.Name
@@ -2990,6 +3066,27 @@ foreach ($w in $warn) { Say $w 'WARN' }
 # ---- load and validate the fleet
 if ($FleetConfig) { try { $script:FleetData = Import-PowerShellDataFile -LiteralPath $FleetConfig } catch { Stop-Run ("Fleet file could not be read: " + $_.Exception.Message) 'fleet' } }
 else { $script:FleetData = @{ Tenants = @() }; $fleetWhy = 'none: hosts named with -Connector' }
+# Each entry needs a Name of its own (Get-FleetNameProblems). A run keeps the passwords, the
+# accounts, the checks of the settings and files and the stop after a failure by Name
+# ($planTenants, $secrets, $runAs, $haltedTenants): two entries of one Name would share the
+# passwords, the accounts and the stop, and only the first one's settings and files would be
+# checked and shown (in Stage too, which asks no password and does not stop after a failure). So
+# the fleet file is refused before the plan, any prompt or any connection, in every mode that acts
+# on the groups (a hand-written file; -ImportFleet does not write one).
+# Verify and Discover read each connector with its own entry (Verify judges it by that entry;
+# Discover takes its Group name from it, and the draft joins two entries of one Name only where
+# their settings are the same), so there it is a note. Then spaces around each Name are taken
+# off, as -Tenant takes them off what it is given.
+$nameProblems = @(Get-FleetNameProblems @($script:FleetData.Tenants))
+if ($nameProblems.Count) {
+    $nameRule = 'Each fleet entry needs a Name of its own. Names are compared without regard to letter case and to spaces before or after them.'
+    $nameList = ($nameProblems | ForEach-Object { "  $_" }) -join "`n"
+    $refusers = 'SSH, WinRM, Stage and the repair modes refuse this fleet file'
+    if ($Mode -eq 'Verify') { Say ("[note] $nameRule Verify reads each connector with its own entry, so its report is not changed by this; $refusers`:`n" + $nameList) 'WARN' }
+    elseif ($Mode -eq 'Discover') { Say ("[note] $nameRule Discover reads each connector with its own entry; in the draft, entries of one Name become one Group when their settings are the same, and otherwise one of them gets a Group name of its own (the name with -2 added); $refusers`:`n" + $nameList) 'WARN' }
+    else { Stop-Run ("$nameRule A run keeps the passwords, the accounts, the checks of the settings and files, and the stop after a failure by Name, so two entries of one Name would be mixed. Nothing was contacted:`n" + $nameList) 'fleet' }
+}
+foreach ($e in @($script:FleetData.Tenants)) { if ($e -is [System.Collections.IDictionary] -and $e['Name'] -is [string]) { $e['Name'] = $e['Name'].Trim() } }
 $script:StagingRoot = if ($script:FleetData.StagingRoot) { $script:FleetData.StagingRoot } else { Split-Path -Parent $script:Here }
 $centralLog = if ($script:FleetData.CentralLogRoot) { $script:FleetData.CentralLogRoot } else { Join-Path $script:Here 'FleetLogs' }
 if (-not [IO.Path]::IsPathRooted($centralLog) -and $centralLog -notmatch '^\\\\') { $centralLog = Join-Path $script:StagingRoot $centralLog }
@@ -3075,7 +3172,10 @@ if ($twice.Count) {
     else { Stop-Run ("A connector is listed more than once in the fleet entries this run selects. It would be done once for each listing, and two of those runs can be at the same moment: with -Parallel, or with -ParallelTenants when the listings hold the same place in two entries. List each connector once, in one entry only (when it is in two entries, -Tenant can select one of them). Nothing was contacted:`n" + ($twice -join "`n")) 'fleet' }
 }
 # A misspelt setting would otherwise be dropped without a word (a proxy that is never set, say).
-foreach ($t in $planTenants) {
+# Each selected entry once, by the entry itself, not by Name: Verify may run with two of one Name.
+$planEntries = [System.Collections.Generic.List[object]]::new()
+foreach ($x in $plan) { if (-not $planEntries.Contains($x.Tenant)) { $planEntries.Add($x.Tenant) } }
+foreach ($t in $planEntries) {
     $odd = @($t.Keys | Where-Object { $_ -notin $script:TenantKeys })
     if ($odd.Count) { Say "[note] $($t.Name): unknown fleet setting(s) ignored: $($odd -join ', '). Check the spelling against docs/Fleet-File-Reference.md." 'WARN' }
 }
@@ -3369,20 +3469,34 @@ function Start-SshHelperProcess { param($Conn, [string]$Command)
     return [System.Diagnostics.Process]::Start($psi)
 }
 
+function Test-TaskNotStarted { param($Result)
+    # True when a helper's result (RESULT_JSON, read back) says that its run-as task could not be
+    # started with the account given: its field TaskNotStarted, which the helper sets where it
+    # makes that result, apart from the message (1.5.7). The message is masked, so a password that
+    # is one of its words ('task', 'start') would hide any text test. A result without the field,
+    # from a helper before 1.5.7, is judged by its message, as before.
+    if ($null -eq $Result) { return $false }
+    $field = $Result.PSObject.Properties['TaskNotStarted']
+    if ($field) { return ($field.Value -eq $true) }
+    return ([string]$Result.Message -like 'Could not start the task as*') }
+
 function Wait-RunAsTaskStart { param($H)
     # Several connectors at once (-Parallel, -ParallelTenants): the helper registers the task with
     # the domain admin password, a real sign-in against the domain. So the first connector under
     # each account is waited for until its helper has started the task, and a wrong password is
     # tried there once, not on every connector at the same moment. Returns 'started', 'refused'
-    # (its result is 'Could not start the task as ...'), or 'ended' (the helper ended, or gave a
-    # result, before it got that far). Over SSH the lines read are kept in $H.Pre for
-    # Complete-ConnectorRun; over WinRM they stay in the job (Receive-Job -Keep).
+    # (its result says the task could not be started: Test-TaskNotStarted), or 'ended' (the helper
+    # ended, or gave a result, before it got that far). Over SSH the lines read are kept in $H.Pre
+    # for Complete-ConnectorRun; over WinRM they stay in the job (Receive-Job -Keep).
     $verdict = { param([string]$Line)
-        # the helper's own line once Start-ScheduledTask has run (Invoke-ConnectorUpgradeLocal.ps1)
-        if ($Line.Contains('The work is running on this server as a scheduled task under ')) { return 'started' }
+        # The helper's own line once Start-ScheduledTask has run (Invoke-ConnectorUpgradeLocal.ps1):
+        # RUNAS_TASK_STARTED, written as it is (1.5.7). Before 1.5.7 there was only its message,
+        # which is masked, so a password that is one of its words ('task', 'server') hid it; it
+        # still counts, for a helper of an earlier release.
+        if ($Line.Trim() -ceq 'RUNAS_TASK_STARTED' -or $Line.Contains('The work is running on this server as a scheduled task under ')) { return 'started' }
         if ($Line.StartsWith('RESULT_JSON:')) {
-            $m = ''; try { $m = [string]($Line.Substring(12) | ConvertFrom-Json).Message } catch { }
-            if ($m -like 'Could not start the task as*') { return 'refused' }
+            $o = $null; try { $o = $Line.Substring(12) | ConvertFrom-Json } catch { }
+            if (Test-TaskNotStarted $o) { return 'refused' }
             return 'ended'
         }
         return '' }
@@ -3453,7 +3567,15 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
         # below, two put it in the run's own words and the third passes on its text alone. It
         # changes nothing else.
         Write-WinRMFailureDetail -Failure $_ -HostName $X.Host -Authentication $Authentication
-        if (Test-WinRMSignInRefused $_) { throw (Protect-Text ("Could not sign in to $($X.Host) over WinRM as $($cred.UserName): " + (Get-WinRMSignInReason $_))) }
+        # A refused sign-in is judged on the failure itself and marked on the error thrown
+        # (Data['WinRMSignInRefused']), which is what the start loop stops on. Its message is
+        # masked, so a password that is one of its words ('sign', 'over') would hide any text
+        # test (before 1.5.7 the stop read the message).
+        if (Test-WinRMSignInRefused $_) {
+            $refused = [System.Management.Automation.RuntimeException]::new((Protect-Text ("Could not sign in to $($X.Host) over WinRM as $($cred.UserName): " + (Get-WinRMSignInReason $_))))
+            $refused.Data['WinRMSignInRefused'] = $true
+            throw $refused
+        }
         # Not a refused sign-in, so it does not stop the connectors not yet started here, as one
         # does: named, with the two ways on. A dry run then goes on to the next connector. In a
         # real run the health gate stops at it as at any connector that does not finish healthy:
@@ -3488,6 +3610,8 @@ function Complete-ConnectorRun { param($H)
     $show = { param($line)
         if ($null -eq $line -or $line -match '^#< CLIXML|^<Objs ') { return }
         if ($line.StartsWith('RESULT_JSON:')) { try { $state.R = $line.Substring(12) | ConvertFrom-Json } catch { } ; return }
+        # the helper's line for Wait-RunAsTaskStart; its own message says the same on screen
+        if ($line.Trim() -ceq 'RUNAS_TASK_STARTED') { return }
         Write-RemoteLine $line }
     if ($H.Proc) {
         # lines already read while waiting for the task to start (Wait-RunAsTaskStart)
@@ -3537,6 +3661,14 @@ else { foreach ($x in $plan) { $batches.Add(@($x)) } }
 # started, so a wrong password is tried once, not on every connector at the same moment. The
 # accounts that have started a task in this run:
 $runAsStarted = @{}
+# The rows of connectors that stop the run because of the account: 'winrm' where the connector
+# refused the WinRM sign-in, 'task' where the run-as task could not be started with the account
+# given. Taken from the failure itself, before its message is masked: the mark Start-ConnectorRun
+# puts on a refused sign-in, and the helper's result (Test-TaskNotStarted). The masked message is
+# not read for this: a password that is one of its words would change it. Kept here by the row
+# itself (PowerShell compares two [pscustomobject] by reference, so each row is a key of its
+# own), not in the row, which goes to the summary CSV as it is.
+$stopKind = @{}
 
 foreach ($batch in $batches) {
     $async = (@($batch).Count -gt 1)
@@ -3556,15 +3688,18 @@ foreach ($batch in $batches) {
             # A task that could not be started with that account: as for a refused WinRM sign-in
             # below, the connectors not yet started are left alone. The health gate says so, once.
             if ($handle.TaskStart -eq 'started') { $runAsStarted[$raKey] = $true }
-            elseif ($handle.TaskStart -eq 'refused') { $haltedTenants[$t.Name] = $true; if ($Parallel -or -not $ContinueOtherTenants) { $haltAll = $true } }
+            elseif ($handle.TaskStart -eq 'refused') { $stopKind[$row] = 'task'; $haltedTenants[$t.Name] = $true; if ($Parallel -or -not $ContinueOtherTenants) { $haltAll = $true } }
         }
         catch {
+            # the mark Start-ConnectorRun puts on a refused sign-in, read before anything else here
+            $failure = $_.Exception
+            $signInRefused = ($null -ne $failure -and $null -ne $failure.Data -and $failure.Data['WinRMSignInRefused'] -eq $true)
             $row.Status = 'Error'; $row.Message = Protect-Text $_.Exception.Message; Write-ErrorEntry "$($x.Host): $($_.Exception.Message)" 'upgrade' $_
             # A sign-in the connector refused is known before the next connector is started, so it
             # stops them here, also when they were to start together (-Parallel, which ignores
             # -ContinueOtherTenants): the same account would be tried on each. The health gate
             # below says so, once.
-            if ([string]$row.Message -like 'Could not sign in to * over WinRM as *') { $haltedTenants[$t.Name] = $true; if ($Parallel -or -not $ContinueOtherTenants) { $haltAll = $true } }
+            if ($signInRefused) { $stopKind[$row] = 'winrm'; $haltedTenants[$t.Name] = $true; if ($Parallel -or -not $ContinueOtherTenants) { $haltAll = $true } }
         }
     }
     if ($async -and $running.Count) { Say "$($running.Count) connectors are upgrading at the same time. Their output is shown as each one is collected." }
@@ -3576,8 +3711,11 @@ foreach ($batch in $batches) {
             if (-not $r) { throw 'the connector returned no result (see the output above)' }
             # masked here too: this row goes to the summary CSV as it is
             $row.Status = $r.Status; $row.InstallerExit = $r.InstallerExit; $row.PatchExit = $r.PatchExit; $row.Message = Protect-Text ([string]$r.Message)
+            # the run-as task could not be started with the account given: from the result's own field
+            if (Test-TaskNotStarted $r) { $stopKind[$row] = 'task' }
             $keptLogs = @($r.PasswordsInEventLog | Where-Object { $_ })
-            if ($keptLogs.Count) { $passwordsKept.Add([pscustomobject]@{ Host = $x.Host; Logs = $keptLogs }) }
+            # PowerShellLog: from the result's own field (Test-PasswordsInPowerShellLog), not from its masked log names
+            if ($keptLogs.Count) { $passwordsKept.Add([pscustomobject]@{ Host = $x.Host; Logs = $keptLogs; PowerShellLog = (Test-PasswordsInPowerShellLog $r) }) }
             if ($r.Before) { $row.From = $r.Before.InstalledVersion }; if ($r.After) { $row.To = $r.After.InstalledVersion }
             if ($r.Status -in 'Success','DryRunPassed') {
                 Say ("$($x.Host): $($r.Status). " + (Format-State $r.After)) 'OK'
@@ -3591,9 +3729,10 @@ foreach ($batch in $batches) {
     }
     foreach ($row in $rows) {
         $results.Add($row)
-        # HEALTH GATE (a dry run gates only on a failed check and on a refused sign-in)
-        $badTask = ([string]$row.Message -like 'Could not start the task as*')
-        $badWinRM = ([string]$row.Message -like 'Could not sign in to * over WinRM as *')
+        # HEALTH GATE (a dry run gates only on a failed check and on a refused sign-in). Which
+        # refusal stopped the row comes from $stopKind, never from its masked message.
+        $badTask = ([string]$stopKind[$row] -eq 'task')
+        $badWinRM = ([string]$stopKind[$row] -eq 'winrm')
         $badSignIn = $badTask -or $badWinRM
         if ($DryRun -and $Mode -eq 'RepairCertificate') { }
         elseif ($DryRun -and -not $badSignIn -and $row.Status -eq 'DryRunFailed' -and -not $haltedTenants.ContainsKey($row.Tenant)) {

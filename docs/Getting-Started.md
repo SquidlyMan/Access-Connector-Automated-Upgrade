@@ -529,7 +529,7 @@ To write it by hand: in `FleetDeploy`, copy `fleet.example.psd1` to `fleet.psd1`
 
 | Setting | Meaning |
 |---|---|
-| `Name` | Your label for this connector group. Used with `-Tenant`. |
+| `Name` | Your label for this connector group. Used with `-Tenant`. Each entry needs a `Name` of its own: letter case and spaces around it do not count, so `TENANT1` and `tenant1` are one `Name`. |
 | `Installer` | The installer to run. This is what sets the version. |
 | `ExpectVersionPrefix` | Optional. The run fails its health check unless the installed version starts with this. |
 | `ConfigFile` | The tenant's `es-config.json`. |
@@ -736,7 +736,7 @@ One group for the tenant. This is the usual case, and the example in section 7.
 
 ### 11.2 Different services for a group of connectors
 
-Make one group per set of services. Groups that belong to the same Access tenant share the same `ConfigFile`; each group needs its own `Name`.
+Make one group per set of services. Groups that belong to the same Access tenant share the same `ConfigFile`; each group needs its own `Name` (letter case does not count). A fleet file with two groups of one `Name` is refused before the plan (since 1.5.7).
 
 ```
 @{
@@ -2117,7 +2117,7 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 
 - [ ] **Fleet file chosen.** A fleet file in `FleetDeploy`: `fleet.psd1`, or another named with `-Fleet` or `-FleetConfig`. Check that the plan's "Fleet file" line names the one you meant: `fleet.<computer>.psd1`, and on Windows `fleet.<domain>.psd1`, are picked before `fleet.psd1`. (section 7, 14.10)
 - [ ] **Top-level settings.** `InstallScript` names `Silent Install\Install-AccessConnector.ps1`. Leave `StagingRoot` out unless the files are not in the folder above `FleetDeploy`; set `StagingFolders` when there are several staging copies, and `CentralLogRoot` only to move the logs. (14.31)
-- [ ] **Group names.** Each fleet entry has a `Name` of its own, used with `-Tenant`. Two entries with the same `Name` in a hand-written file are not refused, so check this yourself; the spreadsheet import cannot write such a file. (section 11.2)
+- [ ] **Group names.** Each fleet entry has a `Name` of its own, used with `-Tenant`. Letter case and spaces around it do not count. Since 1.5.7 a run refuses a hand-written file with two entries of one `Name`, or an entry without one, before it asks anything or contacts a connector; Verify and Discover note it. The spreadsheet import cannot write such a file. (section 11.2)
 - [ ] **Installer and version.** In each group, `Installer`, `InstallerVersion` and `ExpectVersionPrefix` name the target version (`26.10.0.0` and `26.10`, say), and change together at every release. With a wrong `ExpectVersionPrefix`, the first connector ends `Unhealthy` and the run stops. (14.18)
 - [ ] **Services.** `Services` in each entry lists exactly what its connectors run now. Discover's "differs from fleet entry" note shows a difference; neither the plan nor Verify compares them. Connectors with other services go in groups of their own. (section 11)
 - [ ] **ServiceAccount set** (entries with Kerberos Auth or Virtual App). `ServiceAccount` is in every such entry. A hand-written entry without it is not refused: no password is asked, and the install only warns. The spreadsheet import refuses such a group. (section 7)

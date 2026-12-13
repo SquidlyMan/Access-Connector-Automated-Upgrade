@@ -380,6 +380,42 @@ Invoke-TestCase 'groups in order of first appearance, connectors in row order' {
     Assert-Equal (@($r.Conv.Tenants | ForEach-Object { $_.Name + ':' + (@($_.Connectors | ForEach-Object { $_.Host }) -join '+') }) -join ' ') 'TENANT2:connector3.example.local+connector4.example.local TENANT1:connector1.example.local+connector2.example.local' 'order'
     Assert-Has $r.Warnings "^row 5 Group: 'tenant1' is taken as 'TENANT1'" 'warning'
 }
+Invoke-TestCase 'group names (1.5.7): a Group written in another letter case or with spaces around it joins its group, so the fleet file written never holds two groups of one Name (compared as a run compares them)' {
+    $r = Import-TestSheet 'one-name.csv' @(
+        (New-Row @{ Host = 'connector1.example.local' }), @{ Group = ' tenant1 '; Host = 'connector2.example.local' },
+        @{ Group = 'TENANT1  '; Host = 'connector3.example.local' }, (New-Row @{ Group = 'TENANT2'; Host = 'connector4.example.local' }))
+    Assert-None $r.Problems 'problems'
+    Assert-Equal (@($r.Conv.Tenants | ForEach-Object { $_.Name + ':' + (@($_.Connectors | ForEach-Object { $_.Host }) -join '+') }) -join ' ') 'TENANT1:connector1.example.local+connector2.example.local+connector3.example.local TENANT2:connector4.example.local' 'groups'
+    Assert-Has $r.Warnings "^row 3 Group: 'tenant1' is taken as 'TENANT1'" 'warning'
+    $back = Import-PowerShellDataFile -LiteralPath (Write-FleetText 'one-name.psd1' (ConvertTo-FleetFileText -Tenants $r.Conv.Tenants -TopLevel $null -Source 'one-name.csv' -Generator $gen -Stamp $stamp))
+    $names = @($back.Tenants | ForEach-Object { [string]$_.Name })
+    Assert-Equal ($names -join ',') 'TENANT1,TENANT2' 'the Names written'
+    Assert-True (@($names | ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique).Count -eq $names.Count) "two Names written are one: $($names -join ', ')"
+    # a later row of the group with another setting is a problem, not a second group
+    $r = Import-TestSheet 'one-name-conflict.csv' @((New-Row @{ Host = 'connector1.example.local' }), (New-Row @{ Group = 'tenant1'; Host = 'connector2.example.local'; Services = 'DirectorySyncService' }))
+    Assert-Has $r.Problems "^group TENANT1 Services: row 2 says .* but row 3 says 'DirectorySyncService'" 'problem'
+    # ConvertFrom-FleetRows takes the spaces off every cell itself, not only the readers before it
+    $t = [pscustomobject]@{ Columns = @('Group', 'Host', 'Installer', 'ConfigFile', 'Services'); Problems = @(); Warnings = @()
+        Rows = @([pscustomobject]@{ RowNumber = 2; Values = [ordered]@{ Group = 'TENANT1'; Host = 'connector1.example.local'; Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant1-es-config.json'; Services = 'DirectorySyncService,UserAuthService' } },
+                 [pscustomobject]@{ RowNumber = 3; Values = [ordered]@{ Group = ' tenant1 '; Host = ' connector2.example.local '; Installer = ''; ConfigFile = ''; Services = '' } }) }
+    $c = ConvertFrom-FleetRows -Table $t
+    Assert-None $c.Problems 'problems, cells with spaces around them given straight to ConvertFrom-FleetRows'
+    Assert-Equal (@($c.Tenants | ForEach-Object { $_.Name + ':' + (@($_.Connectors | ForEach-Object { $_.Host }) -join '+') }) -join ' ') 'TENANT1:connector1.example.local+connector2.example.local' 'cells with spaces around them, given straight to ConvertFrom-FleetRows'
+    Assert-Has $c.Warnings "^row 3 Group: 'tenant1' is taken as 'TENANT1'" 'warning'
+}
+Invoke-TestCase 'group and host names (1.5.7): only ASCII letters pass, so a letter that matches an ASCII letter only when letter case is ignored (the Kelvin sign, a capital I with a dot) is refused in Group and Host, and no two groups the run takes for one Name are written' {
+    $kx = [string][char]0x212A + 'X'; $idot = [string][char]0x0130 + 'X'
+    foreach ($g in $kx, $idot) {
+        $r = Import-TestSheet 'kelvin-group.csv' @((New-Row @{ Group = $g; Host = 'connector1.example.local' }), (New-Row @{ Group = $g.ToLowerInvariant().Replace([string][char]0x0130, 'i'); Host = 'connector2.example.local' })) -Encoding 'utf8bom'
+        Assert-Has $r.Problems ("^row 2 Group: '" + [regex]::Escape($g) + "' may hold only letters, digits, dots, dashes and underscores") "the Group '$g'"
+    }
+    $r = Import-TestSheet 'kelvin-host.csv' @((New-Row @{ Host = "connector1.e${kx}ample.local" })) -Encoding 'utf8bom'
+    Assert-Has $r.Problems ("^row 2 Host: 'connector1\.e" + [regex]::Escape($kx) + "ample\.local' is not a DNS name or IPv4 address") 'the Host'
+    # ASCII names in every case still pass, and join as before
+    $r = Import-TestSheet 'ascii-case.csv' @((New-Row @{ Group = 'Tenant-1.A_b'; Host = 'Connector1.Example.Local' }), (New-Row @{ Group = 'TENANT-1.a_B'; Host = 'connector2.example.local' }))
+    Assert-None $r.Problems 'problems, ASCII names'
+    Assert-Equal (@($r.Conv.Tenants | ForEach-Object { $_.Name }) -join ',') 'Tenant-1.A_b' 'one group'
+}
 
 # ---------------------------------------------------------------- xlsx
 $ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'

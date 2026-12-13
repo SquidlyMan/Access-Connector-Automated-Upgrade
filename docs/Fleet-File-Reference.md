@@ -45,7 +45,7 @@ Each entry in `Tenants` is a **connector group**: a set of connectors that get t
 
 Rules:
 
-- `Name` must be different for every entry. It is what `-Tenant` selects.
+- `Name` must be different for every entry. It is what `-Tenant` selects. Names are compared without regard to letter case (`TENANT1` and `tenant1` are one `Name`), as `-Tenant` and the run compare them, and spaces before or after a `Name` are not part of it (the run takes them off when it reads the file). Since 1.5.7 a run refuses a fleet file in which two entries have one `Name`, or an entry has none, right after reading it, before the plan, any prompt or any connection, also when `-Tenant` selects neither entry: `Each fleet entry needs a Name of its own. ...`, naming each such `Name` with its entries (Troubleshooting). `-Mode Verify` and `-Mode Discover`, which read each connector with its own entry, note it instead. Before 1.5.7 such a file was not refused: two entries whose `Name` differed at most in letter case were mixed (the passwords and the run-as account were asked once, for the first of them, and used for both; only the first one's settings and files were checked and shown; and a failure on either stopped both), and a `Name` with spaces around it was a group of its own that `-Tenant` could not select. `-ImportFleet` cannot write such a file (below).
 - List each connector in one entry only. Since 1.5.3 a run refuses a connector listed more than once in the entries it selects, before it contacts anything; `-Mode Verify`, which changes no connector setting, notes it instead. Host names are compared as written, ignoring case, so `connector1` and `connector1.example.local` count as two. `-ImportFleet` refuses a host that is in two rows.
 - Entries of the same Access tenant use the same `ConfigFile`. An entry with Kerberos Auth also needs `Pfx` and `ServiceAccount`; one without it should leave `Pfx` out.
 - Entries run top to bottom and connectors one at a time inside each, so a plain run never has two connectors down together. `-ParallelTenants` runs entries side by side, including two entries of the same Access tenant.
@@ -57,7 +57,7 @@ A worked example is in Getting Started, section 11.
 
 | Setting | Required | Meaning |
 |---|---|---|
-| `Name` | Yes | Your label for this connector group. Must be unique in the file. Used with `-Tenant`, on screen and in log names. Need not match the Access tenant name. |
+| `Name` | Yes | Your label for this connector group. Must be unique in the file, without regard to letter case; spaces before or after it are not part of it (see the rules above). Used with `-Tenant`, on screen and in log names. Need not match the Access tenant name. |
 | `Installer` | Yes | The connector installer to run. This sets the version that is installed. |
 | `InstallerVersion` | No | The version of that installer, for example `'26.10.0.0'`. Passed to the wrapper's version gate. When left out, the wrapper reads the version from the installer's file name or file properties. |
 | `ExpectVersionPrefix` | No | Health check: the run is `Unhealthy` unless the installed version starts with this, for example `'26.10'`. |
@@ -164,8 +164,8 @@ ProxyUser, NonProxyHosts, Notes
 
 | Column | Applies to | Required | Notes |
 |---|---|---|---|
-| `Group` | The group | Yes, on every row | The connector group (fleet entry) the row belongs to. Becomes the entry's `Name`, which `-Tenant` selects. Letters, digits, `.`, `_` and `-`, starting with a letter or digit. The header `Name` or `Tenant` is also accepted. |
-| `Host` | The connector | Yes, on every row | The server's DNS name or IPv4 address: letters, digits, `.`, `_` and `-`, starting with a letter or digit. The header `Connector` or `Server` is also accepted. |
+| `Group` | The group | Yes, on every row | The connector group (fleet entry) the row belongs to. Becomes the entry's `Name`, which `-Tenant` selects. Letters `A`-`Z` and `a`-`z`, digits, `.`, `_` and `-`, starting with a letter or digit (since 1.5.7 no other letter: the Kelvin sign, for one, passed before as another case of `k`). The header `Name` or `Tenant` is also accepted. |
+| `Host` | The connector | Yes, on every row | The server's DNS name or IPv4 address: letters `A`-`Z` and `a`-`z`, digits, `.`, `_` and `-`, starting with a letter or digit (since 1.5.7 no other letter, as for `Group`). The header `Connector` or `Server` is also accepted. |
 | `SshUser` | The connector | No | As `SshUser` in the fleet file. Blank means `administrator`. No spaces, quotes, colons or slashes. |
 | `Installer`, `ConfigFile`, `Services` | The group | Yes | As in the fleet file. |
 | `ServiceAccount` | The group | With Kerberos Auth or Virtual App | `DOMAIN\name`. |
@@ -183,7 +183,7 @@ Headers:
 ### Rows and groups
 
 - Each row is one connector. Rows with the same `Group` make one connector group. Groups are written in the order they first appear, and connectors in row order, which is the order a run does them in.
-- Group names are compared without regard to case. A later row with `tenant1` joins the group `TENANT1`; it keeps the spelling of its first row, and a warning says so: `row <n> Group: 'tenant1' is taken as 'TENANT1' (row <m>); group names are not case-sensitive`.
+- Group names are compared without regard to case, and without spaces before or after them (every cell is read without them). A later row with `tenant1` or ` TENANT1 ` joins the group `TENANT1` (so the fleet file written never holds two groups of one `Name`). The group keeps the spelling of its first row, and a row that writes it in another letter case gets a warning: `row <n> Group: 'tenant1' is taken as 'TENANT1' (row <m>); group names are not case-sensitive`.
 - **A group setting is given once.** The first value in the group counts; the group's later rows may leave the cell blank or repeat the same value. A later row with a different value is a problem that names the group, the column, both values and both rows. Two values that mean the same (`yes` and `TRUE`, two spellings of one service list, `/` and `\` in a path, any case) are not a conflict. Connectors that need different settings go in groups of their own.
 - Each group needs `Installer`, `ConfigFile` and `Services`, and `ServiceAccount` as well when `Services` includes Kerberos Auth or Virtual App.
 - Blank rows are skipped. A row with values but no `Host` is a problem, and so is a `Host` that appears twice (in any case).

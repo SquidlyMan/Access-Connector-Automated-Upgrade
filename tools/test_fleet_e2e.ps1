@@ -25,8 +25,8 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMKerberosNote','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Get-PasswordChangeAdvice')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Write-Result','Add-TaskPasswordLog')   # from the helper (pwsh parses it)
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMKerberosNote','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Test-TaskNotStarted','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Test-PasswordsInPowerShellLog','Get-PasswordChangeAdvice','Test-FleetNameSame','Get-FleetNameProblems')
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Test-PowerShellLogListed','Write-Result','Add-TaskPasswordLog','Read-VendorCertOutput')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
@@ -47,6 +47,17 @@ $orchText = [IO.File]::ReadAllText($orch)
 $script:ErrorEntryText = [string]($oast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-ErrorEntry' }, $true)).Extent.Text
 $helperText = [IO.File]::ReadAllText($helper)
 $wrapperText = [IO.File]::ReadAllText($wrapper)
+# 1.5.7: passwords that are words of the run's own messages. Up to 1.5.6 the stop after a refused
+# WinRM sign-in read the row's masked message ('Could not sign in to * over WinRM as *'), the stop
+# after a run-as task that could not be started read the helper's masked message ('Could not start
+# the task as*'), and the wait for the task read the helper's masked line ('... a scheduled task
+# under ...'), so a password that is one of those words hid them. Made-up passwords.
+$script:WordPasswords = @('sign', 'Could', 'over', 'WinRM', 'in to', 'task', 'start')
+# how Protect-Text finds a password of 4 or more characters that are not white space, also with
+# its white space changed: its pieces, in order, with any white space between them
+$script:PasswordRx = { param([string]$Pw) (@(($Pw.Trim() -split '\s+') | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) }) -join '\s+') }
+$script:SignInRefusedText = 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.'
+$script:NotAttempted = 'not attempted - an earlier connector failed'
 
 Invoke-TestCase 'hint: each ssh reason gets its hint, with the user and host; any other reason none' {
     $h = 'connector1.example.local'
@@ -146,6 +157,24 @@ Invoke-TestCase 'remote error text: CLIXML error records decoded, position lines
     Assert-Equal (@(ConvertFrom-RemoteErrorText $mixed) -join ' | ') 'administrator@connector1.example.local: Permission denied (publickey). | coloured ssh line' 'plain lines'
     Assert-True (@(ConvertFrom-RemoteErrorText '').Count -eq 0 -and @(ConvertFrom-RemoteErrorText "#< CLIXML`n").Count -eq 0) 'empty input'
 }
+Invoke-TestCase 'fleet entry names (1.5.7): two entries of one Name, compared without regard to letter case and to the spaces around it, are named with their entry numbers, each Name as written; an entry without a Name is named; distinct names give nothing' {
+    $e = { param($Name) $h = @{ Connectors = @(@{ Host = 'h.example.invalid' }) }; if ($null -ne $Name) { $h['Name'] = $Name }; $h }
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 'TENANT1'), (& $e 'TENANT2'), (& $e 'TENANT1-KERB'))) -join ' | ') '' 'distinct names'
+    Assert-Equal (@(Get-FleetNameProblems @()) -join ' | ') '' 'no entries'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 'TENANT1'), (& $e 'TENANT2'), (& $e 'tenant1'))) -join ' | ') "'TENANT1' (entry 1), 'tenant1' (entry 3)" 'letter case'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 'TENANT1'), (& $e 'TENANT1'))) -join ' | ') "'TENANT1' (entry 1), 'TENANT1' (entry 2)" 'the same case twice'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 'TENANT1'), (& $e ' TENANT1 '), (& $e "Tenant1`t"))) -join ' | ') "'TENANT1' (entry 1), ' TENANT1 ' (entry 2), 'Tenant1`t' (entry 3)" 'spaces around a name, three entries'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 'A'), (& $e 'B'), (& $e 'a'), (& $e 'b'), (& $e 'C'))) -join ' | ') "'A' (entry 1), 'a' (entry 3) | 'B' (entry 2), 'b' (entry 4)" 'two names, each twice, in the order of their first entry'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 'TENANT1'), (& $e $null), (& $e '   '), (& $e ''), 'not an entry')) -join ' | ') 'entry 2 has no Name | entry 3 has no Name | entry 4 has no Name | entry 5 has no Name' 'no Name, a blank one, and an entry that is not a table'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 1), (& $e '1'))) -join ' | ') "'1' (entry 1), '1' (entry 2)" 'a number and the same as text'
+    # nothing at all (a fleet file without Tenants gives @($null)) is passed over, the numbers kept
+    Assert-Equal (@(Get-FleetNameProblems @($null)) -join ' | ') '' 'a fleet file without Tenants'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 'A'), $null, (& $e 'a'))) -join ' | ') "'A' (entry 1), 'a' (entry 3)" 'nothing at all between two entries'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e 'TENANT 1'), (& $e 'TENANT  1'))) -join ' | ') '' 'white space inside a name is part of it'
+    # as PowerShell compares (-Tenant): the Kelvin sign is a k; the ordinal comparison of the run's tables would not say so
+    $kelvin = [string][char]0x212A + 'X'
+    Assert-Equal (@(Get-FleetNameProblems @((& $e $kelvin), (& $e 'kx'))) -join ' | ') "'$kelvin' (entry 1), 'kx' (entry 2)" 'two names PowerShell finds equal'
+}
 Invoke-TestCase 'WinRM sign-in classification: refused sign-ins are true, connectors not reached are false' {
     $tx = { param([string]$Message, [int]$Code) $e = [System.Management.Automation.Remoting.PSRemotingTransportException]::new($Message); $e.ErrorCode = $Code; $e }
     $rec = { param($Ex, [string]$Fqid) [System.Management.Automation.ErrorRecord]::new($Ex, $Fqid, [System.Management.Automation.ErrorCategory]::OpenError, $null) }
@@ -200,9 +229,15 @@ Invoke-TestCase 'WinRM sign-in classification (#14): 0x8009030E, "A specified lo
     # without the remoting boilerplate and (since 2026-12-12) without WinRM's general advice
     Assert-Equal (Get-WinRMSignInReason (& $rec (& $tx $seen 0) 'PSSessionOpenFailed')) 'WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated.' 'reason without the boilerplate'
 }
-Invoke-TestCase 'WinRM: the refused sign-in message is the one the health gate stops on, in dry runs too (static)' {
+Invoke-TestCase 'WinRM (1.5.7): a refused sign-in is marked on the error thrown and the start loop and health gate stop on that mark and on the helper''s TaskNotStarted, never on a masked message, in dry runs too (static)' {
     Assert-True ($orchText.Contains('Could not sign in to $($X.Host) over WinRM as $($cred.UserName): ')) 'Start-ConnectorRun does not throw the sign-in message'
-    Assert-True ($orchText.Contains("-like 'Could not sign in to * over WinRM as *'")) 'the health gate does not match it'
+    Assert-True ($orchText.Contains("`$refused.Data['WinRMSignInRefused'] = `$true") -and $orchText.Contains("`$failure.Data['WinRMSignInRefused'] -eq `$true")) 'the refused sign-in is not marked on the error, or the start loop does not read that mark'
+    # no text test of a message for a stop: the only one left is Test-TaskNotStarted's, for a result without the field
+    Assert-True (-not $orchText.Contains("-like 'Could not sign in to")) 'a message is still matched for a refused sign-in'
+    $likes = @([regex]::Matches($orchText, "-like 'Could not start the task as\*'"))
+    $fn = [string]($oast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TaskNotStarted' }, $true)).Extent.Text
+    Assert-True ($likes.Count -eq 1 -and $fn.Contains("-like 'Could not start the task as*'")) "the task message is matched outside Test-TaskNotStarted ($($likes.Count))"
+    Assert-True ($orchText.Contains("`$badTask = ([string]`$stopKind[`$row] -eq 'task')") -and $orchText.Contains("`$badWinRM = ([string]`$stopKind[`$row] -eq 'winrm')")) 'the health gate does not read $stopKind'
     Assert-True ($orchText -match '\$badSignIn = \$badTask -or \$badWinRM' -and $orchText -match 'elseif \(\$badSignIn -or \(-not \$DryRun') 'a refused sign-in does not stop a dry run'
 }
 # The orchestrator's own start loop and health gate (its text from '# Batches:' to the summary),
@@ -291,17 +326,33 @@ $script:WinRMError = { param([string]$HostName, [string]$Kind)
     $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new("[$HostName] " + $e.Message)
     $r }
 $script:TaskRefusedText = 'Could not start the task as EXAMPLE\admin: The user name or password is incorrect.'
+$script:TaskStartedText = 'The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.'
 $script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun)
     # the helper's output on a connector, as the start loop reads it: 'started' (the task started
-    # under the domain admin account), 'refused' (it could not be started), 'ended' (the helper
-    # ended before it got that far)
+    # under the domain admin account: its line RUNAS_TASK_STARTED, then its message), 'refused' (it
+    # could not be started: TaskNotStarted in its result), 'ended' (the helper ended before it got
+    # that far); 'started-old' and 'refused-old': the same from a helper before 1.5.7 (no
+    # RUNAS_TASK_STARTED line; no TaskNotStarted field). Masked as the helper masks it, with the
+    # passwords registered here: each message as its Say does (the message, not the time and
+    # level), and the result as its Write-Result does (Protect-JsonText).
     $ok = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' })
+    $say = { param([string]$Level, [string]$Text) ('[10:00:02] [{0,-5}] ' -f $Level) + (Protect-Text $Text) }
+    $res = { param($Object) 'RESULT_JSON:' + (Protect-JsonText (ConvertTo-Json -Compress -InputObject $Object)) }
     switch ($Outcome) {
-        'refused' { @("[10:00:01] [INFO ] checks on $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = 'Error'; Message = $script:TaskRefusedText })))) }
-        'ended' { @("[10:00:01] [INFO ] checks on $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Message = 'not started' })))) }
-        default { @("[10:00:01] [INFO ] checks on $HostName", '[10:00:02] [INFO ] The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.', "[10:09:00] [OK   ] upgraded $HostName", ('RESULT_JSON:' + (ConvertTo-Json -Compress -InputObject ([ordered]@{ Status = $ok; Message = '' })))) }
+        'refused' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = 'Error'; Message = (Protect-Text $script:TaskRefusedText); TaskNotStarted = $true }))) }
+        'refused-old' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = 'Error'; Message = (Protect-Text $script:TaskRefusedText) }))) }
+        'ended' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Message = 'not started' }))) }
+        'started-old' { @((& $say 'INFO' "checks on $HostName"), (& $say 'INFO' $script:TaskStartedText), (& $say 'OK' "upgraded $HostName"), (& $res ([ordered]@{ Status = $ok; Message = '' }))) }
+        default {
+            # in Invoke-RunLoop, a connector in its $Kept: the logs, as the helper's Write-Result adds them
+            $done = [ordered]@{ Status = $ok; Message = '' }
+            if ($Kept -is [hashtable] -and $Kept.ContainsKey($HostName)) {
+                $done['PasswordsInEventLog'] = @($Kept[$HostName])
+                if (-not $KeptOld -and @(@($Kept[$HostName]) | Where-Object { [string]$_ -like 'PowerShell event log*' }).Count) { $done['PasswordsInPowerShellLog'] = $true }
+            }
+            @((& $say 'INFO' "checks on $HostName"), 'RUNAS_TASK_STARTED', (& $say 'INFO' $script:TaskStartedText), (& $say 'OK' "upgraded $HostName"), (& $res $done)) }
     } }
-function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$Fail = @{}, [hashtable]$Later = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{}, [string]$Auth = 'Negotiate', [string]$ErrorLog = '', [bool]$NoErrorLog = $false, [string]$WriteFails = '', [string]$FirstHost = 'connector1.example.local', [int]$PerGroup = 2)
+function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$Fail = @{}, [hashtable]$Later = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{}, [bool]$KeptOld = $false, [string]$Auth = 'Negotiate', [string]$ErrorLog = '', [bool]$NoErrorLog = $false, [string]$WriteFails = '', [string]$FirstHost = 'connector1.example.local', [int]$PerGroup = 2)
     # $Services: the groups' Services ('' for none named; a text, or a list as a fleet file written
     # by hand may hold). $Services2: the second group's (TENANT2) Services, when it is given; then
     # $Services is the first group's only. $Fail: host -> 'refused', 'unreachable',
@@ -311,7 +362,10 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
     # did open (the copy to the connector, in WinRM and in SSH mode; in WinRM mode also the start
     # of the helper, or the collection of its result: the stand-in for Complete-ConnectorRun
     # throws).
-    # $Kept: host -> the event logs its result names (PasswordsInEventLog, -AllowPasswordsInEventLog).
+    # $Kept: host -> the event logs its result names (PasswordsInEventLog, -AllowPasswordsInEventLog),
+    # masked as the helper masks its result, with PasswordsInPowerShellLog (true) where the
+    # PowerShell event log is one of them, as the 1.5.7 helper says it; $KeptOld: without that
+    # field, as a helper before 1.5.7 (WinRM: the result read back; SSH: the helper's result line).
     # $Auth: the run's -Authentication value.
     # $FirstHost: the name of the first connector of the plan (TENANT1), as a fleet file gives it.
     # $PerGroup: the connectors in each of the two groups (two unless given): connector1 (named
@@ -335,7 +389,8 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
     # (Start-ConnectorRun, and so whatever it calls while a session is opened), which that
     # assignment takes, here as in a real run.
     # $Task: host -> 'started' (default), 'refused' or 'ended', what the helper does there with the
-    # domain admin account ($script:HelperLines)
+    # domain admin account ($script:HelperLines); 'started-old' and 'refused-old' as a helper before
+    # 1.5.7 says the same
     # $RunAsKind: '' no domain admin account (no Kerberos Auth), 'tenant' one per tenant (typed at the
     # SSH prompt), 'shared' one for both (-RunAsCredential), 'signin' the WinRM sign-in reused;
     # given to both groups, also when $Services2 gives them different Services
@@ -374,9 +429,15 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
     if ($LoopMode -eq 'WinRM') {
         function Complete-ConnectorRun { param($H)
             if ([string]$Later[[string]$H.X.Host] -eq 'collect') { throw 'the result could not be collected (made up)' }
-            if ([string]$Task[[string]$H.X.Host] -eq 'refused') { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = $script:TaskRefusedText } }
+            # the helper's result read back (its message masked there); TaskNotStarted only from a 1.5.7 helper
+            if ([string]$Task[[string]$H.X.Host] -eq 'refused') { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = (Protect-Text $script:TaskRefusedText); TaskNotStarted = $true } }
+            if ([string]$Task[[string]$H.X.Host] -eq 'refused-old') { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = (Protect-Text $script:TaskRefusedText) } }
             $o = [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' }); Before = $null; After = $null; InstallerExit = 0; PatchExit = 0; Message = '' }
-            if ($Kept.ContainsKey([string]$H.X.Host)) { $o | Add-Member -NotePropertyName PasswordsInEventLog -NotePropertyValue @($Kept[[string]$H.X.Host]) }
+            if ($Kept.ContainsKey([string]$H.X.Host)) {
+                $names = @($Kept[[string]$H.X.Host])
+                $o | Add-Member -NotePropertyName PasswordsInEventLog -NotePropertyValue @($names | ForEach-Object { Protect-Text ([string]$_) })
+                if (-not $KeptOld -and @($names | Where-Object { [string]$_ -like 'PowerShell event log*' }).Count) { $o | Add-Member -NotePropertyName PasswordsInPowerShellLog -NotePropertyValue $true }
+            }
             $o }
     }
     # SSH: the ssh process, its output the helper's
@@ -386,9 +447,10 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
         $tried.Add([string]$Conn.Host)
         $events.Add('start:' + [string]$Conn.Host)
         $out = (& $script:HelperLines ([string]$Conn.Host) ([string]$Task[[string]$Conn.Host]) $DryRun) -join "`r`n"
-        # the helper's output, read line by line (logged when the task-started line is read) or to the end
-        $rd = [pscustomobject]@{ R = [IO.StringReader]::new($out + "`r`n"); Ev = $events; H = [string]$Conn.Host }
-        $rd | Add-Member -MemberType ScriptMethod -Name ReadLine -Value { $l = $this.R.ReadLine(); if ($null -ne $l -and $l.Contains('The work is running on this server as a scheduled task under ')) { $this.Ev.Add('task:' + $this.H) }; return $l }
+        # the helper's output, read line by line (logged, once, when the line saying the task started
+        # is read: RUNAS_TASK_STARTED, or before 1.5.7 its message) or to the end
+        $rd = [pscustomobject]@{ R = [IO.StringReader]::new($out + "`r`n"); Ev = $events; H = [string]$Conn.Host; Seen = $false }
+        $rd | Add-Member -MemberType ScriptMethod -Name ReadLine -Value { $l = $this.R.ReadLine(); if ($null -ne $l -and -not $this.Seen -and ($l.Trim() -ceq 'RUNAS_TASK_STARTED' -or $l.Contains('The work is running on this server as a scheduled task under '))) { $this.Seen = $true; $this.Ev.Add('task:' + $this.H) }; return $l }
         $rd | Add-Member -MemberType ScriptMethod -Name ReadToEndAsync -Value { $this.R.ReadToEndAsync() }
         $pr = [pscustomobject]@{ StandardInput = [IO.StringWriter]::new(); StandardOutput = $rd; StandardError = [IO.StringReader]::new('') }
         $pr | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { }
@@ -420,7 +482,8 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
     $screen = @($other) + @($came | ForEach-Object { $(if ($null -eq $_) { 'null' } else { $_.GetType().Name }) + ': ' + [string]$_ })
     if ($console.ToString()) { $screen += 'Console: ' + $console.ToString().TrimEnd() }
     [pscustomobject]@{ Tried = (@($tried) -join ','); Status = (@($results | ForEach-Object { $_.Status }) -join ','); Rows = @($results); Stops = (@($said | Where-Object { $_ -like 'Stopping:*' }) -join ' | '); Said = @($said); Headings = @($headings); Screen = $screen; Written = @($written)
-        Waited = (@($said | Where-Object { $_ -like 'Waiting until *' } | ForEach-Object { ($_ -split ' ')[2] }) -join ','); Shown = @($shown); Events = (@($events) -join ','); Kept = (@($passwordsKept | ForEach-Object { $_.Host + '=' + (@($_.Logs) -join '+') }) -join ',') } }
+        Waited = (@($said | Where-Object { $_ -like 'Waiting until *' } | ForEach-Object { ($_ -split ' ')[2] }) -join ','); Shown = @($shown); Events = (@($events) -join ','); Kept = (@($passwordsKept | ForEach-Object { $_.Host + '=' + (@($_.Logs) -join '+') }) -join ',')
+        PsLog = (@($passwordsKept | ForEach-Object { $_.Host + '=' + $_.PowerShellLog }) -join ','); Advice = $(if ($passwordsKept.Count) { Get-PasswordChangeAdvice $passwordsKept } else { '' }) } }
 $script:All4 = 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local'
 $script:Stop1 = 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other connectors.'
 Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops the tenant and the run, in a dry run too (its reason read from ErrorDetails, or from the exception when there are none); a connector not reached stops only a real run, under each error id, code and category tried' {
@@ -1620,9 +1683,10 @@ Invoke-TestCase 'masking (2026-12-11): a password that holds white space is mask
                 Assert-Equal ($script:SecretValues -join '|') ('foo bar1|foo  bar|' + $sp + 'foobar|foobar|abcd|   ') "${n}: the order of the list"
                 # Fewer than 4 characters that are not white space: masked only as registered, never
                 # with its white space changed, so it hides no ordinary text; one of only white space
-                # not at all. The run's own messages are among that text: the stop after a refused
-                # WinRM sign-in or run-as task, and the wait for the task, read them (two letters
-                # and two spaces, as 'n  t', would otherwise hide 'n t' in 'sign in to').
+                # not at all. The run's own messages are among that text (two letters and two spaces,
+                # as 'n  t', would otherwise hide 'n t' in 'sign in to'). Up to 1.5.6 the stop after a
+                # refused WinRM sign-in or run-as task, and the wait for the task, read them; since
+                # 1.5.7 they read marks set apart from the messages, which are only shown.
                 $script:SecretValues.Clear(); Register-Secret ('a b' + $sp); Register-Secret ($sp + $sp + 'cd'); Register-Secret ('    '); Register-Secret ($sp + 'ab' + $sp + 'c')
                 foreach ($t in "grab a`tbite", 'a  b c', "x`tcd y", 'abcd', "a    b`tc", "x ab`tc y", 'x ab  c y') { Assert-Equal (Protect-Text $t) $t "${n}: a password with fewer than 4 characters that are not white space, or one of only white space, hid ordinary text in '$t'" }
                 Assert-Equal (Protect-Text 'x a b y') 'x ********y' "${n}: a short trimmed password is still masked as registered (4 characters)"
@@ -1812,6 +1876,31 @@ Invoke-TestCase 'masking order (2026-12-11): the first SSH step''s message is ma
         $script:SecretValues.Clear()
         Assert-Equal (@(ConvertFrom-RemoteErrorText $x) -join ' / ') 'it said Pa55 / word-in-a-record there' 'nothing registered: the record as before'
     } finally { $script:SecretValues.Clear() }
+}
+Invoke-TestCase 'staging folder step over SSH (1.5.7): ''Nothing was copied.'' ends the message of a step that signed in and failed whatever password is registered (signed, could, prepare, over, but could, denied.), and not that of a step ssh could not sign in for; the message masked' {
+    $c = [pscustomobject]@{ Host = 'connector1.example.local'; SshUser = 'administrator' }
+    $err = "New-Item : Access to the path 'C:\ProgramData\AccessConnectorUpdate' is denied."
+    $raw = "signed in to connector1.example.local over SSH, but could not prepare C:\ProgramData\AccessConnectorUpdate: $err"
+    $step = { param($Result)
+        & {
+            function Invoke-SshPs { param($Conn, [string]$ScriptText, [int]$TimeoutSec, [switch]$ViaInput) $Result }
+            function Get-StageFolderScript { '' }
+            $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'; $SshKey = ''; $runAs = @{}
+            try { Send-PayloadSsh -Conn $c -T @{ Name = 'TENANT1' }; 'no error' } catch { $_.Exception.Message }
+        } }
+    try {
+        foreach ($pw in '', 'signed', 'could', 'prepare', 'over', 'but could', 'denied.') {
+            $script:SecretValues.Clear(); if ($pw) { Register-Secret $pw }
+            # the rule before 1.5.7, applied to the masked line: a full stop when it has none, then the words
+            $m = (Protect-Text $raw).TrimEnd(); if ($m -notmatch '[.!?]$') { $m += '.' }
+            $e = & $step ([pscustomobject]@{ ExitCode = 1; Lines = @(); Errors = @($err); TimedOut = $false })
+            Assert-Equal $e ($m + ' Nothing was copied.') "'$pw': signed in, the step failed"
+            if ($pw) { Assert-True ($e -cnotmatch (& $script:PasswordRx $pw)) "'$pw': not masked: $e" }
+            $e = & $step ([pscustomobject]@{ ExitCode = 255; Lines = @(); Errors = @('administrator@connector1.example.local: Permission denied (publickey).'); TimedOut = $false })
+            Assert-True ($e.StartsWith('cannot reach connector1.example.local ') -and $e -notmatch 'Nothing was copied') "'$pw': ssh did not sign in: $e"
+        }
+    } finally { $script:SecretValues.Clear() }
+    Assert-True (-not $orchText.Contains('-like "signed in to * over SSH, but could not prepare *"')) 'Send-PayloadSsh still matches the masked line'
 }
 # The orchestrator's part from the line after its '-Mode WinRM needs Windows' stop (this suite
 # runs where that stop would end a WinRM run) to the end of the prompts for passwords and accounts
@@ -2555,9 +2644,10 @@ Invoke-TestCase 'domain admin account with -Parallel over SSH: the first connect
     Assert-Equal $r.Status 'DryRunFailed,Error,Skipped,Skipped' 'ended, then refused: statuses'
 }
 Invoke-TestCase 'masking and the run''s stops (2026-12-11): with a password registered whose pieces are one or two letters with white space between them (n, two spaces, t; s, two spaces, a), a refused WinRM sign-in still stops the run (also a real one with -Parallel), a run-as task that cannot be started still stops it, and the first connector under a domain admin account is still waited for until its task has started' {
-    # The stops and the wait read the run's own messages after they are masked. Made-up
-    # passwords. Were the looser search run for these, 'n t' in 'sign in to' and 's a' in
-    # 'as a' would be masked, and nothing would stop.
+    # Up to 1.5.6 the stops and the wait read the run's own messages after they were masked;
+    # since 1.5.7 they read marks kept apart from them (the next cases). Made-up passwords. Were
+    # the looser search run for these, 'n t' in 'sign in to' and 's a' in 'as a' would be masked
+    # (and, up to 1.5.6, nothing would have stopped).
     $sp = ' '
     try {
         foreach ($pw in ('n' + $sp + $sp + 't'), ('t' + $sp + $sp + 't'), ('s' + $sp + $sp + 'a'), ('in' + "`t" + 'o')) {
@@ -2576,6 +2666,183 @@ Invoke-TestCase 'masking and the run''s stops (2026-12-11): with a password regi
             Assert-Equal ($r.Tried + ' | ' + $r.Waited + ' | ' + $r.Status) ($script:All4 + ' | connector1.example.local,connector3.example.local | DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed') "'$l', the wait for the task"
         }
     } finally { $script:SecretValues.Clear() }
+}
+Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that is a word of the message (sign, Could, over, WinRM, in to, task, start), a refused WinRM sign-in still stops the run as designed: in a dry run and a real run, with -ContinueOtherTenants (only that tenant), with -Parallel (also when the second connector refuses), with -ParallelTenants (with and without -ContinueOtherTenants), each stop said once and the others Skipped as not attempted; the message masked in the row, on screen and in the error log' {
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acmask_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        foreach ($pw in $script:WordPasswords) {
+            $script:SecretValues.Clear(); Register-Secret $pw
+            $rx = & $script:PasswordRx $pw
+            $row0 = Protect-Text $script:SignInRefusedText
+            Assert-True ($row0 -cnotmatch $rx) "'$pw': Protect-Text left it in the message: $row0"
+            foreach ($real in $false, $true) {
+                $what = "'$pw', " + $(if ($real) { 'real run' } else { 'dry run' })
+                $ok = $(if ($real) { 'Success' } else { 'DryRunPassed' })
+                $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real)
+                Assert-Equal $r.Tried 'connector1.example.local' "${what}: connectors tried"
+                Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' "${what}: statuses"
+                Assert-Equal $r.Stops $script:Stop1 "${what}: the stop"
+                Assert-Equal $r.Rows[0].Message $row0 "${what}: the row"
+                foreach ($i in 1..3) { Assert-Equal $r.Rows[$i].Message $script:NotAttempted "${what}: row $i" }
+                # -ContinueOtherTenants: only TENANT1 stops; TENANT2 goes on
+                $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real) -ContinueOtherTenants $true
+                Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector4.example.local' "${what}, -ContinueOtherTenants: connectors tried"
+                Assert-Equal $r.Status "Error,Skipped,$ok,$ok" "${what}, -ContinueOtherTenants: statuses"
+                Assert-Equal $r.Stops 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other TENANT1 connectors.' "${what}, -ContinueOtherTenants: the stop"
+                Assert-Equal $r.Rows[1].Message $script:NotAttempted "${what}, -ContinueOtherTenants: the other TENANT1 connector"
+                # -Parallel: the connectors not yet started are left alone
+                $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real) -Parallel $true
+                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:Stop1) "${what}, -Parallel"
+                $r = Invoke-RunLoop -Fail @{ 'connector2.example.local' = 'refused' } -DryRun (-not $real) -Parallel $true
+                Assert-Equal ($r.Tried + ' | ' + $r.Status) "connector1.example.local,connector2.example.local | $ok,Error,Skipped,Skipped" "${what}, -Parallel, the second refused"
+                Assert-Equal $r.Stops 'Stopping: connector2.example.local refused the WinRM sign-in with the account given, so it is not tried on the other connectors.' "${what}, -Parallel, the second refused: the stop"
+                # -ParallelTenants: the first of TENANT1 and of TENANT2 together; the one not yet
+                # started is left alone, and so is every later one (with -ContinueOtherTenants, only TENANT1's)
+                $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real) -ParallelTenants $true
+                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:Stop1) "${what}, -ParallelTenants"
+                Assert-Equal $r.Rows[0].Message $row0 "${what}, -ParallelTenants: the row"
+                foreach ($i in 1..3) { Assert-Equal $r.Rows[$i].Message $script:NotAttempted "${what}, -ParallelTenants: row $i" }
+                $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real) -ParallelTenants $true -ContinueOtherTenants $true
+                Assert-Equal ($r.Tried + ' | ' + $r.Status) "connector1.example.local,connector3.example.local,connector4.example.local | Error,$ok,Skipped,$ok" "${what}, -ParallelTenants -ContinueOtherTenants"
+                Assert-Equal $r.Stops 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other TENANT1 connectors.' "${what}, -ParallelTenants -ContinueOtherTenants: the stop"
+                Assert-Equal $r.Rows[2].Message $script:NotAttempted "${what}, -ParallelTenants -ContinueOtherTenants: the other TENANT1 connector"
+            }
+            # with -ErrorLog: the failure's entry and its line on screen (the orchestrator's own
+            # Write-ErrorEntry) are masked, and the stop is as without the log
+            $f = Join-Path $w ('errors-' + [guid]::NewGuid().ToString('N') + '.log')
+            $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -ErrorLog $f
+            Assert-Equal ($r.Status + ' | ' + $r.Stops) ('Error,Skipped,Skipped,Skipped | ' + $script:Stop1) "'$pw', -ErrorLog: as without it"
+            $log = Get-Content -Raw -LiteralPath $f
+            Assert-True ($log -cnotmatch $rx) "'$pw': the error log holds the password: $log"
+            Assert-True ($log.Contains("[upgrade] connector1.example.local: $row0")) "'$pw': the row's entry is not in the error log: $log"
+            Assert-True (@($r.Said) -ccontains "connector1.example.local: $row0") "'$pw': the line on screen: $(@($r.Said) -join ' | ')"
+            # Say masks the stop on the screen as it masks every line
+            Assert-True ((Protect-Text $r.Stops) -cnotmatch $rx) "'$pw': the stop on the screen holds the password"
+        }
+    } finally { $script:SecretValues.Clear(); Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that is a word of the message (sign, Could, over, WinRM, in to, task, start), a run-as task that cannot be started still stops the run as designed: over SSH one at a time, with -Parallel and with -ParallelTenants, over WinRM one at a time and with -Parallel, in a dry run and a real run, -ContinueOtherTenants stopping only that tenant; the stop said once, the others Skipped as not attempted, the message masked in the row, on screen and in the error log' {
+    $runs = @(
+        @{ Label = 'SSH, one at a time'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'tenant' } },
+        @{ Label = 'SSH, -Parallel'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'tenant'; Parallel = $true } },
+        @{ Label = 'SSH, -RunAsCredential, -ParallelTenants'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'shared'; ParallelTenants = $true } },
+        @{ Label = 'WinRM, -RunAsCredential, one at a time'; Args = @{ LoopMode = 'WinRM'; RunAsKind = 'shared' } },
+        @{ Label = 'WinRM, -RunAsCredential, -Parallel'; Args = @{ LoopMode = 'WinRM'; RunAsKind = 'shared'; Parallel = $true } })
+    $w = Join-Path ([IO.Path]::GetTempPath()) ('acmask_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
+    try {
+        foreach ($pw in $script:WordPasswords) {
+            $script:SecretValues.Clear(); Register-Secret $pw
+            $rx = & $script:PasswordRx $pw
+            $row0 = Protect-Text $script:TaskRefusedText
+            Assert-True ($row0 -cnotmatch $rx) "'$pw': Protect-Text left it in the message: $row0"
+            foreach ($real in $false, $true) {
+                $what = "'$pw', " + $(if ($real) { 'real run' } else { 'dry run' })
+                $ok = $(if ($real) { 'Success' } else { 'DryRunPassed' })
+                foreach ($run in $runs) {
+                    $a = $run.Args
+                    $r = Invoke-RunLoop @a -DryRun (-not $real) -Task @{ 'connector1.example.local' = 'refused' }
+                    $l = "${what}, $($run.Label)"
+                    Assert-Equal $r.Tried 'connector1.example.local' "${l}: connectors tried"
+                    Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' "${l}: statuses"
+                    Assert-Equal $r.Stops $script:StopTask "${l}: the stop"
+                    Assert-Equal $r.Rows[0].Message $row0 "${l}: the row"
+                    foreach ($i in 1..3) { Assert-Equal $r.Rows[$i].Message $script:NotAttempted "${l}: row $i" }
+                }
+                # -ContinueOtherTenants, one at a time: only TENANT1 stops
+                $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -DryRun (-not $real) -ContinueOtherTenants $true -Task @{ 'connector1.example.local' = 'refused' }
+                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ("connector1.example.local,connector3.example.local,connector4.example.local | Error,Skipped,$ok,$ok | " + $script:StopTask) "${what}, -ContinueOtherTenants"
+                # -ParallelTenants -ContinueOtherTenants: the first of TENANT2 refused; TENANT1 goes on
+                $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true -ContinueOtherTenants $true -DryRun (-not $real) -Task @{ 'connector3.example.local' = 'refused' }
+                Assert-Equal ($r.Tried + ' | ' + $r.Status) "connector1.example.local,connector3.example.local,connector2.example.local | $ok,Error,$ok,Skipped" "${what}, -ParallelTenants -ContinueOtherTenants"
+                Assert-Equal $r.Stops 'Stopping: the task could not be started on connector3.example.local with the account given, so it is not tried on the other connectors.' "${what}, -ParallelTenants -ContinueOtherTenants: the stop"
+            }
+            # with -ErrorLog, in each of the runs above: the failure's entry and its line on screen
+            # (the orchestrator's own Write-ErrorEntry, '<host>: Error - <message>') are masked, and
+            # the stop is as without the log
+            foreach ($run in $runs) {
+                $a = $run.Args
+                $f = Join-Path $w ('errors-' + [guid]::NewGuid().ToString('N') + '.log')
+                $r = Invoke-RunLoop @a -Task @{ 'connector1.example.local' = 'refused' } -ErrorLog $f
+                $l = "'$pw', $($run.Label), -ErrorLog"
+                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:StopTask) "${l}: as without it"
+                $log = Get-Content -Raw -LiteralPath $f
+                Assert-True ($log -cnotmatch $rx) "${l}: the error log holds the password: $log"
+                Assert-True ($log.Contains("[upgrade] connector1.example.local: Error - $row0")) "${l}: the row's entry is not in the error log: $log"
+                Assert-True (@($r.Said) -ccontains "connector1.example.local: Error - $row0") "${l}: the line on screen: $(@($r.Said) -join ' | ')"
+                Assert-True (@($r.Said | Where-Object { (Protect-Text $_) -cmatch $rx }).Count -eq 0) "${l}: a line on the screen holds the password"
+            }
+        }
+    } finally { $script:SecretValues.Clear(); Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase 'masking and the wait (1.5.7): with a password registered that is a word of the helper''s message (task, work, this, server, running, under, scheduled task), the first connector under a domain admin account is still waited for only until its task has started (RUNAS_TASK_STARTED), and the others start then, as designed; the message is still shown, masked, and the line for the orchestrator is not' {
+    $c = { param([string]$List) ($List -split ',' | ForEach-Object { $_ -replace '\.example\.local$', '' }) -join ',' }
+    try {
+        foreach ($pw in 'task', 'work', 'this', 'server', 'running', 'under', 'scheduled task') {
+            $script:SecretValues.Clear(); Register-Secret $pw
+            $rx = & $script:PasswordRx $pw
+            $said = '[10:00:02] [INFO ] ' + (Protect-Text $script:TaskStartedText)
+            Assert-True (-not $said.Contains('The work is running on this server as a scheduled task under ')) "'$pw' does not hide the helper's message, so this case tests nothing"
+            $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true
+            Assert-Equal ($r.Tried + ' | ' + $r.Waited + ' | ' + $r.Status + ' | ' + $r.Stops) ($script:All4 + ' | connector1.example.local,connector3.example.local | DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed | ') "'$pw', SSH, -Parallel"
+            Assert-Equal (& $c $r.Events) 'start:connector1,task:connector1,start:connector2,start:connector3,task:connector3,start:connector4' "'$pw', SSH, -Parallel: the order"
+            Assert-True (@($r.Shown) -cnotcontains 'RUNAS_TASK_STARTED') "'$pw': the line for the orchestrator is shown"
+            Assert-Equal @($r.Shown | Where-Object { $_ -ceq $said }).Count 4 "'$pw': the helper's message, masked, once for each connector"
+            Assert-True (@($r.Shown | Where-Object { $_ -cmatch $rx }).Count -eq 0) "'$pw': a line shown holds the password"
+            $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true
+            Assert-Equal ($r.Tried + ' | ' + $r.Waited) 'connector1.example.local,connector3.example.local,connector2.example.local,connector4.example.local | connector1.example.local,connector3.example.local' "'$pw', SSH, -ParallelTenants"
+            Assert-Equal (& $c $r.Events) 'start:connector1,task:connector1,start:connector3,task:connector3,start:connector2,start:connector4' "'$pw', SSH, -ParallelTenants: the order"
+            $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true
+            Assert-Equal ($r.Tried + ' | ' + $r.Waited + ' | ' + $r.Status) ($script:All4 + ' | connector1.example.local | DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed') "'$pw', WinRM, -RunAsCredential, -Parallel"
+        }
+        # a helper before 1.5.7 (no RUNAS_TASK_STARTED): its message, when it is not masked, still counts
+        $script:SecretValues.Clear()
+        $old = @{ 'connector1.example.local' = 'started-old'; 'connector2.example.local' = 'started-old'; 'connector3.example.local' = 'started-old'; 'connector4.example.local' = 'started-old' }
+        $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -Task $old
+        Assert-Equal ($r.Waited + ' | ' + (& $c $r.Events)) 'connector1.example.local,connector3.example.local | start:connector1,task:connector1,start:connector2,start:connector3,task:connector3,start:connector4' 'a helper before 1.5.7'
+    } finally { $script:SecretValues.Clear() }
+}
+Invoke-TestCase 'Test-TaskNotStarted (1.5.7): the helper''s field TaskNotStarted decides; a result without it, from a helper before 1.5.7, is judged by its message' {
+    Assert-True (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = '********'; TaskNotStarted = $true })) 'the field, the message masked whole'
+    Assert-True (Test-TaskNotStarted ('{"Status":"Error","Message":"Could not ******** the ******** as EXAMPLE\\admin: x","TaskNotStarted":true}' | ConvertFrom-Json)) 'the field, read back from the result line'
+    Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskRefusedText; TaskNotStarted = $false }))) 'the field false: the message does not count'
+    Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskRefusedText; TaskNotStarted = 'false' }))) 'the field as the text false'
+    Assert-True (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskRefusedText })) 'no field: the message (a helper before 1.5.7)'
+    Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Unhealthy'; Message = 'only 2 of 3 services running' }))) 'another result'
+    Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = 'the task as EXAMPLE\admin ended without a result; see C:\x.log on this server' }))) 'a task that started and ended without a result'
+    Assert-True (-not (Test-TaskNotStarted $null)) 'no result'
+    # a helper before 1.5.7, its message masked: still not stopped on, as before 1.5.7 (the field is what fixes it)
+    Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = 'Could not ******** the task as EXAMPLE\admin: x' }))) 'no field, the message masked'
+    # in the start loop: a helper before 1.5.7 still stops the run by its message
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Task @{ 'connector1.example.local' = 'refused-old' }
+    Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:StopTask) 'a helper before 1.5.7, over SSH'
+    $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'refused-old' }
+    Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:StopTask) 'a helper before 1.5.7, over WinRM, -Parallel'
+}
+Invoke-TestCase 'summary CSV (1.5.7): the rows written to it keep their eight columns, in order, whatever stopped the run (what stopped it is kept apart from the rows)' {
+    $want = '"Tenant","Connector","Status","From","To","InstallerExit","PatchExit","Message"'
+    try {
+        $script:SecretValues.Clear(); Register-Secret 'task'
+        $all = @(
+            @{ Label = 'all passed'; R = (Invoke-RunLoop) },
+            @{ Label = 'WinRM refused'; R = (Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' }) },
+            @{ Label = 'WinRM refused, real, -Parallel'; R = (Invoke-RunLoop -Fail @{ 'connector2.example.local' = 'refused' } -DryRun $false -Parallel $true) },
+            @{ Label = 'task refused over SSH'; R = (Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Task @{ 'connector1.example.local' = 'refused' }) },
+            @{ Label = 'task refused over SSH, -Parallel'; R = (Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -Task @{ 'connector1.example.local' = 'refused' }) },
+            @{ Label = 'task refused over WinRM'; R = (Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Task @{ 'connector1.example.local' = 'refused' }) })
+        foreach ($x in $all) {
+            $r = $x.R
+            Assert-Equal @($r.Rows).Count 4 "$($x.Label): rows"
+            foreach ($row in $r.Rows) { Assert-Equal (@($row.PSObject.Properties.Name) -join ',') 'Tenant,Connector,Status,From,To,InstallerExit,PatchExit,Message' "$($x.Label): the columns of the row for $($row.Connector)" }
+            $lines = @($r.Rows | ConvertTo-Csv -NoTypeInformation)
+            Assert-Equal $lines[0] $want "$($x.Label): the CSV header"
+            Assert-Equal $lines.Count 5 "$($x.Label): the CSV lines"
+        }
+    } finally { $script:SecretValues.Clear() }
+    Assert-True ($orchText.Contains('$row = [pscustomobject]@{ Tenant=$t.Name; Connector=$x.Host; Status=''Skipped''; From=''''; To=''''; InstallerExit=''''; PatchExit=''''; Message='''' }') -and $orchText.Contains('$results | Export-Csv -LiteralPath $csv -NoTypeInformation')) 'the row or the CSV written from it changed'
+    # two rows with the same values are two keys of the table that holds what stopped them
+    $a = [pscustomobject]@{ Tenant = 'TENANT1'; Connector = 'connector1.example.local'; Status = 'Error' }; $b = [pscustomobject]@{ Tenant = 'TENANT1'; Connector = 'connector1.example.local'; Status = 'Error' }
+    $k = @{}; $k[$a] = 'winrm'
+    Assert-True ($k.ContainsKey($a) -and -not $k.ContainsKey($b) -and [string]$k[$b] -eq '') 'two rows with the same values share a key'
 }
 Invoke-TestCase 'domain admin account with -Parallel over SSH: a helper that ends before its task proves nothing, so the next connector under the account is waited for too' {
     $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -Task @{ 'connector1.example.local' = 'ended' }
@@ -2610,10 +2877,15 @@ Invoke-TestCase 'domain admin account: nothing is waited for one connector at a 
     Assert-Equal $r.Waited '' 'no account: connectors waited for'
     Assert-Equal $r.Tried $script:All4 'no account: connectors tried'
 }
-Invoke-TestCase 'domain admin account with -Parallel over SSH: the helper''s output is shown whole and in order, the lines read while waiting first' {
+Invoke-TestCase 'domain admin account with -Parallel over SSH: the helper''s output is shown whole and in order, the lines read while waiting first; its RESULT_JSON and RUNAS_TASK_STARTED lines are not shown' {
     $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true
-    $want = @(foreach ($n in 1..4) { $h = "connector$n.example.local"; @(& $script:HelperLines $h 'started' $true) | Where-Object { -not $_.StartsWith('RESULT_JSON:') } })
+    $want = @(foreach ($n in 1..4) { $h = "connector$n.example.local"; @(& $script:HelperLines $h 'started' $true) | Where-Object { -not $_.StartsWith('RESULT_JSON:') -and $_ -cne 'RUNAS_TASK_STARTED' } })
     Assert-Equal (@($r.Shown | Where-Object { $_ }) -join ' / ') ($want -join ' / ') 'the lines shown'
+    Assert-True (@(& $script:HelperLines 'c1' 'started' $true) -ccontains 'RUNAS_TASK_STARTED') 'the stand-in does not write the line, so this case tests nothing'
+    # one connector at a time: the lines are read by Complete-ConnectorRun alone
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant
+    Assert-True (@($r.Shown) -cnotcontains 'RUNAS_TASK_STARTED' -and @($r.Shown | Where-Object { $_ -like 'RESULT_JSON:*' }).Count -eq 0) "one at a time: a line for the orchestrator is shown: $(@($r.Shown) -join ' / ')"
+    Assert-Equal @($r.Shown | Where-Object { $_ -like '*The work is running on this server*' }).Count 4 'one at a time: the helper''s own message, once for each connector'
 }
 Invoke-TestCase 'domain admin account over WinRM: -RunAsCredential is waited for in the job''s output and a refused one leaves the others alone; the sign-in reused is not waited for' {
     $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'refused' }
@@ -2629,9 +2901,16 @@ Invoke-TestCase 'domain admin account over WinRM: -RunAsCredential is waited for
 Invoke-TestCase 'domain admin account: the line waited for is the helper''s, said only once its task has started; the account key is set per run (static)' {
     $i = $helperText.IndexOf('Start-ScheduledTask -TaskName $taskName -ErrorAction Stop'); $j = $helperText.IndexOf('Say "The work is running on this server as a scheduled task under $RunAsUser. Its output follows."')
     Assert-True ($i -gt 0 -and $j -gt $i) 'the helper does not say the line after Start-ScheduledTask'
+    # 1.5.7: RUNAS_TASK_STARTED, written as it is, between the two and nowhere else in the helper
+    $k = $helperText.IndexOf("Write-Host 'RUNAS_TASK_STARTED'")
+    Assert-True ($k -gt $i -and $k -lt $j -and $helperText.IndexOf("Write-Host 'RUNAS_TASK_STARTED'", $k + 1) -lt 0 -and @([regex]::Matches($helperText, 'RUNAS_TASK_STARTED')).Count -eq @([regex]::Matches($helperText, "Write-Host 'RUNAS_TASK_STARTED'")).Count + 1) 'the helper does not write RUNAS_TASK_STARTED once, as it is, after Start-ScheduledTask and before its message (its help names it too)'
     Assert-True ($helperText.Contains('$msg = Protect-Text ("Could not start the task as $RunAsUser" + '': '' +')) 'the helper''s task error is not the one waited for'
+    Assert-True ($helperText.Contains('Message=$msg; TaskNotStarted=$true })')) 'the helper''s result for a task that could not be started has no TaskNotStarted'
     Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'started' $true) -join "`n")) } }) 'started' 'the helper''s line'
     Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'refused' $true) -join "`n")) } }) 'refused' 'the helper''s error'
+    # a helper before 1.5.7: its message, and its result without the field
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'started-old' $true) -join "`n")) } }) 'started' 'the line of a helper before 1.5.7'
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'refused-old' $true) -join "`n")) } }) 'refused' 'the error of a helper before 1.5.7'
     Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new("only a line`n") } }) 'ended' 'no result'
     Assert-True ($orchText.Contains('$key = if ($RunAsCredential) { ''RunAsCredential'' } elseif ($Mode -eq ''WinRM'') { '''' } else { "tenant:$($t.Name)" }')) 'the account key'
     Assert-True ($orchText.Contains('$runAs[$t.Name] = @{ User = $rc.UserName; Password = $rc.Password; Key = $key }')) 'the key is not kept with the account'
@@ -3167,6 +3446,178 @@ Invoke-TestCase 'helper: the result notes where -AllowPasswordsInEventLog let th
         Assert-Equal ([string](Write-Result -Result ([pscustomobject]@{ Status = 'Verified'; State = 1 }) -LogDir $null 6>&1)) 'RESULT_JSON:{"Status":"Verified","State":1}' 'Verify'
     } finally { $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
 }
+Invoke-TestCase 'helper (1.5.7): the result of a run-as task that could not be started carries TaskNotStarted as a JSON true, which masking leaves whole whatever password is registered (task, start, Could, true, TaskNotStarted), while the message is masked' {
+    try {
+        $script:PasswordLogNote = ''; $script:PasswordLogs = @()
+        foreach ($pw in 'task', 'start', 'Could', 'true', 'TaskNotStarted', 'Error') {
+            $script:SecretValues.Clear(); Register-Secret $pw
+            $msg = Protect-Text $script:TaskRefusedText
+            $line = [string](Write-Result -Result ([pscustomobject]@{ Status = 'Error'; Computer = 'CONNECTOR1'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = $msg; TaskNotStarted = $true }) -LogDir $null 6>&1)
+            Assert-True ($line.StartsWith('RESULT_JSON:') -and $line.EndsWith(',"TaskNotStarted":true}')) "'$pw': the line: $line"
+            $o = $line.Substring(12) | ConvertFrom-Json
+            Assert-True ($o.TaskNotStarted -eq $true -and (Test-TaskNotStarted $o)) "'$pw': read back, the field is not true: $line"
+            Assert-Equal $o.Status 'Error' "'$pw': the status"
+            Assert-True ([string]$o.Message -cnotmatch (& $script:PasswordRx $pw)) "'$pw': the message is not masked: $line"
+        }
+        # with the -AllowPasswordsInEventLog note the field is kept too
+        $script:SecretValues.Clear(); $script:PasswordLogNote = 'NOTE'; $script:PasswordLogs = @('Security event log (event 4688)')
+        $line = [string](Write-Result -Result ([pscustomobject]@{ Status = 'Error'; Message = 'm'; TaskNotStarted = $true }) -LogDir $null 6>&1)
+        Assert-Equal $line 'RESULT_JSON:{"Status":"Error","Message":"m; NOTE","TaskNotStarted":true,"PasswordsInEventLog":["Security event log (event 4688)"]}' 'with the note'
+    } finally { $script:SecretValues.Clear(); $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
+}
+# The helper's run-as block, from its start to the relay of the task's output, run with stand-ins
+# for Task Scheduler, the log writers, Say and Write-Host (which keeps each line written); 'exit 1'
+# becomes a throw. Its own Write-Result writes the result line. A keytab repair, so that no
+# secrets file is written.
+$i0 = $helperText.IndexOf('# ---- run as a one-time scheduled task under another account')
+$i1 = $(if ($i0 -ge 0) { $helperText.IndexOf('$script:RunAsSawResult = $false', $i0) } else { -1 })
+$script:RunAsBlock = $null
+if ($i0 -ge 0 -and $i1 -gt $i0) { $script:RunAsBlock = [scriptblock]::Create(($helperText.Substring($i0, $i1 - $i0) -creplace '\bexit 1\b', "throw 'EXIT 1'") + "`n}") }
+function Invoke-RunAsBlock { param([string]$Fails = '')
+    # $Fails: '' (the task starts), 'register' (Register-ScheduledTask refuses the account, as for
+    # a wrong password) or 'start' (Start-ScheduledTask fails after the task was registered)
+    if (-not $script:RunAsBlock) { throw "the run-as block was not found in the helper (from '# ---- run as a one-time scheduled task under another account' to its relay)" }
+    $out = [ordered]@{ Lines = [System.Collections.Generic.List[string]]::new(); Exit = $false; Error = ''; Audit = ''; Registered = 0; Unregistered = 0 }
+    $RunAsTask = $true; $RunAsUser = 'EXAMPLE\admin'; $RepairKeytab = $true; $RepairCertificate = $false; $CheckOnly = $false; $Schedule = $null
+    $RunAsPassword = [securestring]::new(); foreach ($ch in 'Made-up-Pw-1234'.ToCharArray()) { $RunAsPassword.AppendChar($ch) }
+    $here = Join-Path ([IO.Path]::GetTempPath()) 'AccessConnectorUpdate'; $logDir = Join-Path $here 'Logs'; $job = [pscustomobject]@{ DryRun = $false }
+    $script:TaskAuditLog = ''; $script:TaskErrorLog = ''; $script:PasswordLogNote = ''; $script:PasswordLogs = @()
+    function Write-Host { param($Object) $out.Lines.Add([string]$Object) }
+    function Say { param([string]$Message, [string]$Level = 'INFO') $out.Lines.Add(('[10:00:02] [{0,-5}] ' -f $Level) + (Protect-Text $Message)) }
+    function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) $out.Error = "[$Stage] $Message" }
+    function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail) $out.Audit = "$Outcome $Stage $Detail" }
+    function Get-ScheduledTask { param($TaskName, $ErrorAction) $null }
+    function Unregister-ScheduledTask { param($TaskName, $Confirm, $ErrorAction) $out.Unregistered++ }
+    function Protect-StageFolder { param($Path, $RunAs) 'ok' }
+    function New-ScheduledTaskAction { param($Execute, $Argument) [pscustomobject]@{ Execute = $Execute } }
+    function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) $null }
+    function Register-ScheduledTask { param($TaskName, $Action, $User, $Password, $RunLevel, $Principal, [switch]$Force, $ErrorAction)
+        if ($Fails -eq 'register') { throw 'The user name or password is incorrect.' }
+        $out.Registered++ }
+    function Start-ScheduledTask { param($TaskName, $ErrorAction) if ($Fails -eq 'start') { throw 'The task could not be started.' } }
+    function Remove-Item { param($LiteralPath, [switch]$Force, $ErrorAction) }
+    try { . $script:RunAsBlock } catch { if ($_.Exception.Message -eq 'EXIT 1') { $out.Exit = $true } else { throw } }
+    [pscustomobject]$out }
+Invoke-TestCase 'helper, run-as task (1.5.7): its own start block, run with stand-ins, writes RUNAS_TASK_STARTED before its message once the task has started, and a result line with TaskNotStarted (true) when the task could not be registered or started, whatever word password is registered (task, start, Could, sign); the orchestrator reads both' {
+    try {
+        foreach ($pw in '', 'task', 'start', 'Could', 'sign') {
+            $script:SecretValues.Clear(); if ($pw) { Register-Secret $pw }
+            $rx = $(if ($pw) { & $script:PasswordRx $pw } else { '\A\z' })
+            foreach ($fails in 'register', 'start') {
+                $what = "'$pw', the task could not be $(if ($fails -eq 'register') { 'registered' } else { 'started' })"
+                $r = Invoke-RunAsBlock -Fails $fails
+                Assert-True $r.Exit "${what}: the block did not end with exit 1"
+                $res = @($r.Lines | Where-Object { $_.StartsWith('RESULT_JSON:') })
+                Assert-True ($res.Count -eq 1 -and @($r.Lines) -cnotcontains 'RUNAS_TASK_STARTED') "${what}: the lines: $(@($r.Lines) -join ' / ')"
+                $o = $res[0].Substring(12) | ConvertFrom-Json
+                Assert-True ($o.TaskNotStarted -eq $true -and $o.Status -eq 'Error') "${what}: the result: $($res[0])"
+                Assert-True (Test-TaskNotStarted $o) "${what}: the orchestrator does not take it for a task that could not be started"
+                Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@($r.Lines) -join "`n")) } }) 'refused' "${what}: the wait"
+                if ($pw) { Assert-True ([string]$o.Message -cnotmatch $rx -and $r.Error -cnotmatch $rx -and $r.Audit -cnotmatch $rx) "${what}: not masked: $($o.Message) | $($r.Error) | $($r.Audit)" }
+                Assert-True ([string]$o.Message -like '*EXAMPLE\admin: *' -and $r.Error.StartsWith('[runas] ') -and $r.Audit.StartsWith('FAILED runas ')) "${what}: the message, the error entry or the audit entry: $($o.Message) | $($r.Error) | $($r.Audit)"
+                Assert-Equal "$($r.Registered)|$($r.Unregistered)" $(if ($fails -eq 'register') { '0|0' } else { '1|1' }) "${what}: registered and removed again"
+            }
+            $r = Invoke-RunAsBlock
+            Assert-True (-not $r.Exit -and $r.Registered -eq 1 -and $r.Unregistered -eq 0) "'$pw', started: exit $($r.Exit), registered $($r.Registered), removed $($r.Unregistered)"
+            Assert-Equal @($r.Lines | Where-Object { $_.StartsWith('RESULT_JSON:') }).Count 0 "'$pw', started: a result line"
+            $k = [array]::IndexOf(@($r.Lines), 'RUNAS_TASK_STARTED')
+            Assert-True ($k -ge 0 -and $k -lt @($r.Lines).Count - 1 -and @($r.Lines)[$k + 1] -ceq ('[10:00:02] [INFO ] ' + (Protect-Text 'The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.'))) "'$pw', started: RUNAS_TASK_STARTED, then the message: $(@($r.Lines) -join ' / ')"
+            Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@($r.Lines) -join "`n")) } }) 'started' "'$pw', started: the wait"
+        }
+    } finally { $script:SecretValues.Clear(); $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
+}
+Invoke-TestCase 'event-log advice (1.5.7): the helper says in PasswordsInPowerShellLog, from its own list before the result is masked, that the PowerShell event log may keep the passwords, and the relay keeps or sets it; the orchestrator reads it (Test-PasswordsInPowerShellLog), so a password that is part of that log''s name (Shell, event, Power, PowerShell event) no longer leaves the run-as account out of the advice; a result without the field is judged by the names' {
+    $ml = 'PowerShell event log (module logging)'; $cl = 'Security event log (event 4688)'
+    $tail = ', and the Windows password of the account a scheduled task ran as (-RunAsCredential, its prompt, or the WinRM sign-in), which the PowerShell event log keeps too.'
+    $res = { param($Message) [string](Write-Result -Result ([pscustomobject]@{ Status = 'Success'; Message = $Message }) -LogDir $null 6>&1) }
+    try {
+        foreach ($pw in '', 'Shell', 'event', 'Power', 'PowerShell event') {
+            $script:SecretValues.Clear(); if ($pw) { Register-Secret $pw }
+            if ($pw) { Assert-True ((Protect-Text $ml) -notlike 'PowerShell event log*') "'$pw' does not hide the name, so this case tests nothing" }
+            # the helper's result line
+            $script:PasswordLogNote = Get-PasswordLogNote @($ml, $cl); $script:PasswordLogs = @($ml, $cl)
+            $line = & $res ''
+            $o = $line.Substring(12) | ConvertFrom-Json
+            Assert-True ($o.PasswordsInPowerShellLog -eq $true -and (Test-PasswordsInPowerShellLog $o)) "'$pw': the field: $line"
+            Assert-Equal @($o.PasswordsInEventLog).Count 2 "'$pw': the logs named"
+            $script:PasswordLogNote = Get-PasswordLogNote @($cl); $script:PasswordLogs = @($cl)
+            $line = & $res ''
+            Assert-True (-not $line.Contains('PasswordsInPowerShellLog') -and -not (Test-PasswordsInPowerShellLog ($line.Substring(12) | ConvertFrom-Json))) "'$pw', the command lines only: $line"
+            # the relay: the task's result as the task masked it; this process under module logging
+            $script:PasswordLogNote = Get-PasswordLogNote @($ml); $script:PasswordLogs = @($ml)
+            $task = (& $res 'keytab rebuilt').Substring(12)
+            $rel = Add-TaskPasswordLog $task
+            Assert-True (Test-PasswordsInPowerShellLog ($rel | ConvertFrom-Json)) "'$pw', relayed: $rel"
+            $rel = Add-TaskPasswordLog '{"Status":"Success","Message":"keytab rebuilt"}'
+            Assert-True (($rel | ConvertFrom-Json).PasswordsInPowerShellLog -eq $true) "'$pw', a result that names no log (a keytab repair checks nothing in its task): $rel"
+            # the task found module logging (its field), this process the command lines only: kept
+            $script:PasswordLogNote = Get-PasswordLogNote @($cl); $script:PasswordLogs = @($cl)
+            $rel = Add-TaskPasswordLog $task
+            Assert-True (($rel | ConvertFrom-Json).PasswordsInPowerShellLog -eq $true) "'$pw', the task's field: $rel"
+            $script:PasswordLogNote = ''; $script:PasswordLogs = @()
+            # the orchestrator's start loop and its advice at the end, over WinRM and SSH: the
+            # results' log names masked as the helper masks them
+            foreach ($mode in 'WinRM', 'SSH') {
+                $r = Invoke-RunLoop -LoopMode $mode -DryRun $false -Kept @{ 'connector2.example.local' = @($cl); 'connector3.example.local' = @($ml, $cl) }
+                Assert-Equal $r.PsLog 'connector2.example.local=False,connector3.example.local=True' "'$pw', ${mode}: what each result says"
+                Assert-True ($r.Advice.EndsWith($tail)) "'$pw', ${mode}: the advice leaves out the run-as account: $($r.Advice)"
+                $r = Invoke-RunLoop -LoopMode $mode -DryRun $false -Kept @{ 'connector2.example.local' = @($cl) }
+                Assert-True ($r.Advice.EndsWith('as this run used them.')) "'$pw', ${mode}, the command lines only: $($r.Advice)"
+                # a helper before 1.5.7 (no field): judged by the names, which a password can hide
+                $r = Invoke-RunLoop -LoopMode $mode -DryRun $false -KeptOld $true -Kept @{ 'connector3.example.local' = @($ml) }
+                Assert-Equal $r.PsLog "connector3.example.local=$(-not $pw)" "'$pw', ${mode}, a helper before 1.5.7"
+            }
+        }
+        Assert-True (-not (Test-PasswordsInPowerShellLog ([pscustomobject]@{ PasswordsInEventLog = @($ml); PasswordsInPowerShellLog = $false }))) 'the field false: the names do not count'
+        Assert-True (Test-PasswordsInPowerShellLog ([pscustomobject]@{ PasswordsInEventLog = @($cl, $ml) })) 'no field: the names'
+        Assert-True (-not (Test-PasswordsInPowerShellLog ([pscustomobject]@{ PasswordsInEventLog = @('Power******** event log (module logging)') }))) 'no field, the name masked (as before 1.5.7)'
+        Assert-True (-not (Test-PasswordsInPowerShellLog ([pscustomobject]@{ Status = 'Success' })) -and -not (Test-PasswordsInPowerShellLog $null)) 'no logs, no result'
+        # Get-PasswordChangeAdvice: PowerShellLog decides; an entry without it is judged by its Logs
+        $one = { param($Logs, $Ps) $o = [pscustomobject]@{ Host = 'connector3.example.local'; Logs = @($Logs) }; if ($null -ne $Ps) { $o | Add-Member -NotePropertyName PowerShellLog -NotePropertyValue $Ps }; $o }
+        Assert-True ((Get-PasswordChangeAdvice @((& $one @('Power******** event log (module logging)') $true))).EndsWith($tail)) 'PowerShellLog true, the name masked'
+        Assert-True ((Get-PasswordChangeAdvice @((& $one @($ml) $false))).EndsWith('as this run used them.')) 'PowerShellLog false'
+        Assert-True ((Get-PasswordChangeAdvice @((& $one @($ml) $null))).EndsWith($tail)) 'no PowerShellLog: the name'
+        Assert-True ($helperText.Contains("if (Test-PowerShellLogListed `$script:PasswordLogs) { `$Result | Add-Member -NotePropertyName 'PasswordsInPowerShellLog' -NotePropertyValue `$true -Force }") -and $orchText.Contains('PowerShellLog = (Test-PasswordsInPowerShellLog $r)')) 'the helper does not set the field in Write-Result, or the start loop does not read it'
+    } finally { $script:SecretValues.Clear(); $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
+}
+Invoke-TestCase 'helper, certificate change (1.5.7): the vendor script''s exit code and its failure line are read from its output before any password is masked in it, so a password that is part of those words (EXIT, VENDOR, Failed, install, Kerberos Auth, Service), registered or as the PFX password, hides neither; what is kept is masked' {
+    $sec = { param([string]$P) $s = [securestring]::new(); foreach ($ch in $P.ToCharArray()) { $s.AppendChar($ch) }; $s }
+    $worked = "Updating the configuration...`r`nthe service already exists`r`n__VENDOR_EXIT__=1`r`n"
+    $failed = "Importing the certificate...`r`nFailed to install the Kerberos Auth Service`r`n__VENDOR_EXIT__=0`r`n"
+    try {
+        $script:SecretValues.Clear()
+        $o = Read-VendorCertOutput -Text $worked -Password (& $sec 'Pfx-Pass-1234')
+        Assert-Equal "$($o.Code)|$($o.Failed)" '1|False' 'nothing masked: a change that worked'
+        Assert-Equal $o.Text $worked 'nothing masked: the output kept'
+        $o = Read-VendorCertOutput -Text $failed -Password (& $sec 'Pfx-Pass-1234')
+        Assert-Equal "$($o.Code)|$($o.Failed)" '0|True' 'nothing masked: a change that failed'
+        $o = Read-VendorCertOutput -Text "no end line`r`n" -Password (& $sec 'Pfx-Pass-1234')
+        Assert-True ($null -eq $o.Code -and -not $o.Failed) "no exit line: code '$($o.Code)', failed $($o.Failed)"
+        foreach ($pw in 'EXIT', 'VENDOR', '__VENDOR_EXIT__', 'Failed', 'install', 'Kerberos Auth', 'Service') {
+            $rx = & $script:PasswordRx $pw
+            # registered, as the run's other passwords are
+            $script:SecretValues.Clear(); Register-Secret $pw
+            $o = Read-VendorCertOutput -Text $worked -Password (& $sec 'Pfx-Pass-1234')
+            Assert-Equal "$($o.Code)|$($o.Failed)" '1|False' "'$pw' registered: a change that worked"
+            Assert-True ($o.Text -cnotmatch $rx) "'$pw' registered: not masked in the output kept: $($o.Text)"
+            $o = Read-VendorCertOutput -Text $failed -Password (& $sec 'Pfx-Pass-1234')
+            Assert-Equal "$($o.Code)|$($o.Failed)" '0|True' "'$pw' registered: a change that failed"
+            Assert-True ($o.Text -cnotmatch $rx) "'$pw' registered: not masked in the output kept: $($o.Text)"
+            # as the PFX password, which is masked first, whatever its length
+            $script:SecretValues.Clear()
+            $o = Read-VendorCertOutput -Text $failed -Password (& $sec $pw)
+            Assert-Equal "$($o.Code)|$($o.Failed)" '0|True' "'$pw' as the PFX password: a change that failed"
+            Assert-True (-not $o.Text.Contains($pw)) "'$pw' as the PFX password: not masked in the output kept: $($o.Text)"
+        }
+        # a PFX password too short to mask reliably: only the two lines are kept
+        $o = Read-VendorCertOutput -Text ("the password ab was used`r`n" + $failed) -Password (& $sec 'ab')
+        Assert-Equal "$($o.Code)|$($o.Failed)" '0|True' 'a short PFX password: what the script said'
+        Assert-Equal $o.Text "(output not kept: the password is too short to mask reliably)`r`n__VENDOR_EXIT__=0`r`nFailed to install the Kerberos Auth Service" 'a short PFX password: the output kept'
+    } finally { $script:SecretValues.Clear() }
+    # Invoke-VendorCertImport takes both from it, and reads no text of its own for them
+    $fn = [string]($hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-VendorCertImport' }, $true)).Extent.Text
+    Assert-True ($fn.Contains('$seen = Read-VendorCertOutput -Text') -and $fn.Contains('$r.Code = $seen.Code; $r.Failed = $seen.Failed; $r.Text = $seen.Text') -and -not $fn.Contains('__VENDOR_EXIT__=(') -and -not $fn.Contains("-match 'Failed to install")) 'Invoke-VendorCertImport does not take the exit code and the failure line from Read-VendorCertOutput'
+}
 Invoke-TestCase 'helper: the run-as task''s result, relayed, gets the logs and the note of the process that started it (a keytab repair checks nothing in its task); one that names them already is relayed as it is' {
     $ml = 'PowerShell event log (module logging)'; $cl = 'Security event log (event 4688)'
     $noteML = Get-PasswordLogNote @($ml)
@@ -3178,15 +3629,18 @@ Invoke-TestCase 'helper: the run-as task''s result, relayed, gets the logs and t
         Assert-Equal (Add-TaskPasswordLog $task) $task 'no note'
         # a keytab repair: this process was given the run-as password under module logging; the task checked nothing
         $script:PasswordLogNote = $noteML; $script:PasswordLogs = @($ml)
-        Assert-Equal (Add-TaskPasswordLog $task) ('{"Status":"Success","Computer":"C1","Before":{"InstalledVersion":"1"},"Message":"keytab rebuilt; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}') 'keytab repair'
-        Assert-Equal (Add-TaskPasswordLog '{"Status":"DryRunPassed","Message":""}') ('{"Status":"DryRunPassed","Message":"' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}') 'an empty message'
-        # the task saw the same policy: as it is, with one note
-        foreach ($same in @(('{"Status":"Success","Message":"done; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}'), ('{"Status":"Success","Message":"' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}'))) {
-            Assert-Equal (Add-TaskPasswordLog $same) $same 'already noted' }
+        Assert-Equal (Add-TaskPasswordLog $task) ('{"Status":"Success","Computer":"C1","Before":{"InstalledVersion":"1"},"Message":"keytab rebuilt; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}') 'keytab repair'
+        Assert-Equal (Add-TaskPasswordLog '{"Status":"DryRunPassed","Message":""}') ('{"Status":"DryRunPassed","Message":"' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}') 'an empty message'
+        # the task saw the same policy: as it is, with one note (1.5.7: with PasswordsInPowerShellLog,
+        # which a result of the 1.5.7 helper carries; one without it gets it)
+        foreach ($same in @(('{"Status":"Success","Message":"done; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}'), ('{"Status":"Success","Message":"' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}'))) {
+            Assert-Equal (Add-TaskPasswordLog $same) $same 'already noted'
+            $without = $same.Replace(',"PasswordsInPowerShellLog":true', '')
+            Assert-Equal (Add-TaskPasswordLog $without) $same 'already noted, without the field' }
         # the task saw the command lines only, this process module logging too (set for the signed-in user only): one note naming both
         $script:PasswordLogNote = Get-PasswordLogNote @($ml, $cl); $script:PasswordLogs = @($ml, $cl)
         $both = Add-TaskPasswordLog ('{"Status":"Unhealthy","Message":"only 2 of 3 services running; ' + (Get-PasswordLogNote @($cl)) + '","PasswordsInEventLog":["' + $cl + '"]}')
-        Assert-Equal $both ('{"Status":"Unhealthy","Message":"only 2 of 3 services running; -AllowPasswordsInEventLog: the passwords of this run may be kept in the Security event log (event 4688) and the PowerShell event log (module logging) of this server; change them","PasswordsInEventLog":["' + $cl + '","' + $ml + '"]}') 'one note naming both'
+        Assert-Equal $both ('{"Status":"Unhealthy","Message":"only 2 of 3 services running; -AllowPasswordsInEventLog: the passwords of this run may be kept in the Security event log (event 4688) and the PowerShell event log (module logging) of this server; change them","PasswordsInEventLog":["' + $cl + '","' + $ml + '"],"PasswordsInPowerShellLog":true}') 'one note naming both'
         # a dry run where this process saw only the command lines: no log, its note added once
         $script:PasswordLogNote = '-AllowPasswordsInEventLog: this server keeps process command lines; a real run keeps the passwords in its Security event log (event 4688)'; $script:PasswordLogs = @()
         Assert-Equal (Add-TaskPasswordLog '{"Status":"DryRunPassed","Message":""}') ('{"Status":"DryRunPassed","Message":"' + $script:PasswordLogNote + '","PasswordsInEventLog":[]}') 'a dry run, command lines'
@@ -3203,11 +3657,12 @@ Invoke-TestCase 'helper: the run-as task''s result, relayed, gets the logs and t
         $script:PasswordLogNote = $noteML; $script:PasswordLogs = @($ml); $script:RunAsSawResult = $false; $script:RunAsStatus = ''
         & $relay 'Keytab rebuilt.'
         & $relay ('RESULT_JSON:' + $task)
-        Assert-Equal ($script:relayed -join ' | ') ('Keytab rebuilt. | RESULT_JSON:{"Status":"Success","Computer":"C1","Before":{"InstalledVersion":"1"},"Message":"keytab rebuilt; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"]}') 'the relayed lines'
+        Assert-Equal ($script:relayed -join ' | ') ('Keytab rebuilt. | RESULT_JSON:{"Status":"Success","Computer":"C1","Before":{"InstalledVersion":"1"},"Message":"keytab rebuilt; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}') 'the relayed lines'
         Assert-Equal "$($script:RunAsSawResult)|$($script:RunAsStatus)" 'True|Success' 'the status read'
         $r = $script:relayed[1].Substring(12) | ConvertFrom-Json
         $kept = @($r.PasswordsInEventLog | Where-Object { $_ })
         Assert-True ((Get-PasswordChangeAdvice @([pscustomobject]@{ Host = 'connector1.example.local'; Logs = $kept })).EndsWith('which the PowerShell event log keeps too.')) 'the advice does not name the run-as account'
+        Assert-True ((Get-PasswordChangeAdvice @([pscustomobject]@{ Host = 'connector1.example.local'; Logs = $kept; PowerShellLog = (Test-PasswordsInPowerShellLog $r) })).EndsWith('which the PowerShell event log keeps too.')) 'the advice, from the field, does not name the run-as account'
     } finally { $script:PasswordLogNote = ''; $script:PasswordLogs = @(); $script:RunAsSawResult = $false; $script:RunAsStatus = '' }
 }
 Invoke-TestCase 'helper: the audit line names the policies -AllowPasswordsInEventLog overrode, and only then' {
@@ -4134,6 +4589,127 @@ Invoke-TestCase 'a connector listed twice: Verify only reads, so it notes the co
     Assert-True ($r.Code -eq 0 -and $r.Text -notmatch 'listed more than once') "a connector listed once is noted: $($r.Text)"
 }
 Remove-Item -LiteralPath $twiceFleet -Force -ErrorAction SilentlyContinue
+
+# ---------------------------------------------------------------- two fleet entries of one Name (1.5.7)
+# TENANT1 (Kerberos Auth, connector1), TENANT2 (connector3) and tenant1 (connector2, with a
+# misspelt setting): two entries of one Name, compared without regard to letter case.
+$dupFleet = Join-Path $fd 'fleet.dupname.psd1'
+$plain3 = "Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant2-es-config.json'; Services = 'DirectorySyncService,UserAuthService,VirtualAppService'"
+# the second entry of the Name has a configuration file of its own (so its draft row differs from TENANT1's)
+$plain3b = "Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant1-es-config.json'; Services = 'DirectorySyncService,UserAuthService,VirtualAppService'"
+[IO.File]::WriteAllText($dupFleet, @"
+@{
+    InstallScript = 'Silent Install\Install-AccessConnector.ps1'
+    Tenants = @(
+        @{ Name = 'TENANT1'; $kerb; Services = 'DirectorySyncService,UserAuthService,KerberosAuthService,VirtualAppService'
+           Connectors = @( @{ Host = 'connector1.example.local' } ) }
+        @{ Name = 'TENANT2'; $plain3
+           Connectors = @( @{ Host = 'connector3.example.local' } ) }
+        @{ Name = 'tenant1'; $plain3b; ProxyHots = 'proxy.example.local'
+           Connectors = @( @{ Host = 'connector2.example.local' } ) }
+    )
+}
+"@)
+$script:NameRule = 'Each fleet entry needs a Name of its own\. Names are compared without regard to letter case and to spaces before or after them\.'
+$script:NameRefusal = $script:NameRule + ' A run keeps the passwords, the accounts, the checks of the settings and files, and the stop after a failure by Name, so two entries of one Name would be mixed\. Nothing was contacted:'
+foreach ($f in 'Installers/Access-Connector-Installer.exe','Configs/tenant2-es-config.json','TrustedCerts/ca.pem','ChildCerts/connector.example.local.pfx') { $p = Join-Path $base $f; if (-not (Test-Path -LiteralPath $p)) { $null = New-Item -ItemType File -Force -Path $p } }
+Invoke-TestCase 'two fleet entries of one Name (1.5.7): a dry run, a real run, Stage, the repair modes and WinRM mode refuse the fleet file before the plan, any prompt or any connection, naming both entries; also when -Tenant selects neither; in both logs' {
+    $err = Join-Path $base 'dupname-errors.log'; $audit = Join-Path $base 'dupname-audit.log'
+    $runs = @(
+        @('-DryRun', '-ErrorLog', $err, '-AuditLog', $audit),
+        @('-Yes'),
+        @(),
+        @('-ParallelTenants', '-DryRun'),
+        @('-Parallel', '-Yes'),
+        @('-Mode', 'Stage'),
+        @('-Mode', 'RepairKeytab', '-DryRun'),
+        @('-Mode', 'RepairKeytab'),
+        @('-Mode', 'RepairCertificate', '-DryRun'),
+        @('-Mode', 'RepairCertificate', '-Yes'),
+        @('-Mode', 'WinRM', '-DryRun'),
+        @('-Mode', 'WinRM', '-Yes'),
+        @('-Tenant', 'TENANT2', '-DryRun'),
+        @('-Tenant', 'TENANT1', '-Mode', 'Stage'),
+        @('-Connector', 'connector3.example.local', '-Mode', 'Stage'))
+    foreach ($a in $runs) {
+        Set-FakeSsh @{}; Clear-Calls
+        $r = Invoke-Tool (@('-Fleet', 'dupname') + $a) -NoInput
+        $what = $(if ($a.Count) { $a -join ' ' } else { 'a real run, no switches' })
+        Assert-True ($r.Code -eq 1) "${what}: exit $($r.Code): $($r.Text)"
+        Assert-True ($r.Text -match ($script:NameRefusal + " 'TENANT1' \(entry 1\), 'tenant1' \(entry 3\)")) "${what}: no refusal naming both entries: $($r.Text)"
+        Assert-True ($r.Text -notmatch "'TENANT2'") "${what}: an entry with a Name of its own is named"
+        Assert-True ($r.Text -notmatch 'PLAN - mode' -and $r.Text -notmatch 'SSH sign-in check' -and $r.Text -notmatch 'Type YES' -and $r.Text -notmatch 'no terminal to type it in' -and $r.Text -notmatch 'needs Windows') "${what}: it went on to the plan, a check, a prompt or another refusal: $($r.Text)"
+        Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) "${what}: ssh or scp was called"
+    }
+    $el = Get-Content -Raw -LiteralPath $err
+    Assert-True ($el -match ('\[fleet\] ' + $script:NameRule) -and $el -match "'TENANT1' \(entry 1\), 'tenant1' \(entry 3\)") "error log: $el"
+    $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
+    Assert-True ($line -match ' outcome=FAILED ' -and $line -match ' stage=fleet ' -and $line -match "'TENANT1' \(entry 1\), 'tenant1' \(entry 3\)") "audit line: $line"
+}
+Invoke-TestCase 'two fleet entries of one Name (1.5.7): the same case twice, spaces around one Name, and an entry with no Name are refused too' {
+    $one = "Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant2-es-config.json'; Services = 'DirectorySyncService,UserAuthService'"
+    $cases = [ordered]@{
+        'same' = @{ Body = "@{ Name = 'TENANT1'; $one; Connectors = @( @{ Host = 'connector1.example.local' } ) }`n@{ Name = 'TENANT1'; $one; Connectors = @( @{ Host = 'connector2.example.local' } ) }"; Want = "'TENANT1' \(entry 1\), 'TENANT1' \(entry 2\)" }
+        'space' = @{ Body = "@{ Name = 'TENANT2'; $one; Connectors = @( @{ Host = 'connector3.example.local' } ) }`n@{ Name = 'TENANT1'; $one; Connectors = @( @{ Host = 'connector1.example.local' } ) }`n@{ Name = ' TENANT1 '; $one; Connectors = @( @{ Host = 'connector2.example.local' } ) }"; Want = "'TENANT1' \(entry 2\), ' TENANT1 ' \(entry 3\)" }
+        'noname' = @{ Body = "@{ Name = 'TENANT1'; $one; Connectors = @( @{ Host = 'connector1.example.local' } ) }`n@{ $one; Connectors = @( @{ Host = 'connector2.example.local' } ) }"; Want = 'entry 2 has no Name' }
+    }
+    foreach ($k in $cases.Keys) {
+        $file = Join-Path $fd "fleet.dup$k.psd1"
+        [IO.File]::WriteAllText($file, "@{`n    InstallScript = 'Silent Install\Install-AccessConnector.ps1'`n    Tenants = @(`n" + $cases[$k].Body + "`n    )`n}`n")
+        try {
+            foreach ($a in @(@('-DryRun'), @('-Mode', 'Stage'), @('-Mode', 'WinRM', '-DryRun'))) {
+                Set-FakeSsh @{}; Clear-Calls
+                $r = Invoke-Tool (@('-Fleet', "dup$k") + $a) -NoInput
+                Assert-True ($r.Code -eq 1 -and $r.Text -match ($script:NameRefusal + ' ' + $cases[$k].Want)) "${k}, $($a -join ' '): $($r.Text)"
+                Assert-True (@(Get-Calls $sshLog).Count -eq 0 -and @(Get-Calls $scpLog).Count -eq 0) "${k}, $($a -join ' '): ssh or scp was called"
+            }
+        } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+    }
+}
+Invoke-TestCase 'two fleet entries of one Name (1.5.7): Verify reads each connector with its own entry, so it notes the fleet file and goes on: each line under its own entry, each entry''s unknown settings named; -Tenant selects both' {
+    New-VerifyResult 'connector1.example.local' $four
+    New-VerifyResult 'connector2.example.local' $three
+    New-VerifyResult 'connector3.example.local' $three
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Fleet', 'dupname', '-Mode', 'Verify')
+    Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match ('\[WARN +\] \[note\] ' + $script:NameRule + " Verify reads each connector with its own entry, so its report is not changed by this; SSH, WinRM, Stage and the repair modes refuse this fleet file: 'TENANT1' \(entry 1\), 'tenant1' \(entry 3\)")) "no note: $($r.Text)"
+    Assert-True ($r.Text -match '\[OK +\] TENANT1 +connector1\.example\.local' -and $r.Text -match '\[OK +\] TENANT2 +connector3\.example\.local' -and $r.Text -match '\[OK +\] tenant1 +connector2\.example\.local') "not each under its own entry: $($r.Text)"
+    # the misspelt setting of the second entry of the Name is named (by the entry, not by the Name)
+    Assert-True ($r.Text -match '\[note\] tenant1: unknown fleet setting\(s\) ignored: ProxyHots') "the second entry's unknown setting is not named: $($r.Text)"
+    $r = Invoke-Tool @('-Fleet', 'dupname', '-Mode', 'Verify', '-Tenant', 'TENANT1')
+    Assert-True ($r.Code -eq 0 -and $r.Text -match '\[OK +\] TENANT1 +connector1\.example\.local' -and $r.Text -match '\[OK +\] tenant1 +connector2\.example\.local' -and $r.Text -notmatch 'connector3\.example\.local') "-Tenant TENANT1: $($r.Text)"
+}
+Invoke-TestCase 'two fleet entries of one Name (1.5.7): Discover notes the fleet file and goes on; its draft never gives two groups one Group name (the second entry of the Name, with other settings, gets a name of its own), and its import writes a fleet file whose Names are distinct' {
+    $out = Join-Path $base 'sheets/dupname-draft.csv'
+    Set-FakeSsh @{}; Clear-Calls
+    $r = Invoke-Tool @('-Fleet', 'dupname', '-Mode', 'Discover', '-ExportCsv', $out)
+    Assert-True ($r.Code -eq 0) "exit $($r.Code): $($r.Text)"
+    Assert-True ($r.Text -match ('\[WARN +\] \[note\] ' + $script:NameRule + " Discover reads each connector with its own entry; in the draft, entries of one Name become one Group when their settings are the same, and otherwise one of them gets a Group name of its own \(the name with -2 added\); SSH, WinRM, Stage and the repair modes refuse this fleet file: 'TENANT1' \(entry 1\), 'tenant1' \(entry 3\)")) "no note: $($r.Text)"
+    $rows = @(Import-Csv -LiteralPath $out)
+    $groups = @($rows | ForEach-Object { $_.Group })
+    Assert-Equal ($groups -join ',') 'TENANT1,TENANT2,tenant1-2' 'the Group names in the draft'
+    # imported (the stand-in ssh finds no connector, so Services is filled in by hand)
+    foreach ($x in $rows) { $x.Services = 'DirectorySyncService,UserAuthService' }
+    $good = Join-Path $base 'sheets/dupname-good.csv'; $rows | Export-Csv -LiteralPath $good -NoTypeInformation -Encoding utf8BOM
+    $new = Join-Path $base 'sheets/fleet.from-dupname.psd1'
+    $i = Invoke-Tool @('-ImportFleet', $good, '-FleetConfig', $new) -NoInput
+    Assert-True ($i.Code -eq 0) "import: exit $($i.Code): $($i.Text)"
+    $names = @((Import-PowerShellDataFile -LiteralPath $new).Tenants | ForEach-Object { [string]$_.Name })
+    Assert-Equal ($names -join ',') 'TENANT1,TENANT2,tenant1-2' 'the Names written'
+    Assert-Equal @(Get-FleetNameProblems @((Import-PowerShellDataFile -LiteralPath $new).Tenants)).Count 0 'two Names written are one'
+}
+Invoke-TestCase 'fleet entry names (1.5.7): spaces around a Name are not part of it: -Tenant selects the entry by the Name without them, and the run shows it so' {
+    $file = Join-Path $fd 'fleet.padded.psd1'
+    [IO.File]::WriteAllText($file, "@{`n    InstallScript = 'Silent Install\Install-AccessConnector.ps1'`n    Tenants = @(`n        @{ Name = ' TENANT2 '; $plain3; Connectors = @( @{ Host = 'connector3.example.local' } ) }`n    )`n}`n")
+    try {
+        New-VerifyResult 'connector3.example.local' $three
+        Set-FakeSsh @{}; Clear-Calls
+        $r = Invoke-Tool @('-Fleet', 'padded', '-Mode', 'Verify', '-Tenant', 'TENANT2')
+        Assert-True ($r.Code -eq 0 -and $r.Text -notmatch 'Unknown tenant' -and $r.Text -match '\[OK +\] TENANT2 +connector3\.example\.local' -and $r.Text -notmatch '\[note\] Each fleet entry') "exit $($r.Code): $($r.Text)"
+    } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+}
+Remove-Item -LiteralPath $dupFleet -Force -ErrorAction SilentlyContinue
 
 # ---------------------------------------------------------------- -Connector names that select nothing
 Invoke-TestCase '-Connector: a host not in the fleet file, or in a group -Tenant leaves out, stops the run before any connector is contacted; case does not matter' {

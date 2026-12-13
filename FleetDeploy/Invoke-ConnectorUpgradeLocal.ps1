@@ -35,7 +35,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.5.6'
+$script:Version  = '1.5.7'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -199,7 +199,7 @@ function Show-Help {
     Write-UiCmd "Select-String -Path .\Logs\connector-upgrade-audit.log ' outcome=FAILED ' |"
     Write-UiCmd '    Select-Object -Last 5 -ExpandProperty Line'
     Write-UiSection 'OUTPUT'
-    Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. Exit code 0 = success, 1 = failed.'
+    Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. When the work runs in the run-as task (-RunAsTask or -RunAsUser; not a certificate repair, which runs without it, nor an upgrade with -Schedule, where -RunAsUser is the scheduled job''s account), also a line RUNAS_TASK_STARTED once that task has started, which the orchestrator waits for; when it could not be started, the RESULT_JSON line carries TaskNotStarted (true). Where -AllowPasswordsInEventLog let the run go on, the result names the event logs that may keep the passwords (PasswordsInEventLog), and carries PasswordsInPowerShellLog (true) when the PowerShell event log is one of them. Exit code 0 = success, 1 = failed.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog; default Logs\connector-upgrade-audit.log beside this script): one key=value line per run, appended, never truncated, under a header line written once when the file is made. A run refused for its switches says why in its detail. Error log (-ErrorLog; default Logs\connector-upgrade-errors.log): the detail of each failure, one line each, appended; where an error was caught, also its line, statement and call stack. Passwords are masked in both, as on screen, also where the white space inside one was changed (two spaces made one, a tab, a line break). A password shorter than 4 characters, or of only white space, is masked only in the vendor installer''s logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
@@ -882,17 +882,32 @@ function Invoke-VendorCertImport { param([string]$Root, [string]$PfxPath, [secur
         $r.TimedOut = $true; $plain = $null; return $r
     }
     $p.WaitForExit()
-    $text = ([string]$so.Result) + "`r`n" + ([string]$se.Result)
-    # mask the password itself whatever its length, then everything else this script knows as a secret
-    if ($plain -and $plain.Length -ge 4) { $text = $text.Replace($plain, '********') } elseif ($plain) { $text = '(output not kept: the password is too short to mask reliably)' + $(if ($text -match '__VENDOR_EXIT__=(-?\d+)') { "`r`n__VENDOR_EXIT__=" + $Matches[1] } else { '' }) + $(if ($text -match 'Failed to install the Kerberos Auth Service') { "`r`nFailed to install the Kerberos Auth Service" } else { '' }) }
     $plain = $null
-    $r.Text = Protect-Text $text
-    if ($r.Text -match '__VENDOR_EXIT__=(-?\d+)') { $r.Code = [int]$Matches[1] }
-    # The vendor script prints this whenever its configuration step (which holds the import) fails.
-    # Its exit code is NOT a sign of failure: with -updateConfiguration the last thing it runs is
-    # the service wrapper's "install", which reports an error because the service already exists.
-    $r.Failed = [bool]($r.Text -match 'Failed to install the Kerberos Auth Service')
+    $seen = Read-VendorCertOutput -Text (([string]$so.Result) + "`r`n" + ([string]$se.Result)) -Password $Password
+    $r.Code = $seen.Code; $r.Failed = $seen.Failed; $r.Text = $seen.Text
     return $r }
+function Read-VendorCertOutput { param([string]$Text, [securestring]$Password)
+    # What the vendor installKerberosAuthService.bat said (Invoke-VendorCertImport), and its output
+    # to keep. Code: the exit code it echoed (__VENDOR_EXIT__=<n>), or $null when that line is
+    # missing (it did not run to its end). Failed: it printed 'Failed to install the Kerberos Auth
+    # Service', which it does whenever its configuration step (which holds the import) fails. Its
+    # exit code is NOT a sign of failure: with -updateConfiguration the last thing it runs is the
+    # service wrapper's "install", which reports an error because the service already exists.
+    # Both are read from the output as it came, before any password is masked in it (1.5.7):
+    # a password that is part of those words ('EXIT', 'Service') would hide them, and a change that
+    # worked would be taken for one that did not run to its end, or a failed one for a success.
+    # Text: the output with the PFX password ($Password) masked whatever its length, then every
+    # password this script knows; when the PFX password is too short to mask reliably, only those
+    # two lines are kept.
+    $o = @{ Code = $null; Failed = $false; Text = '' }
+    if ($Text -match '__VENDOR_EXIT__=(-?\d+)') { $o.Code = [int]$Matches[1] }
+    $o.Failed = [bool]($Text -match 'Failed to install the Kerberos Auth Service')
+    $plain = ConvertTo-PlainText $Password
+    if ($plain -and $plain.Length -ge 4) { $Text = $Text.Replace($plain, '********') }
+    elseif ($plain) { $Text = '(output not kept: the password is too short to mask reliably)' + $(if ($null -ne $o.Code) { "`r`n__VENDOR_EXIT__=" + $o.Code } else { '' }) + $(if ($o.Failed) { "`r`nFailed to install the Kerberos Auth Service" } else { '' }) }
+    $plain = $null
+    $o.Text = Protect-Text $Text
+    return $o }
 function Get-FolderPrint { param([string]$Dir)
     # name -> "length:sha256" for every file below a folder (logs left out)
     $map = @{}
@@ -1228,6 +1243,11 @@ function Get-PasswordLogNote { param([string[]]$Logs)
     # The note a result carries where -AllowPasswordsInEventLog let the run go on and $Logs (the
     # event logs, as Get-PasswordLogCheck names them) may keep the passwords.
     return ('-AllowPasswordsInEventLog: the passwords of this run may be kept in the ' + (@($Logs) -join ' and the ') + ' of this server; change them') }
+function Test-PowerShellLogListed { param([string[]]$Logs)
+    # True when $Logs, this script's own list of the event logs that may keep the passwords (as
+    # Get-PasswordLogCheck names them, before anything is masked), holds the PowerShell event log
+    # (module logging). Write-Result and Add-TaskPasswordLog say so in PasswordsInPowerShellLog.
+    return [bool]@(@($Logs) | Where-Object { [string]$_ -like 'PowerShell event log*' }).Count }
 function Get-PasswordLogCheck { param([bool]$ParameterLogging, [bool]$CommandLineAuditing, [bool]$Allow, [bool]$DryRun)
     # What a run does where an event log would keep the passwords (Test-ParameterLogging,
     # Test-CommandLineAuditing). By default it is refused: Refuse is the message, Reason its short
@@ -1344,6 +1364,11 @@ function Write-Result { param($Result, [string]$LogDir)
     if ($script:PasswordLogNote -and $Result.PSObject.Properties['Message']) {
         $Result.Message = (@([string]$Result.Message, $script:PasswordLogNote) | Where-Object { $_ }) -join '; '
         $Result | Add-Member -NotePropertyName 'PasswordsInEventLog' -NotePropertyValue @($script:PasswordLogs) -Force
+        # PasswordsInPowerShellLog (1.5.7), only when it is so: the PowerShell event log is one of
+        # them, said apart from its name, which is masked below with the rest of the result, so a
+        # password that is part of the name ('Shell', 'event') cannot hide it from the orchestrator,
+        # whose advice then names the run-as account's password too.
+        if (Test-PowerShellLogListed $script:PasswordLogs) { $Result | Add-Member -NotePropertyName 'PasswordsInPowerShellLog' -NotePropertyValue $true -Force }
     }
     $json = $Result | ConvertTo-Json -Depth 6 -Compress
     $json = Protect-JsonText $json
@@ -1357,20 +1382,29 @@ function Add-TaskPasswordLog { param([string]$Json)
     # run-as password, and module logging set for the signed-in user only does not reach the
     # task's account. So this process's logs are added to the result's PasswordsInEventLog, and
     # the note in its message names them all, once. A result that names them all already, and
-    # anything that is not a result with a message, is relayed as it is.
+    # anything that is not a result with a message, is relayed as it is. PasswordsInPowerShellLog
+    # (1.5.7): kept as the task gave it, and set where this process's own logs hold the PowerShell
+    # event log (Test-PowerShellLogListed), from its own list: the task's log names are masked.
     if (-not $script:PasswordLogNote) { return $Json }
     try { $r = $Json | ConvertFrom-Json } catch { return $Json }
     if ($null -eq $r -or -not $r.PSObject.Properties['Message']) { return $Json }
     $had = @(); if ($r.PSObject.Properties['PasswordsInEventLog']) { $had = @(@($r.PasswordsInEventLog) | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
     $logs = @($had) + @(@($script:PasswordLogs) | Where-Object { $_ -and ($had -notcontains $_) })
+    $psLog = Test-PowerShellLogListed $script:PasswordLogs
+    $psSaid = [bool]$r.PSObject.Properties['PasswordsInPowerShellLog']
     $msg = [string]$r.Message
     $at = -1
     if ($msg.StartsWith('-AllowPasswordsInEventLog: ')) { $at = 0 } else { $at = $msg.LastIndexOf('; -AllowPasswordsInEventLog: ') }
-    if ($at -ge 0 -and $logs.Count -eq $had.Count) { return $Json }
-    if ($at -ge 0) { $msg = $msg.Substring(0, $at) }
-    $note = $script:PasswordLogNote; if ($logs.Count) { $note = Get-PasswordLogNote $logs }
-    $r.Message = (@($msg, $note) | Where-Object { $_ }) -join '; '
-    $r | Add-Member -NotePropertyName 'PasswordsInEventLog' -NotePropertyValue @($logs) -Force
+    if ($at -ge 0 -and $logs.Count -eq $had.Count) {
+        # named already: as it is, unless this process knows of the PowerShell event log and the field is missing
+        if ($psSaid -or -not $psLog) { return $Json }
+    } else {
+        if ($at -ge 0) { $msg = $msg.Substring(0, $at) }
+        $note = $script:PasswordLogNote; if ($logs.Count) { $note = Get-PasswordLogNote $logs }
+        $r.Message = (@($msg, $note) | Where-Object { $_ }) -join '; '
+        $r | Add-Member -NotePropertyName 'PasswordsInEventLog' -NotePropertyValue @($logs) -Force
+    }
+    if ($psLog) { $r | Add-Member -NotePropertyName 'PasswordsInPowerShellLog' -NotePropertyValue $true -Force }
     return ($r | ConvertTo-Json -Depth 6 -Compress) }
 function Get-TaskCommand { param([string]$ScriptPath, [string]$JobFile, [string]$SecretsFile, [string]$Extra, [switch]$AllowPasswordsInEventLog, [switch]$SkipDomainCheck, [string]$AuditLog, [string]$ErrorLog)
     # The command a one-time task runs (the run-as task, -Schedule): this script again under
@@ -1680,11 +1714,17 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         $startWhy = ((Protect-Text ([string]$startError.Exception.Message)) -replace '\s+', ' ').Trim()
         $msg = Protect-Text ("Could not start the task as $RunAsUser" + ': ' + $startWhy)
         Write-ErrorEntry $msg 'runas' -Record $startError
-        Write-Result -Result ([pscustomobject]@{ Status='Error'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$msg }) -LogDir $null
+        # TaskNotStarted, apart from the message, is what the orchestrator stops on (1.5.7): the
+        # message is masked, so a password that is one of its words ('task', 'start') would hide it.
+        Write-Result -Result ([pscustomobject]@{ Status='Error'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$msg; TaskNotStarted=$true }) -LogDir $null
         Write-AuditEntry 'FAILED' 'runas' $msg
         exit 1
     }
 
+    # The line the orchestrator waits for (Wait-RunAsTaskStart), written as it is: the message
+    # below is masked, so a password that is one of its words ('task', 'server') would hide it.
+    # It holds these fixed words only. (1.5.7; before, the orchestrator read the message.)
+    Write-Host 'RUNAS_TASK_STARTED'
     Say "The work is running on this server as a scheduled task under $RunAsUser. Its output follows."
     $script:RunAsSawResult = $false; $script:RunAsStatus = ''
     $relay = { param($line)
