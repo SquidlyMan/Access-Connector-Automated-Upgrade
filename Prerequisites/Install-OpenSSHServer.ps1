@@ -36,7 +36,7 @@ param(
 # were taken out; everything specific to a server is a parameter or is read from the server.
 
 $ErrorActionPreference = 'Stop'
-$script:Version   = '1.0.4'
+$script:Version   = '1.0.5'
 $script:UiWidth   = 78
 $script:Name      = 'Install-OpenSSHServer.ps1'
 $script:Started   = Get-Date
@@ -51,6 +51,7 @@ $script:AuditWritten = $false
 $script:LogWarned = $false
 $script:Problems  = New-Object System.Collections.Generic.List[string]
 $script:Warnings  = New-Object System.Collections.Generic.List[string]
+$script:HeldErrorLines = New-Object System.Collections.Generic.List[string]   # see Write-ErrorLogLines -Hold
 $script:Prefix    = ''
 $script:Session   = 'local'
 $script:OnWindows = $false
@@ -88,7 +89,7 @@ $script:UsedModules = @('CimCmdlets', 'Microsoft.PowerShell.Security', 'NetSecur
 $script:Pwsh7Note = 'With PowerShell 7 as the default shell, an upgrade of PowerShell 7 started from an SSH session stops pwsh.exe, which ends the session and the upgrade with it. Upgrade PowerShell 7 from the console, over WinRM, or from an SSH session that starts Windows PowerShell (ssh <server> powershell). The Access Connector tool needs no default shell change: it starts Windows PowerShell by name.'
 $script:R = [ordered]@{
     Computer = $env:COMPUTERNAME; Result = ''; OpenSSH = ''; Service = ''; HostKeys = ''
-    KeysAdded = 0; KeysInFile = 0; KeyFileAccess = ''; Firewall = ''; PasswordSignIn = ''
+    KeysAdded = 0; KeysInFile = 0; KeyFileAccess = ''; Firewall = ''; FirewallProfiles = ''; PasswordSignIn = ''
     DefaultShell = ''; Banner = ''; LoginAlert = ''; Restarted = ''; HostKey = ''; HostPublicKey = ''
     Problems = @(); Warnings = @()
 }
@@ -246,7 +247,7 @@ function Show-Help {
     Write-UiItem '1.' 'Installs the OpenSSH.Server Windows capability when there is no sshd service, from Windows Update or WSUS, or from -Source. This can take several minutes, and on Windows 10 and 11 often much longer. The install adds rule OpenSSH-Server-In-TCP, which lets TCP 22 in from any address. With -AllowFrom that rule is limited to those networks at once, before sshd first starts; if it cannot be limited it is disabled until step 4, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom it stays open to any address, and the run warns. Then C:\ProgramData\ssh is checked again and, when it is not there yet, made as sshd makes it, so that no other account can make it first (see IT DOES NOT LOCK YOU OUT).'
     Write-UiItem '2.' 'Checks the host keys. A key made by hand (ssh-keygen -A in an admin''s window) can carry an access entry for that admin which icacls /inheritance:r does not remove; sshd then refuses it and stops with "no hostkeys available". Such keys are reset to SYSTEM and Administrators only.'
     Write-UiItem '3.' 'Adds each key from -PublicKey and -PublicKeyFile that sshd does not yet read from C:\ProgramData\ssh\administrators_authorized_keys, the file OpenSSH reads for members of the local Administrators group, then limits that file to Administrators and SYSTEM: OpenSSH ignores it otherwise. A key counts as there only on a line sshd uses: not a # comment, and with nothing in front of it but options sshd accepts. A file saved as UTF-16 or with a byte-order mark, which sshd cannot read, is saved again as plain text; until it is, the keys sshd cannot read do not count.'
-    Write-UiItem '4.' 'With -AllowFrom, limits the OpenSSH-Server-In-TCP firewall rules to those networks, then reads back the rules Windows enforces. Windows lets a connection in when any enabled rule allows it, so a narrower rule added beside the original would limit nothing. A rule is limited before it is enabled: when none is enabled, OpenSSH-Server-In-TCP is enabled once it is limited, and a missing one is added already limited. Other enabled rules that let TCP 22 in from any address, whatever their name, are named. When sshd is not running yet (installed but never started, for example), an enabled rule that cannot be limited is disabled before step 6 starts sshd, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom no rule is added, enabled or changed: the run reads back which rules let TCP 22 in, and warns when none does.'
+    Write-UiItem '4.' 'With -AllowFrom, limits the OpenSSH-Server-In-TCP firewall rules to those networks, then reads back the rules Windows enforces. Windows lets a connection in when any enabled rule allows it, so a narrower rule added beside the original would limit nothing. A rule is limited before it is enabled: when none is enabled, OpenSSH-Server-In-TCP is enabled once it is limited, and a missing one is added already limited. Other enabled rules that let TCP 22 in from any address, whatever their name, are named. When sshd is not running yet (installed but never started, for example), an enabled rule that cannot be limited is disabled before step 6 starts sshd, and if it cannot be disabled either the run stops before sshd starts. Without -AllowFrom no rule is added, enabled or changed: the run reads back which rules let TCP 22 in, and warns when none does. Either way it reads which firewall profiles (Domain, Private, Public) Windows Firewall is on for: where it is off, no rule is in force, and the summary says NOT in force instead of In force (NOTES, Firewall off). This script never turns the firewall on.'
     Write-UiItem '5.' 'In sshd_config, sets PubkeyAuthentication yes and, unless -KeepPasswordSignIn, turns password and keyboard-interactive sign-in off when that is safe (see IT DOES NOT LOCK YOU OUT). The new file is tested with sshd -t first and not used if it fails; the old one is kept as sshd_config.bak-<date>. When sshd -t cannot test it (sshd.exe is not found, there are no host keys yet, as before sshd first starts, or sshd -t fails on the file in use too), the test is skipped with a warning, and the start or restart that follows is the only check. When there is no sshd_config yet (OpenSSH Server installed now, or installed but never started), it is first made from sshd_config_default beside sshd.exe, as sshd makes it on its first start, so that sshd first starts with the file as set here, not with the Windows default, which has password sign-in on. That copy of the default is not kept as a backup: there was no previous file. Without sshd_config_default, sshd makes the file at its start, with password sign-in on, and this step runs again right after that start.'
     Write-UiItem '6.' 'Sets the sshd service to start automatically and starts it, after steps 3 to 5, so that it starts with the key file, the firewall rule and sshd_config already in place. If it does not start and there are no host keys, they are made with ssh-keygen -A and the start is tried again. If it does not start with an sshd_config changed in step 5, the previous one is put back and sshd is started with it. When there was no sshd_config before the run, there is nothing to put back: the file stays as step 5 set it, sshd is left stopped, and the run ends FAILED.'
     Write-UiItem '7.' 'Applies -DefaultShell, -Banner and -LoginAlert when given.'
@@ -309,16 +310,17 @@ function Show-Help {
     Write-UiCaption '# say): see why, change nothing, keep the log elsewhere'
     Write-UiCmd '.\Install-OpenSSHServer.ps1 -WhatIf -AuditLog C:\Logs\ -ErrorLog C:\Logs\'
     Write-UiSection 'OUTPUT'
-    Write-UiText 'A line for each check and change, then a summary. Exit code 0 when every step succeeded (with -WhatIf: every check passed), otherwise 1.'
-    Write-UiText 'Exit codes do not come back through Invoke-Command, so in a remote session the script also returns one object: Computer, Result (SUCCESS, WHATIF or FAILED), OpenSSH, Service, HostKeys, KeysAdded, KeysInFile, KeyFileAccess, Firewall, PasswordSignIn, DefaultShell, Banner, LoginAlert, Restarted, HostKey, HostPublicKey, Problems and Warnings. Invoke-Command adds PSComputerName.'
+    Write-UiText 'A line for each check and change, then a summary. Exit code 0 when every step succeeded (with -WhatIf: every check passed), otherwise 1. A warning does not change the exit code: with -AllowFrom on a server where Windows Firewall is off, the rule is limited and the run can end 0, with a warning that the limit is not in force (NOTES, Firewall off).'
+    Write-UiText 'Exit codes do not come back through Invoke-Command, so in a remote session the script also returns one object: Computer, Result (SUCCESS, WHATIF or FAILED), OpenSSH, Service, HostKeys, KeysAdded, KeysInFile, KeyFileAccess, Firewall, FirewallProfiles, PasswordSignIn, DefaultShell, Banner, LoginAlert, Restarted, HostKey, HostPublicKey, Problems and Warnings. Firewall is the summary''s Firewall row. FirewallProfiles is the state of each profile: on, off, on-local-rules-ignored (on, with Group Policy ignoring local rules there) or unknown (not read), for example Domain:on,Private:off,Public:off; it is unreadable when no profile could be read. Invoke-Command adds PSComputerName.'
     Write-UiSection 'LOGGING'
-    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run, on every exit path: who ran it, how (local, ssh or remote), what changed and the outcome. Error log (-ErrorLog): one line per problem; for an unexpected error, a second line with the line of this script where it stopped and its statement. Both default to C:\ProgramData\ssh\logs\ on the server.'
+    Write-UiText 'Audit log (-AuditLog): one appended key=value line per run, on every exit path: who ran it, how (local, ssh or remote), what changed and the outcome; at its end the firewall state the run read, firewallProfiles= (the state of each profile, as FirewallProfiles under OUTPUT) and firewall= (the summary''s Firewall row: the rules read back, and NOT in force where the firewall is off), then warnings= (how many) and warn= (their text, one line, separated by |). Error log (-ErrorLog): one line per problem; for an unexpected error, a second line with the line of this script where it stopped and its statement; and one [WARN] line per warning, so a run that ends SUCCESS with a warning writes to it too. Line breaks, tabs and other control characters in what is logged become spaces, so each entry stays on its line. Both default to C:\ProgramData\ssh\logs\ on the server. A Group Policy startup run, whose screen nobody sees, keeps its warnings there. The [WARN] line of a warning given before C:\ProgramData\ssh is there waits until it is, or until the run ends, so that the log does not make that folder before the step that makes it (NOTES, Folder).'
     Write-UiText 'When C:\ProgramData\ssh is not safe to use (NOTES, Folder), no default log is written there, whatever stops the run: whoever can change that folder could send the lines to another file, such as a system file. The run says so once, and keeps only logs named with -AuditLog and -ErrorLog. Under Group Policy such a run leaves exit code 1 and no log: run it by hand with -WhatIf to see why (EXAMPLES).'
-    Write-UiText 'This script takes no password. Keys are shown and logged by fingerprint and comment, never in full; a long comment is cut short. Text that holds a private key, given as a key or as -AllowFrom, is refused without being shown or logged, and an -AllowFrom value that could be key data is not shown either.'
+    Write-UiText 'This script takes no password. Keys are shown and logged by fingerprint and comment, never in full; a long comment is cut short. Text that holds a private key, given as a key or as -AllowFrom, is refused without being shown or logged, and an -AllowFrom value that could be key data is not shown either. Each line is checked once more before it is written to a log: text that holds a private key is replaced whole, and key data (60 or more base64 characters in a row) by a mark.'
     Write-UiSection 'NOTES'
     Write-UiText ('Default shell. ' + $script:Pwsh7Note)
     Write-UiText 'Accounts. administrators_authorized_keys serves every member of the local Administrators group, which is what the Access Connector tool signs in with. For other accounts OpenSSH reads .ssh\authorized_keys in that user''s profile; this script does not write that file.'
-    Write-UiText 'Group Policy. When Group Policy manages a firewall profile and ignores local rules, the rule changed here has no effect on that profile; set the limit in that policy. The script says so when it sees this. With -AllowFrom the run then fails, because the limit is not in force; without it, that is a warning.'
+    Write-UiText 'Group Policy. When Group Policy manages a firewall profile and ignores local rules, the rule changed here has no effect on that profile; set the limit in that policy. The script says so when it sees this, and its In force line and Firewall row say that local rules are not in force on that profile. With -AllowFrom the run fails when the rule is then not in the policy Windows enforces, because the limit is not in force; otherwise, and without -AllowFrom, that is a warning.'
+    Write-UiText 'Firewall off. Where Windows Firewall is off for a profile, it filters nothing on networks of that type: no rule is in force there, the limit -AllowFrom sets included, whatever the rule says. The run names those profiles, with -AllowFrom as a warning (so also in the summary, the audit line and the error log); with or without it, the Firewall row and the audit line say so, and the run does not warn that SSH is blocked where nothing blocks it. The script does not turn the firewall on: that would bring every other rule on the server into force too. Unlike the Group Policy case above, the rule it set is in the policy Windows enforces and takes effect once the firewall is on for the profile, so the run can still end SUCCESS. To bring the limit into force, turn the firewall on for the profiles in use (Set-NetFirewallProfile) once its rules let in everything else the server needs, or limit TCP 22 in another firewall.'
     Write-UiText 'Folder. Why the run stops at a C:\ProgramData\ssh it cannot trust: sshd trusts two files in that folder, administrators_authorized_keys (the keys that may sign in as any administrator) and sshd_config (whether a password is accepted, among others). An account that can write in the folder can add its own key there, or turn password sign-in back on, and sshd obeys at its next start. A key file that account put there would even be kept by this script and limited to Administrators and SYSTEM, which is what makes sshd trust its keys. So the script writes no key, setting or default log into such a folder, and does not put it right by itself: whether the files already in it can be trusted is for an administrator to judge.'
     Write-UiText 'sshd makes the folder owned by Administrators, with full control for SYSTEM and Administrators, read for Authenticated Users, and nothing inherited. When it is not there after the install step, this script makes it the same way then, not later (under -Confirm it asks first; under -WhatIf it makes nothing): until it is there, any user may make it. The run stops when an account other than SYSTEM, Administrators or TrustedInstaller owns the folder, when an entry gives another account more than read and execute, or when the folder is a link (a junction or symbolic link). Such a folder can be left by an older OpenSSH install or an earlier set-up script, made by hand with mkdir (it then inherits from C:\ProgramData, where Users may add files), made by a standard user before OpenSSH Server first started (every user may make folders in C:\ProgramData), or copied or restored from another computer or a backup with its permissions.'
     Write-UiText 'Putting it right, in an elevated Windows PowerShell at the console or over Remote Desktop, not over SSH: step 1 stops sshd, and step 3 starts it again. The folder is not given back to Administrators where it is: until it is taken, the account the run named can still add files, folders and links to it, make itself its owner again, or keep open a file or folder it opened earlier, so a repair in place cannot make sure that nothing in it changes while the repair runs. It is renamed aside instead, nothing in it is used again, and this script makes a new one as sshd makes it.'
@@ -371,6 +373,45 @@ function Test-LogReady { param([string]$Path, $IsDefault)
     catch {
         if (-not $script:LogWarned) { $script:LogWarned = $true; Say ('No log can be written in ' + $dir + ': ' + $_.Exception.Message) 'WARN' }
         return $false } }
+function Protect-LogText { param([string]$Text)
+    # The last check on text before it goes into a log file. This script takes no password, and
+    # its messages name keys by fingerprint and comment only, never in full; should key text reach
+    # a message all the same, it is not written: text that holds a private key is replaced whole,
+    # and a run of 60 or more base64 characters (the data of the shortest public key, ED25519, is
+    # 68; a SHA256 fingerprint, which may be logged, is 43) by a mark. Case-sensitive: a message
+    # that says "a PRIVATE key" is kept.
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    if ($Text -cmatch $script:PrivateKeyText) { return '[text that held a private key, not logged]' }
+    return ($Text -replace '[A-Za-z0-9+/]{60,}={0,3}', '[key data, not logged]') }
+function Format-LogText { param([string]$Text, [string]$LineJoin = ' ')
+    # A value for a log, on one line: the lines of the text, each with its runs of white space
+    # and control characters (a tab, the NUL a Windows message can end with) made one space,
+    # joined with $LineJoin, empty ones left out; then Protect-LogText. So a message, or a
+    # firewall rule's name read from the server, cannot break a log entry in two (1.0.5).
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $parts = @(@($Text -split '\r\n|\r|\n') | ForEach-Object { ($_ -replace '[\s\p{Cc}]+', ' ').Trim() } | Where-Object { $_ })
+    return (Protect-LogText ($parts -join $LineJoin)) }
+function Write-ErrorLogLines { param([string[]]$Lines, [switch]$Hold)
+    # Appends lines to the error log (with its header line when the file is new), when there is
+    # one to write (Test-LogReady). A log that cannot be written is said once on screen.
+    # -Hold, for the [WARN] lines: while the default error log's folder, C:\ProgramData\ssh, is
+    # not there, they wait here instead of making it, so that a warning given before the step
+    # that makes the folder (New-SshFolder, which asks first under -Confirm and says when it has
+    # made it) does not make it through the log. Lines that wait are written, oldest first,
+    # ahead of the next line written once the folder is there, or when the run ends
+    # (Complete-Run): each once.
+    if ($Hold -and $script:ErrorDefault -and $script:SshDir -and -not (Test-Path -LiteralPath $script:SshDir)) {
+        foreach ($l in @($Lines)) { if ($l) { $script:HeldErrorLines.Add($l) } }
+        return }
+    $all = @(@($script:HeldErrorLines.ToArray()) + @($Lines) | Where-Object { $_ })
+    $script:HeldErrorLines.Clear()
+    if (-not $all.Count) { return }
+    if (-not (Test-LogReady $script:ErrorPath $script:ErrorDefault)) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding UTF8 -Value ("# $($script:Name) error log - created " + (Get-Date).ToString('o')) -WhatIf:$false -Confirm:$false }
+        Add-Content -LiteralPath $script:ErrorPath -Encoding UTF8 -Value $all -WhatIf:$false -Confirm:$false
+    } catch {
+        if (-not $script:LogWarned) { $script:LogWarned = $true; Say ('The error log cannot be written: ' + $_.Exception.Message) 'WARN' } } }
 function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Management.Automation.ErrorRecord]$Record)
     # The screen gets the message; the file also gets the line of this script where an
     # unexpected error stopped, and its statement (this script's own text, never run-time data).
@@ -378,15 +419,19 @@ function Write-ErrorEntry { param([string]$Message, [string]$Stage, [System.Mana
     if (-not (Test-LogReady $script:ErrorPath $script:ErrorDefault)) { return }
     $stamp = (Get-Date).ToString('o')
     $st = ''; if ($Stage) { $st = " [$Stage]" }
-    $m = ($Message -replace '\s*\r?\n\s*', ' | ').Trim()
+    $m = Format-LogText $Message ' | '
     $lines = @("$stamp [ERROR]$st $m")
     if ($Record -and $Record.InvocationInfo -and $Record.InvocationInfo.Line) {
         $lines += ("$stamp [ERROR]   at line " + $Record.InvocationInfo.ScriptLineNumber + ': ' + (([string]$Record.InvocationInfo.Line).Trim() -replace '\s+', ' ')) }
-    try {
-        if (-not (Test-Path -LiteralPath $script:ErrorPath)) { Add-Content -LiteralPath $script:ErrorPath -Encoding UTF8 -Value ("# $($script:Name) error log - created $stamp") -WhatIf:$false -Confirm:$false }
-        Add-Content -LiteralPath $script:ErrorPath -Encoding UTF8 -Value $lines -WhatIf:$false -Confirm:$false
-    } catch {
-        if (-not $script:LogWarned) { $script:LogWarned = $true; Say ('The error log cannot be written: ' + $_.Exception.Message) 'WARN' } } }
+    Write-ErrorLogLines $lines }
+function Write-WarnEntry { param([string]$Message)
+    # A warning goes to the error log too, as a [WARN] line (the screen has it already), so that a
+    # run nobody watches, such as a Group Policy startup run, keeps it (1.0.5). The stage is the
+    # step the main block is in: its $stage, read through the callers' scopes, which works however
+    # the script was started (no function that takes a -Stage parameter gives a warning). Given
+    # before C:\ProgramData\ssh is there, the line waits for it (Write-ErrorLogLines -Hold).
+    $st = ''; if ($stage) { $st = ' [' + $stage + ']' }
+    Write-ErrorLogLines @((Get-Date).ToString('o') + ' [WARN]' + $st + ' ' + (Format-LogText $Message)) -Hold }
 function Write-AuditEntry { param([string]$Outcome, [string]$Stage)
     if ($script:AuditWritten) { return }
     $script:AuditWritten = $true
@@ -402,8 +447,18 @@ function Write-AuditEntry { param([string]$Outcome, [string]$Stage)
     if ($script:R.Restarted) { $f['restarted'] = $script:R.Restarted }
     if ($script:R.HostKey) { $f['hostKey'] = $script:R.HostKey }
     $f['durationSec'] = [math]::Round(((Get-Date) - $script:Started).TotalSeconds, 1)
-    if ($script:Problems.Count) { $f['detail'] = (($script:Problems -join ' | ') -replace '\s+', ' ').Trim() }
-    $line = ($f.GetEnumerator() | ForEach-Object { $v = [string]$_.Value
+    if ($script:Problems.Count) { $f['detail'] = ($script:Problems -join ' | ') }
+    # 1.0.5, at the end so that the fields before keep their places: the firewall state the run
+    # read (each profile's state; the rules read back and whether they are in force), and the
+    # warnings, counted and on one line, for a run whose screen nobody sees. Each warning is
+    # checked for key text on its own, so that one that holds such text does not hide the others.
+    if ($script:R.FirewallProfiles) { $f['firewallProfiles'] = $script:R.FirewallProfiles }
+    if ($script:R.Firewall) { $f['firewall'] = [string]$script:R.Firewall }
+    $f['warnings'] = $script:Warnings.Count
+    if ($script:Warnings.Count) { $f['warn'] = (($script:Warnings.ToArray() | ForEach-Object { Format-LogText ([string]$_) }) -join ' | ') }
+    # Every value on one line and checked for key text (Format-LogText): detail, firewall and
+    # warn carry text read from the server, such as a firewall rule's display name.
+    $line = ($f.GetEnumerator() | ForEach-Object { $v = [string](Format-LogText ([string]$_.Value))
         if ($v -match '[\s"]') { '{0}="{1}"' -f $_.Key, ($v -replace '"', "'") } else { '{0}={1}' -f $_.Key, $v } }) -join ' '
     try {
         if (-not (Test-Path -LiteralPath $script:AuditPath)) { Add-Content -LiteralPath $script:AuditPath -Encoding UTF8 -Value ("# $($script:Name) audit log - append only - created " + (Get-Date).ToString('o')) -WhatIf:$false -Confirm:$false }
@@ -414,9 +469,11 @@ function Add-Problem { param([string]$Message, [string]$Stage, [System.Managemen
     $script:Problems.Add($Message) }
 function Add-Warning { param([string]$Message)
     Say $Message 'WARN'
-    if (-not $script:Warnings.Contains($Message)) { $script:Warnings.Add($Message) } }
+    if (-not $script:Warnings.Contains($Message)) { $script:Warnings.Add($Message); Write-WarnEntry $Message } }
 function Complete-Run { param([string]$Stage, [switch]$Summary)
     # The one way out: summary, audit line, the result object in a remote session, exit code.
+    # First the [WARN] lines still waiting for C:\ProgramData\ssh (Write-ErrorLogLines -Hold).
+    Write-ErrorLogLines @()
     $outcome = 'SUCCESS'
     if ($script:Problems.Count) { $outcome = 'FAILED' }
     $script:R.Result = $outcome
@@ -1058,6 +1115,76 @@ function Get-OtherTcp22Rules {
         $out += New-Object psobject -Property @{ Name = [string]$o.Name; DisplayName = [string]$o.DisplayName; Scope = (Format-Scope $ra) }
     }
     return $out }
+function Join-Names { param([string[]]$Names)
+    # Domain; Domain and Public; Domain, Private and Public
+    $n = @(@($Names) | Where-Object { $_ })
+    if ($n.Count -le 1) { return ($n -join '') }
+    return ((@($n[0..($n.Count - 2)]) -join ', ') + ' and ' + $n[$n.Count - 1]) }
+function Get-FirewallProfileState { param($Profiles)
+    # The firewall profiles as read from the policy Windows enforces (Get-NetFirewallProfile
+    # -PolicyStore ActiveStore): which are on and which off, which Group Policy runs with local
+    # rules ignored, and the state as text for the audit line (Domain:on,Private:off,...). On a
+    # profile where Windows Firewall is off no rule is in force, an -AllowFrom limit included.
+    # Read is true only when Domain, Private and Public were each read as on or off: one that
+    # did not come back, or came back in another state, is unknown. AllOff when all three are
+    # off. Text is 'unreadable' when no profile came back at all.
+    $on = @(); $off = @(); $other = @(); $managed = @(); $pairs = @(); $seen = @()
+    foreach ($pr in @($Profiles)) {
+        if (-not $pr) { continue }
+        $n = [string]$pr.Name
+        $seen += $n
+        $e = "$($pr.Enabled)"
+        if ($e -eq 'True') {
+            $on += $n
+            if ("$($pr.AllowLocalFirewallRules)" -eq 'False') { $managed += $n; $pairs += ($n + ':on-local-rules-ignored') }
+            else { $pairs += ($n + ':on') } }
+        elseif ($e -eq 'False') { $off += $n; $pairs += ($n + ':off') }
+        else { $other += $n; $pairs += ($n + ':unknown') } }
+    if ($seen.Count) { foreach ($n in @('Domain', 'Private', 'Public')) { if ($seen -notcontains $n) { $other += $n; $pairs += ($n + ':unknown') } } }
+    $text = 'unreadable'; if ($pairs.Count) { $text = $pairs -join ',' }
+    return New-Object psobject -Property @{ Read = ($pairs.Count -gt 0 -and $other.Count -eq 0); On = $on; Off = $off; Other = $other; Managed = $managed
+        AllOff = ($off.Count -gt 0 -and $on.Count -eq 0 -and $other.Count -eq 0); Text = $text } }
+function Show-FirewallProfiles { param($Fw, [string]$WantText)
+    # Says which profiles Windows Firewall is off for, or that none could be read. With -AllowFrom
+    # ($WantText) that is a warning, because the limit is not in force there; without it, a line
+    # of its own. This script never turns the firewall on: that would bring every other rule on
+    # the server into force as well.
+    if (-not $Fw.Read) {
+        $seen = ''; if ($Fw.Text -ne 'unreadable') { $seen = ' (' + $Fw.Text + ')' }
+        if ($WantText) { Add-Warning ('Whether Windows Firewall is on could not be read for every profile' + $seen + ', so whether the limit to ' + $WantText + ' is in force is not known.') }
+        else { Say ('Whether Windows Firewall is on could not be read for every profile' + $seen + '.') }
+        return }
+    if (-not $Fw.Off.Count) { return }
+    $names = Join-Names $Fw.Off
+    $there = ' on them'
+    if ($Fw.AllOff) { $which = 'every profile (' + $names + ')'; $where = 'on any network'; $there = '' }
+    elseif ($Fw.Off.Count -eq 1) { $which = 'the ' + $names + ' profile'; $where = 'on networks of that type' }
+    else { $which = 'the ' + $names + ' profiles'; $where = 'on networks of those types' }
+    if ($WantText) { Add-Warning ('Windows Firewall is off for ' + $which + ', so it does not limit TCP 22 ' + $where + ', and the limit to ' + $WantText + ' is not in force' + $there + '. This script does not turn the firewall on.') }
+    else { Say ('Windows Firewall is off for ' + $which + ', so it does not limit TCP 22 ' + $where + '.') } }
+function Get-FirewallRow { param([string]$Rules, $Fw, [switch]$NoneIn)
+    # The Firewall row of the summary, the result object and the audit line: the rules read back
+    # ($Rules), then how the firewall profiles bear on them. Just the rules while every profile
+    # is on and takes local rules, as before 1.0.5. -NoneIn: $Rules says that no enabled rule
+    # lets TCP 22 in.
+    if (-not $Fw.Read) {
+        if ($NoneIn) { return ($Rules + '; whether Windows Firewall is on could not be read for every profile') }
+        return ($Rules + '; whether Windows Firewall is on could not be read for every profile, so whether this is in force is not known') }
+    $row = $Rules
+    if ($Fw.Off.Count) {
+        $names = Join-Names $Fw.Off
+        $kind = 'profile'; if ($Fw.Off.Count -gt 1) { $kind = 'profiles' }
+        if ($NoneIn) {
+            if ($Fw.AllOff) { return ($Rules + ', but Windows Firewall is off for every profile (' + $names + '), so it blocks nothing') }
+            return ($Rules + '; Windows Firewall is off for the ' + $names + ' ' + $kind + ', so it blocks nothing there') }
+        if ($Fw.AllOff) { return ($Rules + '; NOT in force: Windows Firewall is off for every profile (' + $names + ')') }
+        $row = $Rules + '; NOT in force on the ' + $names + ' ' + $kind + ', where Windows Firewall is off' }
+    # Where Group Policy ignores local rules, a local rule such as OpenSSH-Server-In-TCP is not
+    # in force either, although Windows Firewall is on there.
+    if ($Fw.Managed.Count -and -not $NoneIn) {
+        $kind = 'profile'; if ($Fw.Managed.Count -gt 1) { $kind = 'profiles' }
+        $row += '; local rules not in force on the ' + (Join-Names $Fw.Managed) + ' ' + $kind + ', where Group Policy ignores them' }
+    return $row }
 
 # ---------------------------------------------------------------- sshd_config
 # sshd uses the first value it reads for most keywords, and a keyword after a Match line applies
@@ -1469,15 +1596,21 @@ function Set-SshFirewallScope {
     $want = @(@($script:Specs) | ForEach-Object { $_.Text })
     $wantKey = Get-AddressKey $want
     $wantText = $want -join ', '
+    # Whether Windows Firewall is on, profile by profile, in the policy it enforces (1.0.5): on a
+    # profile where it is off no rule is in force, so the summary, the result object and the audit
+    # line say so instead of "In force", and the run says which profiles are off.
+    $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
+    $fw = Get-FirewallProfileState $profiles
+    $script:R.FirewallProfiles = $fw.Text
+    $managed = @($fw.Managed)
     if ($script:Pending) {
-        if ($want.Count) { Say ('The install adds rule OpenSSH-Server-In-TCP (TCP 22 from any address); it would be limited to ' + $wantText + ' right after the install, before sshd first starts.'); $script:R.Firewall = 'would be TCP 22 from ' + $wantText }
-        else { Say 'The install adds rule OpenSSH-Server-In-TCP: TCP 22 from any address, left so without -AllowFrom.'; $script:R.Firewall = 'TCP 22 from any address (rule made by the install)' }
+        if ($want.Count) { Say ('The install adds rule OpenSSH-Server-In-TCP (TCP 22 from any address); it would be limited to ' + $wantText + ' right after the install, before sshd first starts.'); $script:R.Firewall = Get-FirewallRow ('would be TCP 22 from ' + $wantText) $fw }
+        else { Say 'The install adds rule OpenSSH-Server-In-TCP: TCP 22 from any address, left so without -AllowFrom.'; $script:R.Firewall = Get-FirewallRow 'TCP 22 from any address (rule made by the install)' $fw }
+        Show-FirewallProfiles $fw $wantText
         return }
     $p0 = $script:Problems.Count
     $failed = @{}; $declined = $false
     $rules = @(Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP*' -ErrorAction SilentlyContinue)
-    $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
-    $managed = @($profiles | Where-Object { "$($_.Enabled)" -eq 'True' -and "$($_.AllowLocalFirewallRules)" -eq 'False' })
     if (-not $want.Count) {
         # what lets TCP 22 in is read back below; a rule someone disabled stays disabled
         Say 'No -AllowFrom, so no firewall rule is added, enabled or changed.'
@@ -1527,12 +1660,12 @@ function Set-SshFirewallScope {
                 elseif (-not $script:IsWhatIf) { $declined = $true } }
             else { Say ('No OpenSSH-Server-In-TCP rule is enabled, and ' + $name + ' stays disabled: it is enabled only once it lets TCP 22 in from ' + $wantText + ' alone.') 'WARN' } }
     }
-    foreach ($pr in $profiles) {
-        if ("$($pr.Enabled)" -eq 'True' -and "$($pr.AllowLocalFirewallRules)" -eq 'False') {
-            Add-Warning ('Group Policy manages the ' + $pr.Name + ' firewall profile and ignores local rules: the OpenSSH-Server-In-TCP rules have no effect there, and TCP 22 is open only as far as that policy says. Set the limit in that policy.') }
-        elseif ("$($pr.Enabled)" -eq 'False' -and $want.Count) {
-            Add-Warning ('The firewall is off for the ' + $pr.Name + ' profile: on networks of that type TCP 22 is open to every address, whatever -AllowFrom says.') } }
-    if ($script:IsWhatIf -and $want.Count) { $script:R.Firewall = 'would be TCP 22 from ' + $wantText; return }
+    foreach ($m in $managed) {
+        Add-Warning ('Group Policy manages the ' + $m + ' firewall profile and ignores local rules: the OpenSSH-Server-In-TCP rules have no effect there, and TCP 22 is open only as far as that policy says. Set the limit in that policy.') }
+    # the profiles that are off (with -AllowFrom a warning), or that none could be read; said
+    # with or without -AllowFrom (1.0.4 said it only with it)
+    Show-FirewallProfiles $fw $wantText
+    if ($script:IsWhatIf -and $want.Count) { $script:R.Firewall = Get-FirewallRow ('would be TCP 22 from ' + $wantText) $fw; return }
     # read back from the policy Windows enforces, not only from the local store that was changed
     $parts = @(); $missing = @(); $ours = 0
     foreach ($r in @(Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP*' -ErrorAction SilentlyContinue)) {
@@ -1568,14 +1701,34 @@ function Set-SshFirewallScope {
             if ($i -le 4) { $parts += ('TCP 22 from ' + $o.Scope + ' ("' + $o.DisplayName + '")') }
             if ($want.Count -and $o.Scope -eq 'any address') { Add-Warning ('Rule "' + $o.DisplayName + '" (' + $o.Name + ') also lets TCP 22 in from any address, so the limit has no effect while it is enabled. Change or disable it.') } }
         if ($i -gt 4) { $parts += ('and ' + ($i - 4) + ' more rule(s)') } }
-    if ($parts.Count) { $script:R.Firewall = $parts -join '; '; Say ('In force: ' + $script:R.Firewall + '.') }
-    elseif ($null -eq $others) { $script:R.Firewall = 'no OpenSSH-Server-In-TCP rule in force; the other rules could not be read' }
-    else { $script:R.Firewall = 'no enabled rule lets TCP 22 in' }
+    # "In force" only where Windows Firewall is on: a rule limits nothing on a profile where it
+    # is off (1.0.5). With every profile read on, the line and the row are as in 1.0.4.
+    $offNames = Join-Names $fw.Off
+    $offKind = 'profile'; if ($fw.Off.Count -gt 1) { $offKind = 'profiles' }
+    # A profile where Group Policy ignores local rules is on, but a local rule is not in force
+    # there either (the warning above says why): the line says so after "In force".
+    $mgdNote = ''
+    if ($fw.Read -and $fw.Managed.Count) {
+        $mk = 'profile'; if ($fw.Managed.Count -gt 1) { $mk = 'profiles' }
+        $mgdNote = ' Local rules, such as OpenSSH-Server-In-TCP, are not in force on the ' + (Join-Names $fw.Managed) + ' ' + $mk + ', where Group Policy ignores them.' }
+    if ($parts.Count) {
+        $inForce = $parts -join '; '
+        $script:R.Firewall = Get-FirewallRow $inForce $fw
+        if (-not $fw.Read) { Say ('In the policy Windows enforces: ' + $inForce + '. Whether Windows Firewall is on could not be read for every profile, so whether this is in force is not known.') }
+        elseif ($fw.AllOff) { Say ('NOT in force: Windows Firewall is off for every profile (' + $offNames + '), so no rule limits TCP 22. The rules for when it is on: ' + $inForce + '.') }
+        elseif ($fw.Off.Count) { Say ('In force where Windows Firewall is on: ' + $inForce + '. NOT in force on the ' + $offNames + ' ' + $offKind + ', where it is off.' + $mgdNote) }
+        else { Say ('In force: ' + $inForce + '.' + $mgdNote) } }
+    elseif ($null -eq $others) { $script:R.Firewall = Get-FirewallRow 'no OpenSSH-Server-In-TCP rule in force; the other rules could not be read' $fw -NoneIn }
+    else { $script:R.Firewall = Get-FirewallRow 'no enabled rule lets TCP 22 in' $fw -NoneIn }
     if ($ours -eq 0) {
         if ($want.Count) {
             if ($script:Problems.Count -eq $p0 -and -not $declined) { Add-Problem ('No OpenSSH-Server-In-TCP rule is in force, so the limit to ' + $wantText + ' is not applied.') 'firewall' } }
         elseif ($null -ne $others -and $others.Count -eq 0) {
-            Add-Warning 'No enabled inbound firewall rule lets TCP 22 in, so SSH connections are most likely blocked. Give -AllowFrom with the networks that may connect, or enable rule OpenSSH-Server-In-TCP.' } } }
+            # Nothing is blocked where Windows Firewall is off (1.0.4 warned "most likely blocked"
+            # with the firewall off for every profile). With no profile readable, as in 1.0.4.
+            if ($fw.AllOff) { Say ('No enabled inbound firewall rule lets TCP 22 in, but Windows Firewall is off for every profile (' + $offNames + '), so it blocks nothing.') }
+            elseif ($fw.Off.Count) { Add-Warning ('No enabled inbound firewall rule lets TCP 22 in, so SSH connections are most likely blocked wherever Windows Firewall is on (it is off for the ' + $offNames + ' ' + $offKind + '). Give -AllowFrom with the networks that may connect, or enable rule OpenSSH-Server-In-TCP.') }
+            else { Add-Warning 'No enabled inbound firewall rule lets TCP 22 in, so SSH connections are most likely blocked. Give -AllowFrom with the networks that may connect, or enable rule OpenSSH-Server-In-TCP.' } } } }
 function Get-PlannedSshdSettings { param($Gate)
     # The settings the sshd_config step would set in a file that is not there to read yet
     # (-WhatIf before the install, or before sshd has made it), as a list for a message. Sets
@@ -1745,7 +1898,9 @@ function Set-SshDefaultShell {
             $script:R.DefaultShell = $want; $now = $want
         } catch { Add-Problem ('The default shell could not be set: ' + $_.Exception.Message) 'shell' }
     } else { $script:R.DefaultShell = 'would be ' + $want; if ($script:IsWhatIf) { $now = $want } }
-    if ($script:Shell -eq 'PowerShell7') { if (-not $script:Warnings.Contains($script:Pwsh7Note)) { $script:Warnings.Add($script:Pwsh7Note) } }
+    # The note was shown at the start ([note]); as a warning it is counted, shown in the summary
+    # and logged like every other one, its [WARN] line in the error log included (1.0.5).
+    if ($script:Shell -eq 'PowerShell7') { if (-not $script:Warnings.Contains($script:Pwsh7Note)) { $script:Warnings.Add($script:Pwsh7Note); Write-WarnEntry $script:Pwsh7Note } }
     elseif (Test-PwshPath $now) { Add-Warning ('The default SSH shell is still PowerShell 7 (' + $now + '). ' + $script:Pwsh7Note) } }
 function Test-AlertSource { return [System.Diagnostics.EventLog]::SourceExists($script:AlertSource) }
 function New-AlertSource { [System.Diagnostics.EventLog]::CreateEventSource($script:AlertSource, 'Application') }
@@ -2000,6 +2155,10 @@ try {
     # and made now when it is not there, so that no other account can make it before this run does
     $stage = 'folder';   Assert-SshFolder 'folder' 'Nothing was written into it, and this run did not start sshd.'
     New-SshFolder
+    # the [WARN] lines of warnings given before the folder was there go into the error log now
+    # that it is (Write-ErrorLogLines -Hold); when it was not made (declined under -Confirm,
+    # or -WhatIf), they wait on
+    Write-ErrorLogLines @() -Hold
     $stage = 'hostkeys'; Test-HostKeys
     $stage = 'keys';     Add-AdminKeys
     $stage = 'firewall'; Set-SshFirewallScope
