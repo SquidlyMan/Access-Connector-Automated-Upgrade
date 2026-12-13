@@ -140,7 +140,7 @@ The tool keeps copies of the keytab and of the Kerberos Auth configuration befor
 A sequence that has worked:
 
 1. **Verify everything.** `-Mode Verify`. Fix anything red before you start.
-2. **Dry run the tenant.** `-Tenant <name> -DryRun`. This proves every password and file before any service stops.
+2. **Dry run the tenant.** `-Tenant <name> -DryRun`. This proves every password and file before any service stops. Since 1.6.0 it goes on to every connector after one fails for a reason of its own, so one dry run shows each connector's result; it stops only where an account or password was refused (and, over SSH, before anything is asked, where a connector fails the sign-in check).
 3. **Upgrade the first connector only.** `-Tenant <name> -Connector <first host>`. Sign in through Access and confirm the tenant still works on the remaining connector while this one is down, and on this one when it is back.
 4. **Upgrade the rest of the tenant.** `-Tenant <name>`. Connectors already on the new version are skipped by the installer step.
 5. **Verify again.** `-Mode Verify`.

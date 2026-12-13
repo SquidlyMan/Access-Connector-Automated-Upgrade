@@ -239,7 +239,9 @@
     domain account). Requires a reachable DC. Runs in -DryRun and real installs.
     CAUTION: this is a real authentication attempt - a wrong password on
     repeated runs can contribute to account lockout. Offline format and
-    password-rule checks always run without this switch.
+    password-rule checks always run without this switch. When the domain
+    refuses the sign-in, the run sets ServiceAccountRejected in the global
+    object $InstallAccessConnectorResult, which the fleet helper reads.
 
 .PARAMETER InstallerVersion
     Override the installer version used by the version gate (four numbers,
@@ -404,7 +406,7 @@ param(
 
 # The wrapper is released with the two FleetDeploy scripts and carries their version.
 $script:Name         = 'Install-AccessConnector.ps1'
-$script:Version      = '1.5.7'
+$script:Version      = '1.6.0'
 $script:UiWidth      = 78
 $script:Started      = Get-Date
 $script:AuditPath    = $null     # -AuditLog: one line per run, append only
@@ -607,6 +609,7 @@ function Show-Help {
     Write-UiParam '2' '-LogPath, -AuditLog or -ErrorLog cannot be used.'
     Write-UiParam '3010, 1641' 'Success; a reboot is required (3010) or was started (1641).'
     Write-UiParam 'Any other' 'The installer''s or msiexec''s own exit code: the install, or the uninstall of -ForceReinstall, failed.'
+    Write-UiText 'Every run (not -Help) also leaves the object $InstallAccessConnectorResult in the global scope, for a script that runs this one in the same PowerShell session, as the fleet helper does: its ServiceAccountRejected is true when the domain refused the service account''s live sign-in (-ValidateServiceAccount). It is set from the domain''s answer, not from a message, so a password masked in the messages cannot hide it.'
     Write-UiSection 'LOGGING'
     Write-UiText 'In -LogPath, for each run: AccessConnector_Audit_<stamp>.log, this run''s own log (the settings, every check and step, the result; a dry run''s "DRY RUN note:" line, which the fleet helper reads); AccessConnector_MSI_<stamp>.log, the vendor installer''s verbose log; AccessConnector_Uninstall_<stamp>.log with -ForceReinstall; run-keytab_<stamp>.ps1 and keytab-console_<stamp>.log when the keytab is made.'
     Write-UiText 'Audit log (-AuditLog; default Install-AccessConnector-audit.log in -LogPath): one key=value line per run on every exit path, appended, never truncated; its header line is written once. It holds the time, user, host, script, version, outcome (SUCCESS or FAILED), stage, mode, action, installed and installer versions, services, the service account''s name, exit code, this run''s own log, duration and, for a failure, the first error.'
@@ -954,7 +957,10 @@ function Test-ConfigFile {
 # Passed: what a check that ran found right (printed at OK).
 function Test-ServiceAccount {
     param([string]$Account,[string]$Password,[switch]$Live)
-    $r = [pscustomobject]@{ Ok=$true; HardFail=$false; Messages=@(); Passed=@() }
+    # Rejected (1.6.0): the domain refused the live sign-in (-Live), taken from the answer of
+    # ValidateCredentials itself, not from a message, which is masked where it is shown. Only then:
+    # not for a check that was skipped, not requested or could not run.
+    $r = [pscustomobject]@{ Ok=$true; HardFail=$false; Messages=@(); Passed=@(); Rejected=$false }
 
     if ($Account -notmatch '^[^\\/@]+\\[^\\/@]+$') {
         $r.Messages += "username is not in DOMAIN\user format: '$Account'"
@@ -983,7 +989,7 @@ function Test-ServiceAccount {
                     $r.Passed += "credentials validated against domain '$domain'"
                 } else {
                     $r.Messages += "domain '$domain' rejected the credentials for '$Account' (wrong username or password)"
-                    $r.Ok = $false; $r.HardFail = $true
+                    $r.Ok = $false; $r.HardFail = $true; $r.Rejected = $true
                 }
             } finally { $ctx.Dispose() }
         } catch {
@@ -1379,6 +1385,16 @@ function Test-CommandLineAuditing {
     $k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'
     try { return ([int](Get-ItemProperty -LiteralPath $k -ErrorAction Stop).ProcessCreationIncludeCmdLine_Enabled -eq 1) } catch { return $false } }
 
+# --- what this run tells a caller in the same session (1.6.0) -----------------
+# The fleet helper runs this script in its own PowerShell session (& .\Install-AccessConnector.ps1)
+# and reads this object afterwards, apart from any text: ServiceAccountRejected is set when the
+# domain refuses the service account's live sign-in (-ValidateServiceAccount), from the answer
+# itself, so a password that is a word of a message cannot hide it. A dry run of the fleet tool
+# stops the group's other connectors on it, so that the password is not tried on each. Made anew
+# by every run, here at its start; a helper that finds no object knows that this script did not
+# say (one before 1.6.0, or a run stopped before it got here).
+$global:InstallAccessConnectorResult = [pscustomobject]@{ Version = $script:Version; ServiceAccountRejected = $false }
+
 # --- logs: -LogPath, then the audit and error logs ---------------------------
 # Before the main try, so that every later step can log. A folder or log switch that cannot be
 # used stops the run here (exit 2), with an audit and an error entry where one can be written.
@@ -1655,6 +1671,8 @@ try {
 
     if ($ServiceAccount -and $needServiceAccount) {
         $sa = Test-ServiceAccount -Account $ServiceAccount -Password $svcPw -Live:$ValidateServiceAccount
+        # for the fleet helper, from the domain's answer, before any message is written (see the top of the run)
+        if ($sa.Rejected -and $null -ne $global:InstallAccessConnectorResult) { $global:InstallAccessConnectorResult.ServiceAccountRejected = $true }
         foreach ($m in $sa.Messages) { Write-Audit -Level WARN -Message "Service account: $m" }
         foreach ($m in $sa.Passed)   { Write-Audit -Level OK -Message "Service account: $m" }
         if ($sa.Ok) {

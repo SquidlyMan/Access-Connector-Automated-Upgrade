@@ -639,6 +639,8 @@ This copies the files and runs every pre-flight check: the PFX opens with the pa
 
 The checks run on every connector, also one that is already on the installer's version. A real run would skip such a connector, and the dry run says so in a note: "A real run would SKIP this connector". Add `-ForceReinstall` if you want it reinstalled.
 
+When a connector fails its dry run, the dry run goes on to every other connector you selected, so that each gets its own result in the summary (since 1.6.0; before, a connector that ended `DryRunFailed` left the rest of its group untried). It says so once for the group: "The dry run failed on <host>, but no account was refused there, so it goes on". The one exception is an account or password that was refused: a domain admin account that Windows refuses when the task is registered, a WinRM sign-in that a connector refuses, or a service account that the domain refuses (with an `Install-AccessConnector.ps1` older than 1.6.0 on the connector, which cannot say whether the account was refused, a failed pre-flight that checked it against the domain counts as refused). Each try of those is a sign-in against the domain, and enough failed sign-ins lock the account out, so the dry run then does not try the group's connectors not yet started ("Stopping: ..."), and the line says how many it left untried. With `-Parallel` every connector starts at once, so each of them tries the service account. A connector that SSH cannot sign in to still stops the run at the sign-in check, before any question. A real run still stops at the first connector that does not succeed.
+
 ### 8.3 The real run
 
 ```
@@ -678,7 +680,7 @@ Typing is hidden. Passwords are never written to the fleet file, a command line 
 - The configuration file, PFX, service account and proxy passwords must not contain a double quote (`"`): the installer's command line cannot carry one. Such a password stops the run before anything is copied, with `... contains a double quote, which the installer's command line cannot carry. Nothing was changed.` Change that password; for the PFX, export it again with another one.
 - Every question comes before anything is copied to or changed on a connector. Just before the first one, an SSH run signs in to every selected connector to check that it can. If one fails, the run stops there, before it asks anything, and names SSH's own reason, with a hint when it suggests one (section 13).
 - Over SSH, a wrong domain admin password stops the run at the first Kerberos Auth connector, with nothing changed there: it is tried once, not once per connector (with `-ContinueOtherTenants`, the other groups go on, and a `-RunAsCredential` they share is tried once in each of them). Since 1.5.3 this holds with `-Parallel` and `-ParallelTenants` too, and it is the one thing they do differently: the first Kerberos Auth connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: the task is registered with that password, a real sign-in against the domain, and a mistyped password tried on many connectors at once would count as many failed sign-ins and could lock the account out before the tool saw the first failure. Tried once first, it costs one failed sign-in. Connectors already started that do not use that account (a group without Kerberos Auth, say) finish. Over WinRM, where that account is also the sign-in to the connectors, a sign-in that a connector refuses stops the run at that connector too, in a dry run as well, so a wrong password is not tried on every connector. Rehearse on one connector first, with `-Connector`.
-- For a Kerberos Auth group, the dry run's service account check is a real sign-in attempt against the domain. A wrong password counts towards that account's lockout, so retype it with care rather than running again and again.
+- For a Kerberos Auth group, the dry run's service account check is a real sign-in attempt against the domain. A wrong password counts towards that account's lockout, so retype it with care rather than running again and again. Since 1.6.0, when the domain refuses it, the dry run does not try it on the group's connectors not yet started ("Stopping: the domain refused the service account's sign-in on <host> ..."). With `-Parallel` there are none: every connector starts at once, so each tries it.
 
 ## 9. Kerberos Auth connectors
 
@@ -691,6 +693,8 @@ Three things are different when a connector runs the Kerberos Auth service. The 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -Mode RepairKeytab -Tenant TENANT1
 ```
+
+It checks each connector's keytab first and repairs only those whose keytab is empty or missing, under the domain admin account you type; a connector whose keytab holds keys is left as it is, with no task started there (since 1.6.0).
 
 **The certificate is put back.** When an existing connector is upgraded, the vendor installer does not keep your PFX certificate; it makes a self-signed one of its own. The tool puts your PFX certificate back at the end of the upgrade and confirms it is the one being served. That step has run inside one real upgrade so far (tool 1.5.5, 2026-12-09: one Kerberos Auth connector, 26.05 to 26.10, its PFX certificate served afterwards), and `-Mode RepairCertificate`, which uses the same routine, is proven; the put-back of the copied configuration after a failed step has not yet run inside an upgrade. So after each upgrade, look at the certificate on each Kerberos Auth connector's line in `-Mode Verify`: if it shows `SELF-SIGNED by the installer` rather than `ok`, put your certificate back with the command below. It does only that step, and you can run it at any time:
 
@@ -736,7 +740,7 @@ One group for the tenant. This is the usual case, and the example in section 7.
 
 ### 11.2 Different services for a group of connectors
 
-Make one group per set of services. Groups that belong to the same Access tenant share the same `ConfigFile`; each group needs its own `Name` (letter case does not count). A fleet file with two groups of one `Name` is refused before the plan (since 1.5.7).
+Make one group per set of services. Groups that belong to the same Access tenant share the same `ConfigFile`; each group needs its own `Name` (letter case does not count). A fleet file with two groups of one `Name` is refused before the plan (since 1.6.0).
 
 ```
 @{
@@ -851,8 +855,10 @@ The exit code is 0 when every selected connector succeeded and 1 otherwise, so a
 | "[note] -Mode WinRM: <group> has Kerberos Auth Service. WinRM may not be able to sign in to its connectors by name (0x80090322) ..." | A WinRM run selects a group with Kerberos Auth. Said before anything is asked; it stops nothing. If the run then gives the message in the next row for that group's connectors, use `-Mode SSH` for that group, or Microsoft's `spn_prefix` value (section 5.2). |
 | "WinRM could not sign in to <host> by its name (0x80090322, wrong principal)" | Likely cause: the connector's group has Kerberos Auth, whose set-up gives the name WinRM asks for, `HTTP/<host>`, to an Active Directory account of its own (section 5.2). To check, run `setspn -Q HTTP/<host>` on a domain machine: it names the account that holds the name. Nothing was changed there, and no account or password was refused. Upgrade that group with `-Mode SSH`, or set Microsoft's `spn_prefix` value on the admin machine and run it over WinRM again, a dry run first (section 5.2; proven for dry runs only). |
 | "Files this run needs are missing" | A file named in the fleet file is not in the staging folder. The message lists each one, and names another copy of the folder if one has them. |
-| `DryRunFailed` | Read the lines above it: a wrong PFX or service account password, or an invalid configuration file. Nothing was changed. |
-| "Could not start the task as ..." | The domain admin account name or password was wrong. Nothing was changed. (Since 1.5.3, when it goes on "could not lock ... to Administrators and SYSTEM", the helper refused the staging folder just before the task: see the rows on the staging folder above.) |
+| `DryRunFailed` | Read the lines above it: a wrong PFX or service account password, an invalid configuration file, an event-log policy that refuses the run (14.32), a newer version installed, or a FIPS mode that differs. Nothing was changed. Since 1.6.0 the dry run goes on to the other connectors after it, unless the domain refused the service account. |
+| "The dry run failed on <host>, but no account was refused there, so it goes on: ..." | Since 1.6.0 a dry run tries every selected connector after one fails for a reason of its own; each gets its own result. Read that connector's lines. |
+| "Stopping: ..." | A connector's failure stopped connectors not yet started: in any run when an account or password was refused (the WinRM sign-in, the domain admin task, the service account), and in a real run at any failure. The line names the cause and how many were left untried; they show `Skipped` in the summary. Fix what it names, then run again. |
+| "Could not start the task as ..." | The domain admin account name or password was wrong, and Windows refused the task. Nothing was changed. When the message goes on with a reason of that connector's own, such as "a task named AccessConnectorUpgrade-RunAs is already running", no account was tried: since 1.6.0 a dry run goes on to the other connectors after it, while a real run stops there as before, as for a refused account (with `-Parallel` or `-ParallelTenants` too). (Since 1.5.3, when it goes on "could not lock ... to Administrators and SYSTEM", the helper refused the staging folder just before the task: see the rows on the staging folder above.) |
 | "Not scheduled: ... is not a domain account" from `-Schedule` on the connector | The job has Kerberos Auth, so it must run as a domain admin. Give the account as `DOMAIN\user` at the prompt, or with `-RunAsUser` (14.8). Nothing was written. |
 | "cannot query Active Directory" | A Kerberos connector was run without a domain admin account. Run it again and give the account at the prompt. |
 | `keytab EMPTY` in Verify | Run `-Mode RepairKeytab`. |
@@ -1527,7 +1533,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 **You want:** the tenants done side by side to save time, knowing exactly when a tenant could be left with no connector.
 
-1. A day or more before the window, dry run every group in one command. A connector that ends `DryRunFailed` stops only the rest of its own group. A domain admin account that cannot start the work on a connector ("Could not start the task as ..."), or over WinRM a sign-in that a connector refuses, stops the whole run, unless you add `-ContinueOtherTenants` as here; then one run shows the first problem of each group (a `-RunAsCredential` that cannot start the task is then tried once in each group, so type it with care). A connector that SSH cannot sign in to stops the run at its sign-in check, before any question, even with `-ContinueOtherTenants`: fix it, or leave it out with `-Connector`. The installer copied now is not copied again by the real run.
+1. A day or more before the window, dry run every group in one command. A connector that ends `DryRunFailed` stops nothing (since 1.6.0; before, the rest of its own group), except a service account that the domain refuses, which stops the rest of its own group. A domain admin account that cannot start the work on a connector, because Windows refuses it ("Could not start the task as ..."), or over WinRM a sign-in that a connector refuses, stops the whole run, unless you add `-ContinueOtherTenants` as here; then one run shows the first such problem of each group (a `-RunAsCredential` that cannot start the task is then tried once in each group, so type it with care). A connector that SSH cannot sign in to stops the run at its sign-in check, before any question, even with `-ContinueOtherTenants`: fix it, or leave it out with `-Connector`. The installer copied now is not copied again by the real run.
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -DryRun -ContinueOtherTenants
@@ -1723,7 +1729,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 **Watch out:**
 
 - "the connector returned no result" means the connection dropped or the helper was stopped: the work may still be running there. Check `result.json` on the connector before you run again, and never start a second run against the same connector.
-- Keep the `KeytabBackup` and `CertBackup` folders in `C:\ProgramData\AccessConnectorUpdate` while you may still need to go back. Once the vendor Kerberos set-up has run again, rebuild the keytab with `-Mode RepairKeytab` rather than copying an old one back.
+- Keep the `KeytabBackup` and `CertBackup` folders in `C:\ProgramData\AccessConnectorUpdate` while you may still need to go back. Once the vendor Kerberos set-up has run again, rebuild an empty or missing keytab with `-Mode RepairKeytab` rather than copying an old one back. `-Mode RepairKeytab` acts only on a keytab that is empty or missing: it leaves one that holds keys as it is, even keys that are out of date.
 - `Failed` means the install script ended with an error: the installer failed, a pre-flight check stopped it, a downgrade was refused, an uninstall failed, or a check after the install failed. (The tool carries on past a failed check, and reports `Unhealthy` with the reason, only when `ExpectVersionPrefix` is set and the install moved the connector onto that version.) Its audit log says which.
 
 **Tested:** dry runs catching wrong passwords and missing files, a wrong domain admin password failing with nothing changed, and both repair modes. Not yet: a real run stopped at an unhealthy connector, the restart of services after a failed install, and going back by a clean install of the previous version.
@@ -1835,8 +1841,8 @@ pwsh ./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify -AuditLog ./logs/ `
     -Connector connector2.example.local
 ```
 
-2. If it shows `keytab EMPTY`: rehearse, then run `-Mode RepairKeytab` for that connector. It asks for a domain admin (section 9).
-3. If it shows `certificate SELF-SIGNED`: rehearse, then run `-Mode RepairCertificate`. Only the PFX password is asked, and only the Kerberos Auth service stops, for a few minutes.
+2. If it shows `keytab EMPTY`: rehearse, then run `-Mode RepairKeytab` for that connector. It asks for a domain admin (section 9), and uses it only where the keytab is empty or missing.
+3. If it shows `certificate SELF-SIGNED`: rehearse, then run `-Mode RepairCertificate`. Only the PFX password is asked, and only the Kerberos Auth service stops, for a few minutes, on a connector that does not already serve the PFX certificate.
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -Mode RepairCertificate -Tenant TENANT1 `
@@ -1849,7 +1855,7 @@ pwsh ./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify -AuditLog ./logs/ `
 **Watch out:**
 
 - Trust Verify, not the console: the Access console has shown Kerberos Auth as active on connectors whose keytab was empty.
-- A keytab repair resets the password of the connector's Active Directory account. Kerberos sign-in through it stops for about a minute.
+- A keytab repair resets the password of the connector's Active Directory account, only where the keytab is empty or missing. Kerberos sign-in through it stops for about a minute.
 - The certificate repair refuses connectors in FIPS mode or with a proxy account (14.7, 14.24).
 - A verbose installer log kept by whoever upgraded by hand can hold the passwords. The tool cleans only the logs in its own folder: find any others and delete them.
 
@@ -2117,7 +2123,7 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 
 - [ ] **Fleet file chosen.** A fleet file in `FleetDeploy`: `fleet.psd1`, or another named with `-Fleet` or `-FleetConfig`. Check that the plan's "Fleet file" line names the one you meant: `fleet.<computer>.psd1`, and on Windows `fleet.<domain>.psd1`, are picked before `fleet.psd1`. (section 7, 14.10)
 - [ ] **Top-level settings.** `InstallScript` names `Silent Install\Install-AccessConnector.ps1`. Leave `StagingRoot` out unless the files are not in the folder above `FleetDeploy`; set `StagingFolders` when there are several staging copies, and `CentralLogRoot` only to move the logs. (14.31)
-- [ ] **Group names.** Each fleet entry has a `Name` of its own, used with `-Tenant`. Letter case and spaces around it do not count. Since 1.5.7 a run refuses a hand-written file with two entries of one `Name`, or an entry without one, before it asks anything or contacts a connector; Verify and Discover note it. The spreadsheet import cannot write such a file. (section 11.2)
+- [ ] **Group names.** Each fleet entry has a `Name` of its own, used with `-Tenant`. Letter case and spaces around it do not count. Since 1.6.0 a run refuses a hand-written file with two entries of one `Name`, or an entry without one, before it asks anything or contacts a connector; Verify and Discover note it. The spreadsheet import cannot write such a file. (section 11.2)
 - [ ] **Installer and version.** In each group, `Installer`, `InstallerVersion` and `ExpectVersionPrefix` name the target version (`26.10.0.0` and `26.10`, say), and change together at every release. With a wrong `ExpectVersionPrefix`, the first connector ends `Unhealthy` and the run stops. (14.18)
 - [ ] **Services.** `Services` in each entry lists exactly what its connectors run now. Discover's "differs from fleet entry" note shows a difference; neither the plan nor Verify compares them. Connectors with other services go in groups of their own. (section 11)
 - [ ] **ServiceAccount set** (entries with Kerberos Auth or Virtual App). `ServiceAccount` is in every such entry. A hand-written entry without it is not refused: no password is asked, and the install only warns. The spreadsheet import refuses such a group. (section 7)
@@ -2142,8 +2148,8 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 
 - [ ] **Change-control evidence.** `-AuditLog` and `-ErrorLog` to an agreed folder on every command, Verify saved before and after, and the summary CSV and connector logs collected from `FleetDeploy/FleetLogs`. WinRM, staged and scheduled runs leave their logs on the connectors. (14.28)
 - [ ] **Users told.** Tell users and service owners about the outage, above all for a tenant, or a service, that only one connector serves. (14.20)
-- [ ] **Snapshot.** A virtual machine snapshot or backup of each connector, taken just before its upgrade, as Omnissa's upgrade guide advises: the tool takes none. A restored Kerberos Auth connector also needs `-Mode RepairKeytab` (way-back plan). (14.25)
-- [ ] **Way-back plan.** Restore the snapshot, or uninstall and clean install the previous version with `-Connector`, so keep its installer and fleet values. After a restore, check the domain trust (`Test-ComputerSecureChannel`); on Kerberos Auth, book a domain admin for `-Mode RepairKeytab` straight after: the restored keytab is out of date. (14.25)
+- [ ] **Snapshot.** A virtual machine snapshot or backup of each connector, taken just before its upgrade, as Omnissa's upgrade guide advises: the tool takes none. On a restored Kerberos Auth connector the keytab holds the keys of the snapshot, which may be out of date (way-back plan). (14.25)
+- [ ] **Way-back plan.** Restore the snapshot, or uninstall and clean install the previous version with `-Connector`, so keep its installer and fleet values. After a restore, check the domain trust (`Test-ComputerSecureChannel`). On Kerberos Auth, `-Mode RepairKeytab` acts only on an empty or missing keytab, so it does not renew a restored keytab that holds keys, even out-of-date ones; test a Kerberos sign-in through that connector after the restore. (14.25)
 - [ ] **No other run.** As its own step, right before every command, Verify included: nobody else is running the tool on these connectors, and no run that "returned no result" is still going (check `result.json` there). Every mode but Discover replaces files a pending scheduled job will use. (14.31)
 - [ ] **Test users ready.** A test user and a client for every sign-in method the connectors serve (a domain-joined browser for Kerberos), to sign in while the first connector is down and after each tenant. Plan the Access console check afterwards. (14.16)
 - [ ] **Password changes agreed** (with `-AllowPasswordsInEventLog`, or software that records command lines). Agree to change, after the run, every password it used: a new configuration file with a new password, the PFX exported again, the service account and proxy passwords, and under module logging the domain admin's. (14.32)

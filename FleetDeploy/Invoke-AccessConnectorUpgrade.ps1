@@ -45,7 +45,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.5.7'
+$script:Version  = '1.6.0'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -281,16 +281,16 @@ function Show-Help {
     Write-UiParam 'WinRM' 'Runs from Windows over PowerShell remoting with a domain credential per tenant. Kerberos connectors use the same scheduled task with that sign-in. (-Authentication CredSSP would run them directly instead, but it has never been tried with this tool: see -Authentication.) A sign-in that a connector refuses (a wrong user name or password, say) stops that tenant, and the run unless -ContinueOtherTenants, in a dry run too. On connectors with Kerberos Auth Service WinRM can fail with 0x80090322 (wrong principal); the run then names the likely cause, how to check it, and two ways on: SSH, or Microsoft''s spn_prefix value on this machine (docs/Troubleshooting.md). A run that selects such a group says so in a note before anything is asked.'
     Write-UiParam 'Stage' 'Copies everything and writes Run-Upgrade.cmd on each connector. You then sign in to the connector as a domain admin and run it, or schedule it with -Schedule on the helper. No passwords are asked here.'
     Write-UiParam 'Verify' 'Reports version, services and patch state for each connector over SSH. It installs nothing and changes no connector setting, but it takes the same staging folder step as Stage first (it makes the folder when it is missing, checks and locks it, and can refuse it), then copies only the helper script into it.'
-    Write-UiParam 'RepairKeytab' 'Installs nothing. On each Kerberos connector, over SSH, runs the vendor setupKerberos.ps1 as a one-time scheduled task under a domain admin account, then restarts the Kerberos service. Use it when Verify shows keytab EMPTY. With -DryRun it only tests the sign-in.'
+    Write-UiParam 'RepairKeytab' 'Installs nothing. On each Kerberos connector, over SSH, the helper checks the keytab first, as the SSH account. Only where it is empty or missing does it run the vendor setupKerberos.ps1, as a one-time scheduled task under a domain admin account (this resets the connector''s Kerberos AD account password), then restart the Kerberos service. A connector whose keytab holds keys is left as it is and gets no task. The account is asked for once per tenant (or -RunAsCredential) and sent to each connector''s helper, which uses it only for that task. Use it when Verify shows keytab EMPTY. With -DryRun it changes nothing, and tests the account only where a real run would use it.'
     Write-UiParam 'Discover' 'Changes nothing and copies nothing to the connectors. Over SSH, reads each connector''s version, services, service account, syslog target, ports, proxy, install folder, FIPS mode, tenant and served Kerberos certificate, and writes a draft spreadsheet (CSV) for -ImportFleet. Only allow-listed settings leave the connector; the value of any other line, the secrets included, is never kept or sent. Hosts: -Connector (then -Tenant has no effect), else the fleet file (-Tenant filters).'
-    Write-UiParam 'RepairCertificate' 'Installs nothing. On each Kerberos connector that has a PFX in the fleet file, over SSH, puts the PFX certificate on the Kerberos Auth service with the vendor installKerberosAuthService.bat -updateConfiguration, restarts that service and confirms it serves the certificate. Use it when Verify shows a certificate made by the installer: the vendor installer does not carry a PFX certificate through an upgrade. Asks for the PFX password only. With -DryRun it tests the PFX and its password and changes nothing.'
+    Write-UiParam 'RepairCertificate' 'Installs nothing. On each Kerberos connector that has a PFX in the fleet file, over SSH, puts the PFX certificate on the Kerberos Auth service with the vendor installKerberosAuthService.bat -updateConfiguration, restarts that service and confirms it serves the certificate. A connector that already serves the PFX certificate is left as it is, unless -Reapply; only a certificate change cut short there earlier is undone first, which stops that service, puts back its configuration from before that change and starts it again. Use it when Verify shows a certificate made by the installer: the vendor installer does not carry a PFX certificate through an upgrade. Asks for the PFX password only. With -DryRun it tests the PFX and its password and changes nothing.'
     Write-UiSection 'PARAMETERS'
     Write-UiParam '-FleetConfig <path>' 'Fleet definition file, by path (a relative path is taken from the current folder). Overrides the automatic choice below.'
     Write-UiParam '-Fleet <name>' 'Use fleet.<name>.psd1 beside this script, for example -Fleet lab.'
     Write-UiParam '-Mode <name>' 'SSH (default), WinRM, Stage, Verify, RepairKeytab, RepairCertificate or Discover (see MODES). Any other value stops the run before anything is read or contacted, with exit code 1.'
     Write-UiParam '-Tenant <names>' 'Only these tenants (fleet order is kept).'
     Write-UiParam '-Connector <hosts>' 'Only these connector hosts. A host that is not in the fleet file, or is in a group that -Tenant leaves out, stops the run before any connector is contacted (Discover reads hosts that are not in it).'
-    Write-UiParam '-DryRun' 'Stage, then run the installer pre-flight only. Nothing is installed. The pre-flight always runs, also on a connector a real run would skip (already on the installer version); the result then says that a real run would skip it.'
+    Write-UiParam '-DryRun' 'Stage, then run the installer pre-flight only. Nothing is installed. The pre-flight always runs, also on a connector a real run would skip (already on the installer version); the result then says that a real run would skip it. A dry run goes on to every selected connector after one fails, so that each gets its own result in the summary, unless the account or password itself was refused there: a WinRM sign-in the connector refused, a domain admin account that Windows refused when the run-as task was registered, or the service account the domain refused in the pre-flight (with an Install-AccessConnector.ps1 older than 1.6.0 on the connector, which cannot say whether it was refused, any failed pre-flight that checked the account against the domain counts as that). Then the group''s connectors not yet started are not tried, so that the password is not tried on each (it could lock the account); after a refused WinRM sign-in or task, those of the other groups are not tried either, unless -ContinueOtherTenants. With -Parallel every connector starts at once, so each tries the service account; a refused WinRM sign-in or task still leaves the connectors not yet started alone. Over SSH, and in the repair modes, a connector that fails the SSH sign-in check still stops the run before any connector is tried. A real run stops at the first connector that does not succeed, whatever the reason, and with -Parallel or -ParallelTenants a run-as task that cannot be started, for any reason, stops the connectors not yet started as a refused one does.'
     Write-UiParam '-ForceReinstall' 'Same version: uninstall then fresh install.'
     Write-UiParam '-Reapply' 'RepairCertificate only: install the PFX certificate even when the connector already serves it, or when the certificate does not name the connector.'
     Write-UiParam '-SkipJavaPatch' 'Do not run the Java4Shell patch after the upgrade, even when the fleet file names its folder.'
@@ -302,9 +302,9 @@ function Show-Help {
     Write-UiParam '-Credential <cred>' 'WinRM only: one credential for every tenant. Default: asked per tenant.'
     Write-UiParam '-RunAsCredential <c>' 'Kerberos connectors: the domain admin account the upgrade runs under on each connector, as a one-time scheduled task, so the Kerberos keytab can be rebuilt. Default: asked per tenant in SSH mode; WinRM mode reuses its sign-in.'
     Write-UiParam '-Authentication <a>' 'WinRM only: Negotiate (default), Kerberos, CredSSP or Default. CredSSP has never been tried with this tool. It delegates your credentials to each connector; in Microsoft''s words, "CredSSP caches credentials on the remote server" and "You should enable CredSSP only in the most trusted environments."'
-    Write-UiParam '-Parallel' 'Upgrade every selected connector at the same time. Fastest, but each tenant is fully offline while it runs and a failure cannot stop the others, except a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task on a Kerberos connector: the connectors not yet started are then left alone. One difference: the first Kerberos connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: a mistyped password tried on many connectors at once counts as many failed sign-ins and can lock the account out; tried once first, it costs one failed sign-in. If that first connector ends before it gets to its task, the next one is tried on its own too. Over WinRM without -RunAsCredential the account is the sign-in itself, which is already tried one connector at a time.'
+    Write-UiParam '-Parallel' 'Upgrade every selected connector at the same time. Fastest, but each tenant is fully offline while it runs and a failure cannot stop the others, except a WinRM sign-in that a connector refuses, or a run-as task that cannot be started on a Kerberos connector (in a dry run, only where Windows refuses the domain admin account): the connectors not yet started are then left alone. One difference: the first Kerberos connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: a mistyped password tried on many connectors at once counts as many failed sign-ins and can lock the account out; tried once first, it costs one failed sign-in. If that first connector ends before it gets to its task, or, in a dry run, its task is not started for a reason of that server''s own, the next one is tried on its own too. Over WinRM without -RunAsCredential the account is the sign-in itself, which is already tried one connector at a time.'
     Write-UiParam '-ParallelTenants' 'Run tenants side by side, still one connector at a time inside each tenant, so every tenant with two or more connectors keeps one online. As with -Parallel, the first Kerberos connector under each domain admin account (typed for a tenant, or -RunAsCredential) starts on its own, a few seconds before the others: the same password tried in several tenants at once could lock the account out.'
-    Write-UiParam '-ContinueOtherTenants' 'After a failure, stop that tenant but carry on with the others. Default: stop everything. Ignored with -Parallel. Otherwise (one at a time or with -ParallelTenants), a -RunAsCredential that cannot start the task is tried once in each tenant.'
+    Write-UiParam '-ContinueOtherTenants' 'After a failure that stops a tenant, stop that tenant but carry on with the others. Default: stop everything. In a dry run only a refused account or password stops a tenant (see -DryRun), and there a service account the domain refused stops only its own tenant, with or without this switch. Ignored with -Parallel, except in the repair modes, which ignore -Parallel instead and run one connector at a time. Otherwise (one at a time or with -ParallelTenants), a -RunAsCredential that cannot start the task is tried once in each tenant.'
     Write-UiParam '-Yes' 'Do not ask for confirmation before changing connectors. A dry run asks none, so there it has no effect. The passwords are still asked at prompts.'
     Write-UiParam '-ImportFleet <file>' 'Check a spreadsheet (.xlsx, .csv, .txt, .tsv) and write the fleet file from it: -FleetConfig or -Fleet name it, else fleet.psd1. With -DryRun, check only. Replacing a file that holds groups asks for YES (or -Yes); the old one is kept as <file>.bak-<date>.'
     Write-UiParam '-ExportCsv <path>' 'Discover only: file or folder for the draft spreadsheet. Default fleet.discovered_<date>.csv beside this script; a folder gets that name in it. An existing file is never overwritten.'
@@ -386,7 +386,7 @@ function Show-Help {
     Write-UiText 'With -AllowPasswordsInEventLog the audit line has allowPasswordsInEventLog=True, and its detail names each connector where a policy below was on (passwordsInEventLog=); the helper''s audit line on such a connector names the policies.'
     Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
     Write-UiText 'The vendor installer takes the configuration file, PFX, service account and proxy passwords only on its command line. Two Windows policies on a connector keep them after the run: "Include command line in process creation events", which writes the command line of every new process to the Security event log (event 4688), and PowerShell module logging, which writes the parameters of the commands the helper uses to the PowerShell event log. Those logs are kept, are often forwarded to a central log, and nothing removes the passwords from them.'
-    Write-UiText 'So by default the helper refuses an install or upgrade, a dry run too, before any password is read, on a connector where either policy is on: Blocked, or DryRunFailed in a dry run. Module logging also stops the repair modes, which give the helper a password too.'
+    Write-UiText 'So by default the helper refuses an install or upgrade, a dry run too, before any password is read, on a connector where either policy is on: Blocked, or DryRunFailed in a dry run. Module logging also stops a certificate repair, and a keytab repair on a connector whose keytab is empty or missing: both give the helper a password. On any other connector a keytab repair ends before that check, with no password read (since 1.6.0).'
     Write-UiText 'That stops a run on connectors hardened to a baseline that turns on command lines in process creation events (for example the CIS Benchmarks and DISA STIGs for Windows Server) or PowerShell module logging; where a domain Group Policy sets it, so turning it off on the server is undone at the next policy refresh or not allowed by change control; and where the security team is alerted when it changes. There, have the policy lifted for the connectors during the run, or accept the record with -AllowPasswordsInEventLog and change the passwords afterwards (EXAMPLES).'
     Write-UiText '-Yes does not accept it: an unattended run with -Yes is still refused. Nor does -SkipDomainCheck, which is about the Kerberos keytab. The tool cannot see Sysmon or endpoint security software, which can record the same command line whatever this switch says.'
     Write-UiSection 'REQUIREMENTS'
@@ -463,10 +463,10 @@ function Get-QuotedSecretProblem { param([System.Collections.IDictionary]$Secret
 function Test-PasswordsInPowerShellLog { param($Result)
     # True when a helper's result says that the PowerShell event log (module logging) may keep the
     # passwords of its run: its field PasswordsInPowerShellLog, which the helper sets from its own
-    # list of those logs before the result is masked (1.5.7). The log names in PasswordsInEventLog
+    # list of those logs before the result is masked (1.6.0). The log names in PasswordsInEventLog
     # are masked, so a password that is part of 'PowerShell event log' ('Shell', 'event') would hide
-    # a test of the name (before 1.5.7 the advice read the name). A result without the field, from
-    # a helper before 1.5.7 or where that log is not among them, is judged by the names, as before.
+    # a test of the name (before 1.6.0 the advice read the name). A result without the field, from
+    # a helper before 1.6.0 or where that log is not among them, is judged by the names, as before.
     if ($null -eq $Result) { return $false }
     $field = $Result.PSObject.Properties['PasswordsInPowerShellLog']
     if ($field) { return ($field.Value -eq $true) }
@@ -764,7 +764,7 @@ function Get-SshStepError { param($Conn, $Result, [string]$What, [string]$KeyFil
     #   could not <What>: <the remote error>', then $SignedInEnd when it is given (after a full
     #   stop, once the line is masked; Send-PayloadSsh: ' Nothing was copied.'). The case is known
     #   here, so the caller need not read it from the masked line, where a password that is one of
-    #   its words ('signed', 'could') would hide it (before 1.5.7 Send-PayloadSsh matched the line).
+    #   its words ('signed', 'could') would hide it (before 1.6.0 Send-PayloadSsh matched the line).
     $h = [string]$Conn.Host
     $marks = @('ok', 'signin-ok')
     # each line masked before it is trimmed, joined and cut to 500 characters
@@ -1880,7 +1880,7 @@ function ConvertFrom-FleetRows { param($Table, [string]$StagingRoot)
     if (-not $rowsIn.Count) {
         if (-not $tableBad) { $problems.Add('the sheet holds no connector rows, only a header') }
         return [pscustomobject]@{ Tenants = $tenants; Problems = [string[]]$problems.ToArray(); Warnings = [string[]]$warnings.ToArray() } }
-    # Group and Host are matched case-sensitively (-cnotmatch, since 1.5.7), so only the ASCII
+    # Group and Host are matched case-sensitively (-cnotmatch, since 1.6.0), so only the ASCII
     # letters listed pass. Matched without regard to case, as before, a few other letters pass too,
     # matching an ASCII letter when case is ignored (the Kelvin sign matches k): a Group written with
     # the Kelvin sign was a group of its own here, where groups are joined by the ordinal comparison,
@@ -2654,7 +2654,7 @@ function ConvertTo-DiscoveredRows { param($Results, [string]$StagingRoot, [strin
 
     # Rows that would share a Group but differ in any group setting: -2, -3 ... (see the ordering
     # below). Group names are compared as a run compares Names (Test-FleetNameSame), so no two
-    # groups of the draft have one Name, also where two fleet entries have one (since 1.5.7; Verify
+    # groups of the draft have one Name, also where two fleet entries have one (since 1.6.0; Verify
     # and Discover only note such a fleet file). Before, by the ordinal comparison alone, which
     # keeps apart two names that -Tenant finds equal (the Kelvin sign and a K).
     $used = [System.Collections.Generic.List[string]]::new()
@@ -3055,7 +3055,9 @@ if ($Mode -eq 'Stage')  { foreach ($n in 'Yes','ContinueOtherTenants') { if ($sc
 if ($Mode -in 'Verify','Stage') { foreach ($n in 'Parallel','ParallelTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode $Mode.") } } }
 if ($Fleet -and $script:Supplied.Contains('FleetConfig')) { $warn.Add('[ignored] -Fleet: -FleetConfig names the file directly.') }
 if ($Parallel -and $ParallelTenants) { $warn.Add('[ignored] -ParallelTenants: -Parallel already runs every selected connector at once.') }
-if ($Parallel -and $ContinueOtherTenants) { $warn.Add('[ignored] -ContinueOtherTenants: with -Parallel everything starts together, so there is nothing left to stop; a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task, stops every connector not yet started.') }
+# (not in the repair modes, which ignore -Parallel, run one connector at a time and so honour
+# -ContinueOtherTenants: the line above names -Parallel as ignored there)
+if ($Parallel -and $ContinueOtherTenants -and $Mode -notin 'RepairKeytab','RepairCertificate') { $warn.Add('[ignored] -ContinueOtherTenants: with -Parallel everything starts together, so there is nothing left to stop; a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task, stops every connector not yet started.') }
 if ($DryRun -and $ForceReinstall) { $warn.Add('[note] -ForceReinstall with -DryRun only changes the planned action shown; nothing is uninstalled.') }
 if ($Mode -eq 'Discover') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','Yes','ContinueOtherTenants','Parallel','ParallelTenants','RunAsCredential','RemoteStageDir') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Discover.") } } }
 if ($Mode -ne 'Discover' -and $script:Supplied.Contains('ExportCsv')) { $warn.Add('[ignored] -ExportCsv applies only to -Mode Discover.') }
@@ -3273,8 +3275,10 @@ $planLine = { param([string]$Label, [string]$Value)
 if ($Mode -in 'SSH','WinRM') { & $planLine 'Order' $(if ($Parallel) { 'all selected connectors at the same time (-Parallel)' } elseif ($ParallelTenants) { 'tenants side by side, one connector at a time in each (-ParallelTenants)' } else { 'one connector at a time' }) }
 # What is done to each connector: said once when it is the same for all of them.
 $doing = @(foreach ($x in $plan) {
-    if ($Mode -eq 'RepairKeytab') { $(if ($DryRun) { 'keytab check only' } else { 'keytab repair (only where it is empty)' }) }
-    elseif ($Mode -eq 'RepairCertificate') { $(if ($DryRun) { 'check only: ' } else { 'Kerberos certificate from ' }) + [string](Split-Path ([string]$x.Tenant.Pfx) -Leaf) }
+    if ($Mode -eq 'RepairKeytab') { $(if ($DryRun) { 'keytab check only (the domain admin task is tried only where the keytab is empty or missing)' } else { 'keytab check, then repair only where it is empty or missing' }) }
+    elseif ($Mode -eq 'RepairCertificate') {
+        $pfxLeaf = [string](Split-Path ([string]$x.Tenant.Pfx) -Leaf)
+        $(if ($DryRun) { "check only: $pfxLeaf" } elseif ($Reapply) { "Kerberos certificate from $pfxLeaf, also where it is served already (-Reapply)" } else { "Kerberos certificate from $pfxLeaf, only where it is not served already" }) }
     elseif ($Mode -eq 'Verify') { '' } else { [string](Split-Path ([string]$x.Tenant.Installer) -Leaf) } })
 $same = @($doing | Select-Object -Unique)
 if ($same.Count -eq 1 -and $same[0]) { & $planLine $(if ($Mode -in 'RepairKeytab','RepairCertificate') { 'Action' } else { 'Installer' }) $same[0] }
@@ -3351,8 +3355,12 @@ $interactive = $true
 try { if ([Console]::IsInputRedirected) { $interactive = $false } } catch { }
 if (-not $DryRun -and -not $Yes) {
     if (-not $interactive) { Stop-Run 'Not interactive: add -Yes to confirm changing the connectors.' 'confirm' }
-    if ($Mode -eq 'RepairKeytab') { Write-UiWarn 'On each connector the Kerberos AD account password is reset and a new keytab is written. Kerberos sign-in through that connector stops for about a minute while its service restarts.' }
-    elseif ($Mode -eq 'RepairCertificate') { Write-UiWarn 'On each connector the Kerberos Auth service is stopped, given the certificate from the PFX and started again. Kerberos sign-in through that connector stops for a few minutes. The other services keep running.' }
+    # Only what will happen (1.6.0; before, both said 'On each connector', though a connector found
+    # good is left alone): a keytab is repaired only where it is empty or missing, and a certificate
+    # is put on only where the service does not serve it already, unless -Reapply.
+    if ($Mode -eq 'RepairKeytab') { Write-UiWarn 'Each connector''s keytab is checked first. Only a connector whose keytab is empty or missing is repaired: there a one-time task under the domain admin account resets the password of its Kerberos AD account and writes a new keytab, and Kerberos sign-in through that connector stops for about a minute while its service restarts. A connector whose keytab holds keys is left as it is, with no task started there.' }
+    elseif ($Mode -eq 'RepairCertificate' -and $Reapply) { Write-UiWarn 'On each connector the Kerberos Auth service is stopped, given the certificate from the PFX and started again, also where it already serves that certificate (-Reapply). Kerberos sign-in through that connector stops for a few minutes. The other services keep running.' }
+    elseif ($Mode -eq 'RepairCertificate') { Write-UiWarn 'Only on a connector whose Kerberos Auth service does not already serve the certificate in the PFX is that service stopped, given the certificate and started again; Kerberos sign-in through it stops for a few minutes. A connector that already serves it is left as it is, apart from a certificate change cut short there earlier, which is undone first: that stops its Kerberos Auth service, puts back the configuration from before that change and starts it again. The other services keep running.' }
     else { Write-UiWarn 'Each connector''s services stop for roughly 10 minutes while it upgrades.' }
     if ($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate') { Write-UiWarn '-Parallel: ALL selected connectors upgrade at the same time. Each tenant is fully offline until its connectors finish, and one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task. The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped domain admin password is tried once.' }
     if ($script:AllowPasswordsKept) { Write-UiWarn '-AllowPasswordsInEventLog: a connector whose event log would keep the passwords (module logging, or process command lines in event 4688) is not refused. The passwords then stay in that log, and are often forwarded to a central log: change them after the run.' }
@@ -3402,8 +3410,9 @@ foreach ($t in $planTenants) {
             # test aid, dry run only: exercises the task plumbing as SYSTEM with no account password
             $runAs[$t.Name] = @{ User = 'SYSTEM'; Password = $null }
         } else {
+            # a keytab repair uses it only on a connector whose keytab is empty or missing (1.6.0)
             $what = if ($Mode -eq 'RepairKeytab') { 'keytab repair' } else { 'upgrade' }
-            $rc = if ($RunAsCredential) { $RunAsCredential } elseif ($Mode -eq 'WinRM') { $creds[$t.Name] } else { Read-UiCredential "Domain admin that runs the $what on the $($t.Name) connectors:" }
+            $rc = if ($RunAsCredential) { $RunAsCredential } elseif ($Mode -eq 'WinRM') { $creds[$t.Name] } elseif ($Mode -eq 'RepairKeytab') { Read-UiCredential $(if ($DryRun) { "Domain admin whose sign-in the keytab check tests on the $($t.Name) connectors whose keytab is empty or missing:" } else { "Domain admin that runs the keytab repair on the $($t.Name) connectors whose keytab is empty or missing:" }) } else { Read-UiCredential "Domain admin that runs the $what on the $($t.Name) connectors:" }
             Register-Secret $rc.GetNetworkCredential().Password
             # Key: the connectors that share this account and password. When several connectors start
             # together, the first one under each key is waited for until its task has started (the
@@ -3472,31 +3481,124 @@ function Start-SshHelperProcess { param($Conn, [string]$Command)
 function Test-TaskNotStarted { param($Result)
     # True when a helper's result (RESULT_JSON, read back) says that its run-as task could not be
     # started with the account given: its field TaskNotStarted, which the helper sets where it
-    # makes that result, apart from the message (1.5.7). The message is masked, so a password that
-    # is one of its words ('task', 'start') would hide any text test. A result without the field,
-    # from a helper before 1.5.7, is judged by its message, as before.
+    # makes that result, apart from the message (1.6.0). The message is masked, so a password that
+    # is one of its words ('task', 'start') would hide any text test. The helper sets it true only
+    # where Windows refused to register the task with the account (the one step that hands it the
+    # account's password), and false where the task was not started for a reason of the server's
+    # own (an earlier run's task still running there, the staging folder not locked), which tried
+    # no account (Test-TaskStartFailed). A result without the field, from a helper before 1.6.0, is
+    # judged by its message, as before.
     if ($null -eq $Result) { return $false }
     $field = $Result.PSObject.Properties['TaskNotStarted']
     if ($field) { return ($field.Value -eq $true) }
     return ([string]$Result.Message -like 'Could not start the task as*') }
+
+function Test-TaskStartFailed { param($Result)
+    # True when a helper's result (RESULT_JSON, read back) says that its run-as task was not
+    # started, for any reason: its field TaskNotStarted is there, true or false. The helper writes
+    # that field, either way, only in the result of a task that could not be started (1.6.0), apart
+    # from the message, which is masked: true where Windows refused the account
+    # (Test-TaskNotStarted), false for a reason of the server's own. A real run stops on either,
+    # as up to 1.5.6 it stopped on every task that could not be started (with -Parallel and
+    # -ParallelTenants the start loop leaves the connectors not yet started alone); only a dry run
+    # tells the two apart, and goes on after the server's own reason. A result without the field,
+    # from a helper before 1.6.0, is judged by Test-TaskNotStarted, from its message, which takes
+    # every such task for one the account could not start, as before.
+    if ($null -eq $Result) { return $false }
+    return ($null -ne $Result.PSObject.Properties['TaskNotStarted']) }
+
+function Get-AccountStopKind { param($Result)
+    # What a helper's result (RESULT_JSON, read back) says about the account or password itself,
+    # from its own fields, never from its message, which is masked: 'task' (the run-as task could
+    # not be started with the domain admin account given: Test-TaskNotStarted), 'svc' (its field
+    # ServiceAccountRejected, 1.6.0: the domain refused the service account's sign-in in the
+    # pre-flight's live check), 'svcunknown' (ServiceAccountUnknown, 1.6.0: that pre-flight failed
+    # and its Install-AccessConnector.ps1 did not say whether the domain refused it), or '' for
+    # none of them. The health gate stops the connectors not yet started on each, in a dry run too,
+    # so that the password is not tried on each of them.
+    if ($null -eq $Result) { return '' }
+    if (Test-TaskNotStarted $Result) { return 'task' }
+    $f = $Result.PSObject.Properties['ServiceAccountRejected']; if ($f -and $f.Value -eq $true) { return 'svc' }
+    $f = $Result.PSObject.Properties['ServiceAccountUnknown']; if ($f -and $f.Value -eq $true) { return 'svcunknown' }
+    return '' }
+
+function Get-StopLine { param([string]$Connector, [string]$Tenant, [string]$Kind, [string]$Status, [int]$LeftTenant, [int]$LeftOther, [int]$OthersGoOn, [bool]$Parallel, [bool]$DryRun, [bool]$OthersStopped)
+    # The health gate's line for a connector whose failure stops others, saying only what is true
+    # for this run (1.6.0; before, the lines spoke of other connectors also where none was left):
+    # why it stops them, the account or password itself ($Kind 'winrm', 'task', 'svc' or
+    # 'svcunknown') or, in a real run, this connector's own failure ($Kind ''); how many connectors
+    # not yet started it leaves untried in its own group ($LeftTenant) and, where the stop covers
+    # the rest of the run (with -Parallel, or without -ContinueOtherTenants), in the other groups
+    # ($LeftOther); and, where it covers its own group only, that the other groups go on
+    # ($OthersGoOn: connectors of theirs still to be started, in groups nothing has stopped), or,
+    # where another group has stopped too with connectors of it left ($OthersStopped), that the
+    # groups that have not stopped go on. Nothing ('') when it leaves no connector untried (its last
+    # connector, or -Parallel had started them all): its own error line and the summary say that
+    # it failed. $Parallel: -Parallel as the run uses it (not in the repair modes, which ignore it).
+    # The group's Name goes into no format string (-f): a fleet file written by hand may give it
+    # braces, which -f would read as its own.
+    if (($LeftTenant + $LeftOther) -le 0) { return '' }
+    $account = ($Kind -in 'winrm', 'task', 'svc', 'svcunknown')
+    if ($account) {
+        $cause = switch ($Kind) {
+            'winrm' { "$Connector refused the WinRM sign-in with the account given" }
+            'task'  { "the task could not be started on $Connector with the domain admin account given" }
+            'svc'   { "the domain refused the service account's sign-in on $Connector" }
+            default { "the pre-flight on $Connector failed without saying whether the domain refused the service account" } }
+        $who = $(if ($Kind -like 'svc*') { 'the service account' } else { 'the account' })
+        $line = "Stopping: $cause"
+        if ($LeftTenant -eq 1) { $line += ", so $who is not tried on the other $Tenant connector not yet started." }
+        elseif ($LeftTenant -gt 1) { $line += ", so $who is not tried on the other $LeftTenant $Tenant connectors not yet started." }
+        else { $line += '.' }
+        $done = 'not tried'
+    } else {
+        $line = "Stopping: $Connector did not succeed ($Status), and a real run stops at the first connector that does not"
+        if ($LeftTenant -eq 1) { $line += ": the other $Tenant connector not yet started is left untouched." }
+        elseif ($LeftTenant -gt 1) { $line += ": the other $LeftTenant $Tenant connectors not yet started are left untouched." }
+        else { $line += '.' }
+        $done = 'left untouched'
+    }
+    if ($LeftOther -gt 0) {
+        $why = $(if ($Parallel) { 'With -Parallel that stops the rest of the run' } else { 'Without -ContinueOtherTenants that stops the rest of the run' })
+        $line += " ${why}: " + $(if ($LeftOther -eq 1) { "the connector not yet started in another group is $done." } else { "the $LeftOther connectors not yet started in the other groups are $done." })
+    } elseif ($OthersGoOn -gt 0) {
+        $goOn = $(if ($OthersStopped) { 'The groups that have not stopped go on' } else { 'The other groups go on' })
+        # a dry run stops only the service account's own group, whose password was asked for that group
+        $line += $(if ($DryRun -and $Kind -like 'svc*') { " $goOn." } else { " $goOn (-ContinueOtherTenants)." })
+    }
+    return $line }
+
+function Get-GoOnLine { param([string]$Connector, [string]$Tenant, [int]$Left)
+    # A dry run that failed on a connector for any reason but the account or password itself goes on
+    # to every selected connector, so that each gets its own result (1.6.0; before, a dry run that
+    # ended DryRunFailed, a failed pre-flight or check, left the rest of the group untried whatever
+    # its cause, while one that ended Error, a connector not reached, say, already went on). Said
+    # once per group, at its first such connector, while $Left connectors of the group are still to
+    # be started and nothing has stopped the group or the run; nothing ('') when none is left.
+    if ($Left -le 0) { return '' }
+    $rest = $(if ($Left -eq 1) { "the other $Tenant connector not yet started is still tried." } else { "the other $Left $Tenant connectors not yet started are still tried." })
+    return "The dry run failed on $Connector, but no account was refused there, so it goes on: $rest" }
 
 function Wait-RunAsTaskStart { param($H)
     # Several connectors at once (-Parallel, -ParallelTenants): the helper registers the task with
     # the domain admin password, a real sign-in against the domain. So the first connector under
     # each account is waited for until its helper has started the task, and a wrong password is
     # tried there once, not on every connector at the same moment. Returns 'started', 'refused'
-    # (its result says the task could not be started: Test-TaskNotStarted), or 'ended' (the helper
-    # ended, or gave a result, before it got that far). Over SSH the lines read are kept in $H.Pre
-    # for Complete-ConnectorRun; over WinRM they stay in the job (Receive-Job -Keep).
+    # (its result says Windows refused to register the task with the account given:
+    # Test-TaskNotStarted), 'own' (its result says the task was not started for a reason of the
+    # server's own, which no wrong password causes: Test-TaskStartFailed; 1.6.0), or 'ended' (the
+    # helper ended, or gave another result, before it got that far). Over SSH the lines read are
+    # kept in $H.Pre for Complete-ConnectorRun; over WinRM they stay in the job (Receive-Job -Keep).
     $verdict = { param([string]$Line)
         # The helper's own line once Start-ScheduledTask has run (Invoke-ConnectorUpgradeLocal.ps1):
-        # RUNAS_TASK_STARTED, written as it is (1.5.7). Before 1.5.7 there was only its message,
+        # RUNAS_TASK_STARTED, written as it is (1.6.0). Before 1.6.0 there was only its message,
         # which is masked, so a password that is one of its words ('task', 'server') hid it; it
         # still counts, for a helper of an earlier release.
         if ($Line.Trim() -ceq 'RUNAS_TASK_STARTED' -or $Line.Contains('The work is running on this server as a scheduled task under ')) { return 'started' }
         if ($Line.StartsWith('RESULT_JSON:')) {
             $o = $null; try { $o = $Line.Substring(12) | ConvertFrom-Json } catch { }
             if (Test-TaskNotStarted $o) { return 'refused' }
+            if (Test-TaskStartFailed $o) { return 'own' }
             return 'ended'
         }
         return '' }
@@ -3546,8 +3648,10 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
         $errTask = $p.StandardError.ReadToEndAsync()
         foreach ($l in $b64) { $p.StandardInput.WriteLine($l) }
         $p.StandardInput.Close()
-        if ($Mode -eq 'RepairKeytab') { Say "Keytab repair started on $($X.Host)..." }
-        elseif ($Mode -eq 'RepairCertificate') { Say "Certificate $(if ($DryRun) { 'check' } else { 'repair' }) started on $($X.Host)..." }
+        # what is started, true whatever the connector then finds (1.6.0: a connector a repair finds
+        # good is left alone, so 'repair started' was not true for it)
+        if ($Mode -eq 'RepairKeytab') { Say "Keytab check started on $($X.Host)$(if ($DryRun) { '' } else { ' (repaired only if its keytab is empty or missing)' })..." }
+        elseif ($Mode -eq 'RepairCertificate') { Say $(if ($DryRun) { "Certificate check started on $($X.Host)..." } elseif ($Reapply) { "Certificate repair started on $($X.Host) (-Reapply: also if it already serves the PFX certificate)..." } else { "Certificate check started on $($X.Host) (the PFX certificate is put on only if the service does not serve it already)..." }) }
         else { Say "Upgrade started on $($X.Host) (this takes several minutes)..." }
         $h = @{ X = $X; Proc = $p; Task = $null; Err = $errTask; Pre = $null; TaskStart = '' }
         if ($WaitTaskStart -and $ra) {
@@ -3570,7 +3674,7 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
         # A refused sign-in is judged on the failure itself and marked on the error thrown
         # (Data['WinRMSignInRefused']), which is what the start loop stops on. Its message is
         # masked, so a password that is one of its words ('sign', 'over') would hide any text
-        # test (before 1.5.7 the stop read the message).
+        # test (before 1.6.0 the stop read the message).
         if (Test-WinRMSignInRefused $_) {
             $refused = [System.Management.Automation.RuntimeException]::new((Protect-Text ("Could not sign in to $($X.Host) over WinRM as $($cred.UserName): " + (Get-WinRMSignInReason $_))))
             $refused.Data['WinRMSignInRefused'] = $true
@@ -3578,7 +3682,7 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
         }
         # Not a refused sign-in, so it does not stop the connectors not yet started here, as one
         # does: named, with the two ways on. A dry run then goes on to the next connector. In a
-        # real run the health gate stops at it as at any connector that does not finish healthy:
+        # real run the health gate stops at it as at any connector that does not succeed:
         # the connectors of its tenant not yet started are left alone and, unless
         # -ContinueOtherTenants, every connector not yet started; with -Parallel all were started
         # at once.
@@ -3648,7 +3752,11 @@ function Complete-ConnectorRun { param($H)
 $batches = [System.Collections.Generic.List[object]]::new()
 # connectors that -AllowPasswordsInEventLog let go on where an event log keeps the passwords
 $passwordsKept = [System.Collections.Generic.List[object]]::new()
-if ($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate') { $batches.Add(@($plan)) }
+# -Parallel as this run uses it: the repair modes ignore it (and say so) and run one connector at
+# a time, so there it neither starts the connectors together nor stops the rest of the run, and
+# the health gate's lines do not name it (1.6.0).
+$parallelRun = [bool]($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate')
+if ($parallelRun) { $batches.Add(@($plan)) }
 elseif ($ParallelTenants -and $Mode -notin 'RepairKeytab','RepairCertificate') {
     $groups = @(foreach ($pt in $planTenants) { ,@($plan | Where-Object { $_.Tenant.Name -eq $pt.Name }) })
     $depth = ($groups | ForEach-Object { $_.Count } | Measure-Object -Maximum).Maximum
@@ -3661,14 +3769,22 @@ else { foreach ($x in $plan) { $batches.Add(@($x)) } }
 # started, so a wrong password is tried once, not on every connector at the same moment. The
 # accounts that have started a task in this run:
 $runAsStarted = @{}
-# The rows of connectors that stop the run because of the account: 'winrm' where the connector
-# refused the WinRM sign-in, 'task' where the run-as task could not be started with the account
-# given. Taken from the failure itself, before its message is masked: the mark Start-ConnectorRun
-# puts on a refused sign-in, and the helper's result (Test-TaskNotStarted). The masked message is
-# not read for this: a password that is one of its words would change it. Kept here by the row
-# itself (PowerShell compares two [pscustomobject] by reference, so each row is a key of its
-# own), not in the row, which goes to the summary CSV as it is.
+# The rows of connectors that stop the run because of the account or password itself: 'winrm'
+# where the connector refused the WinRM sign-in, 'task' where the run-as task could not be started
+# with the account given, 'svc' where the domain refused the service account's sign-in in the
+# pre-flight, 'svcunknown' where that pre-flight failed without saying whether it did (1.6.0).
+# Taken from the failure itself, before its message is masked: the mark Start-ConnectorRun puts on
+# a refused sign-in, and the helper's result (Get-AccountStopKind). The masked message is not read
+# for this: a password that is one of its words would change it. Kept here by the row itself
+# (PowerShell compares two [pscustomobject] by reference, so each row is a key of its own), not in
+# the row, which goes to the summary CSV as it is.
 $stopKind = @{}
+# For the health gate's lines (1.6.0), which say only what is true for the run: the connectors
+# started so far (by their plan entry), the rows whose stop the start loop already acted on (told
+# first, so that what it left untried is put down to it), the groups whose untried connectors a
+# line has already counted (and whether one counted all of them), and the groups whose dry run a
+# line has said goes on.
+$begunAt = @{}; $startStop = @{}; $toldStop = @{}; $toldAll = $false; $toldGoOn = @{}
 
 foreach ($batch in $batches) {
     $async = (@($batch).Count -gt 1)
@@ -3679,16 +3795,24 @@ foreach ($batch in $batches) {
         $row = [pscustomobject]@{ Tenant=$t.Name; Connector=$x.Host; Status='Skipped'; From=''; To=''; InstallerExit=''; PatchExit=''; Message='' }
         $rows.Add($row)
         if ($haltAll -or $haltedTenants.ContainsKey($t.Name)) { $row.Message = 'not attempted - an earlier connector failed'; continue }
+        $begunAt[$x] = $true
         Write-UiSection "$($t.Name) / $($x.Host)"
         $raKey = ''; if ($runAs[$t.Name]) { $raKey = [string]$runAs[$t.Name].Key }
         $waitTask = [bool]($async -and $raKey -and -not $runAsStarted.ContainsKey($raKey))
         try {
             $handle = Start-ConnectorRun -X $x -Async $async -WaitTaskStart $waitTask
             $running.Add(@{ H = $handle; Row = $row })
-            # A task that could not be started with that account: as for a refused WinRM sign-in
-            # below, the connectors not yet started are left alone. The health gate says so, once.
+            # A task that could not be started: as for a refused WinRM sign-in below, the connectors
+            # not yet started are left alone where Windows refused the account ('refused', in a dry
+            # run too) and, in a real run, also where the task was not started for a reason of that
+            # server's own ('own'): a real run keeps its stop rules, and up to 1.5.6 it stopped here
+            # on every task that could not be started. A dry run goes on after the server's own
+            # reason (1.6.0), and the next connector under the account is waited for on its own.
+            # Only 'refused' is put down to the account ($stopKind). The health gate says so, once.
             if ($handle.TaskStart -eq 'started') { $runAsStarted[$raKey] = $true }
-            elseif ($handle.TaskStart -eq 'refused') { $stopKind[$row] = 'task'; $haltedTenants[$t.Name] = $true; if ($Parallel -or -not $ContinueOtherTenants) { $haltAll = $true } }
+            elseif ($handle.TaskStart -eq 'refused' -or ($handle.TaskStart -eq 'own' -and -not $DryRun)) {
+                if ($handle.TaskStart -eq 'refused') { $stopKind[$row] = 'task' }
+                $startStop[$row] = $true; $haltedTenants[$t.Name] = $true; if ($parallelRun -or -not $ContinueOtherTenants) { $haltAll = $true } }
         }
         catch {
             # the mark Start-ConnectorRun puts on a refused sign-in, read before anything else here
@@ -3699,7 +3823,7 @@ foreach ($batch in $batches) {
             # stops them here, also when they were to start together (-Parallel, which ignores
             # -ContinueOtherTenants): the same account would be tried on each. The health gate
             # below says so, once.
-            if ($signInRefused) { $stopKind[$row] = 'winrm'; $haltedTenants[$t.Name] = $true; if ($Parallel -or -not $ContinueOtherTenants) { $haltAll = $true } }
+            if ($signInRefused) { $stopKind[$row] = 'winrm'; $startStop[$row] = $true; $haltedTenants[$t.Name] = $true; if ($parallelRun -or -not $ContinueOtherTenants) { $haltAll = $true } }
         }
     }
     if ($async -and $running.Count) { Say "$($running.Count) connectors are upgrading at the same time. Their output is shown as each one is collected." }
@@ -3711,8 +3835,10 @@ foreach ($batch in $batches) {
             if (-not $r) { throw 'the connector returned no result (see the output above)' }
             # masked here too: this row goes to the summary CSV as it is
             $row.Status = $r.Status; $row.InstallerExit = $r.InstallerExit; $row.PatchExit = $r.PatchExit; $row.Message = Protect-Text ([string]$r.Message)
-            # the run-as task could not be started with the account given: from the result's own field
-            if (Test-TaskNotStarted $r) { $stopKind[$row] = 'task' }
+            # the account or password itself (the run-as task not started, the service account
+            # refused by the domain): from the result's own fields (Get-AccountStopKind)
+            $accountStop = Get-AccountStopKind $r
+            if ($accountStop) { $stopKind[$row] = $accountStop }
             $keptLogs = @($r.PasswordsInEventLog | Where-Object { $_ })
             # PowerShellLog: from the result's own field (Test-PasswordsInPowerShellLog), not from its masked log names
             if ($keptLogs.Count) { $passwordsKept.Add([pscustomobject]@{ Host = $x.Host; Logs = $keptLogs; PowerShellLog = (Test-PasswordsInPowerShellLog $r) }) }
@@ -3727,25 +3853,71 @@ foreach ($batch in $batches) {
             Write-ErrorEntry "$($x.Host): $($_.Exception.Message)" 'upgrade' $_
         }
     }
-    foreach ($row in $rows) {
-        $results.Add($row)
-        # HEALTH GATE (a dry run gates only on a failed check and on a refused sign-in). Which
-        # refusal stopped the row comes from $stopKind, never from its masked message.
-        $badTask = ([string]$stopKind[$row] -eq 'task')
-        $badWinRM = ([string]$stopKind[$row] -eq 'winrm')
-        $badSignIn = $badTask -or $badWinRM
-        if ($DryRun -and $Mode -eq 'RepairCertificate') { }
-        elseif ($DryRun -and -not $badSignIn -and $row.Status -eq 'DryRunFailed' -and -not $haltedTenants.ContainsKey($row.Tenant)) {
-            $haltedTenants[$row.Tenant] = $true
-            Say "The dry run failed on $($row.Connector). The same passwords would be used on the other $($row.Tenant) connectors, so they are not tried." 'WARN'
+    foreach ($row in $rows) { $results.Add($row) }
+    # HEALTH GATE. What stopped a row comes from $stopKind, never from its masked message.
+    # - The account or password itself ($stopKind: a WinRM sign-in the connector refused, a run-as
+    #   task that Windows would not register with the account, the service account refused by the
+    #   domain, or not known to be refused or not): trying it on more connectors could lock the
+    #   account, or is sure to fail the same way. Its group's connectors not yet started are not
+    #   tried, in a dry run too, and, for a WinRM sign-in or a run-as task, those of the other groups
+    #   too unless -ContinueOtherTenants (with -Parallel the start loop has already stopped them all).
+    #   In a dry run the service account stops its own group only: each group's password was asked
+    #   apart, as a dry run that ended DryRunFailed (its pre-flight failed) stopped it before 1.6.0.
+    # - Any other failure: a real run stops at it, as before (its group, and unless
+    #   -ContinueOtherTenants the rest of the run; a run-as task not started for a reason of the
+    #   server's own, with -Parallel or -ParallelTenants, has already stopped the connectors not yet
+    #   started in the start loop, as a refused one does, and as up to 1.5.6). A dry run goes on to
+    #   every selected connector, so that each gets its own result (1.6.0; before, a dry run that
+    #   ended DryRunFailed left the rest of its group untried whatever the cause; one that ended
+    #   Error, a connector not reached, say, already went on).
+    # First every stop of this batch, then the lines (1.6.0): with several connectors in one batch
+    # (-Parallel, -ParallelTenants) a line said before a later row of the batch stopped its group or
+    # the run would say what that row then makes untrue. A row whose stop the start loop already
+    # acted on is told first, so that the connectors it left untried are put down to it, not to a
+    # connector started before it.
+    $gateOrder = @(@($rows | Where-Object { $startStop.ContainsKey($_) }) + @($rows | Where-Object { -not $startStop.ContainsKey($_) }))
+    $failedRows = @($gateOrder | Where-Object { [string]$_.Status -notin 'Success','DryRunPassed','Skipped' })
+    foreach ($row in $failedRows) {
+        $kind = [string]$stopKind[$row]
+        if ($DryRun -and -not $kind) { continue }
+        $haltedTenants[$row.Tenant] = $true
+        if (-not ($DryRun -and $kind -like 'svc*') -and -not $ContinueOtherTenants) { $haltAll = $true }
+    }
+    $pending = @($plan | Where-Object { -not $begunAt.ContainsKey($_) })
+    foreach ($row in $failedRows) {
+        $kind = [string]$stopKind[$row]
+        if ($DryRun -and -not $kind) {
+            # goes on: said once for the group, while connectors of it are still to be started and
+            # no row of this batch (or before it) stopped the group or the run
+            if (-not $haltAll -and -not $haltedTenants.ContainsKey($row.Tenant) -and -not $toldGoOn.ContainsKey($row.Tenant)) {
+                $toldGoOn[$row.Tenant] = $true
+                $goOnLine = Get-GoOnLine -Connector $row.Connector -Tenant $row.Tenant -Left @($pending | Where-Object { $_.Tenant.Name -eq $row.Tenant }).Count
+                if ($goOnLine) { Say $goOnLine 'WARN' }
+            }
+            continue
         }
-        elseif ($badSignIn -or (-not $DryRun -and $row.Status -notin 'Success','Skipped')) {
-            $haltedTenants[$row.Tenant] = $true
-            if (-not $ContinueOtherTenants) { $haltAll = $true }
-            if ($badWinRM) { Say "Stopping: $($row.Connector) refused the WinRM sign-in with the account given, so it is not tried on the other $(if ($haltAll) { '' } else { "$($row.Tenant) " })connectors." 'WARN' }
-            elseif ($badTask) { Say "Stopping: the task could not be started on $($row.Connector) with the account given, so it is not tried on the other connectors." 'WARN' }
-            else { Say "Stopping: $($row.Connector) did not finish healthy. Connectors not yet started are left untouched." 'WARN' }
+        # Whether this row's own stop covers the rest of the run: as the start loop decided for a
+        # stop it acted on (a refusal, or in a real run a task not started for a reason of the
+        # server's own; -Parallel stops everything there), else without -ContinueOtherTenants (in a
+        # dry run never for the service account, which stops its own group only).
+        $coversAll = $(if ($startStop.ContainsKey($row)) { [bool]($parallelRun -or -not $ContinueOtherTenants) } else { [bool](-not ($DryRun -and $kind -like 'svc*') -and -not $ContinueOtherTenants) })
+        # What this stop leaves untried: the connectors not yet started, of its group and, where it
+        # covers the rest of the run, of the other groups, that no earlier line has counted; where
+        # it covers its group only and nothing stopped the run, how many of the groups nothing has
+        # stopped are still to be started, and whether another group stopped with connectors left.
+        $leftHere = 0; $leftOther = 0; $goOn = 0; $othersStopped = $false
+        if (-not $toldAll) {
+            if (-not $toldStop.ContainsKey($row.Tenant)) { $leftHere = @($pending | Where-Object { $_.Tenant.Name -eq $row.Tenant }).Count }
+            if ($coversAll) { $leftOther = @($pending | Where-Object { $_.Tenant.Name -ne $row.Tenant -and -not $toldStop.ContainsKey($_.Tenant.Name) }).Count }
+            elseif (-not $haltAll) {
+                $goOn = @($pending | Where-Object { $_.Tenant.Name -ne $row.Tenant -and -not $haltedTenants.ContainsKey($_.Tenant.Name) }).Count
+                $othersStopped = [bool]@($pending | Where-Object { $_.Tenant.Name -ne $row.Tenant -and $haltedTenants.ContainsKey($_.Tenant.Name) }).Count
+            }
         }
+        $toldStop[$row.Tenant] = $true
+        if ($coversAll) { $toldAll = $true }
+        $stopLine = Get-StopLine -Connector $row.Connector -Tenant $row.Tenant -Kind $kind -Status $row.Status -LeftTenant $leftHere -LeftOther $leftOther -OthersGoOn $goOn -Parallel $parallelRun -DryRun ([bool]$DryRun) -OthersStopped $othersStopped
+        if ($stopLine) { Say $stopLine 'WARN' }
     }
 }
 

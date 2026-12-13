@@ -25,8 +25,8 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMKerberosNote','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Test-TaskNotStarted','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Test-PasswordsInPowerShellLog','Get-PasswordChangeAdvice','Test-FleetNameSame','Get-FleetNameProblems')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Test-PowerShellLogListed','Write-Result','Add-TaskPasswordLog','Read-VendorCertOutput')   # from the helper (pwsh parses it)
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMKerberosNote','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Test-TaskNotStarted','Test-TaskStartFailed','Get-AccountStopKind','Get-StopLine','Get-GoOnLine','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Test-PasswordsInPowerShellLog','Get-PasswordChangeAdvice','Test-FleetNameSame','Get-FleetNameProblems')
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Test-PowerShellLogListed','Write-Result','Add-TaskPasswordLog','Read-VendorCertOutput','Get-KeytabRepairPlan')   # from the helper (pwsh parses it)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
@@ -47,7 +47,7 @@ $orchText = [IO.File]::ReadAllText($orch)
 $script:ErrorEntryText = [string]($oast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-ErrorEntry' }, $true)).Extent.Text
 $helperText = [IO.File]::ReadAllText($helper)
 $wrapperText = [IO.File]::ReadAllText($wrapper)
-# 1.5.7: passwords that are words of the run's own messages. Up to 1.5.6 the stop after a refused
+# 1.6.0: passwords that are words of the run's own messages. Up to 1.5.6 the stop after a refused
 # WinRM sign-in read the row's masked message ('Could not sign in to * over WinRM as *'), the stop
 # after a run-as task that could not be started read the helper's masked message ('Could not start
 # the task as*'), and the wait for the task read the helper's masked line ('... a scheduled task
@@ -59,6 +59,19 @@ $script:PasswordRx = { param([string]$Pw) (@(($Pw.Trim() -split '\s+') | Where-O
 $script:SignInRefusedText = 'Could not sign in to connector1.example.local over WinRM as EXAMPLE\admin: Access is denied.'
 $script:NotAttempted = 'not attempted - an earlier connector failed'
 
+Invoke-TestCase 'versions: the orchestrator, the helper and the wrapper carry one version (they are released together), the one the newest CHANGELOG.md section names' {
+    $vOf = { param([string]$Text, [string]$Who)
+        $m = [regex]::Matches($Text, "(?m)^\`$script:Version\s*=\s*'([^']*)'")
+        if ($m.Count -ne 1) { throw "the $Who sets `$script:Version $($m.Count) times at the start of a line" }
+        $m[0].Groups[1].Value }
+    $vo = & $vOf $orchText 'orchestrator'; $vh = & $vOf $helperText 'helper'; $vw = & $vOf $wrapperText 'wrapper'
+    Assert-True ($vo -match '^\d+\.\d+\.\d+$') "the orchestrator's version: '$vo'"
+    Assert-Equal $vh $vo "the helper's version (the orchestrator's is $vo)"
+    Assert-Equal $vw $vo "the wrapper's version (the orchestrator's is $vo)"
+    $top = [regex]::Match([IO.File]::ReadAllText((Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d+\.\d+\.\d+)\b')
+    Assert-True $top.Success 'CHANGELOG.md has no section headed with a version'
+    Assert-Equal $vo $top.Groups[1].Value 'the version of the newest CHANGELOG.md section'
+}
 Invoke-TestCase 'hint: each ssh reason gets its hint, with the user and host; any other reason none' {
     $h = 'connector1.example.local'
     $want = [ordered]@{
@@ -157,7 +170,7 @@ Invoke-TestCase 'remote error text: CLIXML error records decoded, position lines
     Assert-Equal (@(ConvertFrom-RemoteErrorText $mixed) -join ' | ') 'administrator@connector1.example.local: Permission denied (publickey). | coloured ssh line' 'plain lines'
     Assert-True (@(ConvertFrom-RemoteErrorText '').Count -eq 0 -and @(ConvertFrom-RemoteErrorText "#< CLIXML`n").Count -eq 0) 'empty input'
 }
-Invoke-TestCase 'fleet entry names (1.5.7): two entries of one Name, compared without regard to letter case and to the spaces around it, are named with their entry numbers, each Name as written; an entry without a Name is named; distinct names give nothing' {
+Invoke-TestCase 'fleet entry names (1.6.0): two entries of one Name, compared without regard to letter case and to the spaces around it, are named with their entry numbers, each Name as written; an entry without a Name is named; distinct names give nothing' {
     $e = { param($Name) $h = @{ Connectors = @(@{ Host = 'h.example.invalid' }) }; if ($null -ne $Name) { $h['Name'] = $Name }; $h }
     Assert-Equal (@(Get-FleetNameProblems @((& $e 'TENANT1'), (& $e 'TENANT2'), (& $e 'TENANT1-KERB'))) -join ' | ') '' 'distinct names'
     Assert-Equal (@(Get-FleetNameProblems @()) -join ' | ') '' 'no entries'
@@ -229,7 +242,7 @@ Invoke-TestCase 'WinRM sign-in classification (#14): 0x8009030E, "A specified lo
     # without the remoting boilerplate and (since 2026-12-12) without WinRM's general advice
     Assert-Equal (Get-WinRMSignInReason (& $rec (& $tx $seen 0) 'PSSessionOpenFailed')) 'WinRM cannot process the request. The following error with error code 0x8009030e occurred while using Negotiate authentication: A specified logon session does not exist. It may already have been terminated.' 'reason without the boilerplate'
 }
-Invoke-TestCase 'WinRM (1.5.7): a refused sign-in is marked on the error thrown and the start loop and health gate stop on that mark and on the helper''s TaskNotStarted, never on a masked message, in dry runs too (static)' {
+Invoke-TestCase 'WinRM (1.6.0): a refused sign-in is marked on the error thrown and the start loop and health gate stop on that mark and on the helper''s TaskNotStarted, never on a masked message, in dry runs too (static)' {
     Assert-True ($orchText.Contains('Could not sign in to $($X.Host) over WinRM as $($cred.UserName): ')) 'Start-ConnectorRun does not throw the sign-in message'
     Assert-True ($orchText.Contains("`$refused.Data['WinRMSignInRefused'] = `$true") -and $orchText.Contains("`$failure.Data['WinRMSignInRefused'] -eq `$true")) 'the refused sign-in is not marked on the error, or the start loop does not read that mark'
     # no text test of a message for a stop: the only one left is Test-TaskNotStarted's, for a result without the field
@@ -237,8 +250,11 @@ Invoke-TestCase 'WinRM (1.5.7): a refused sign-in is marked on the error thrown 
     $likes = @([regex]::Matches($orchText, "-like 'Could not start the task as\*'"))
     $fn = [string]($oast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TaskNotStarted' }, $true)).Extent.Text
     Assert-True ($likes.Count -eq 1 -and $fn.Contains("-like 'Could not start the task as*'")) "the task message is matched outside Test-TaskNotStarted ($($likes.Count))"
-    Assert-True ($orchText.Contains("`$badTask = ([string]`$stopKind[`$row] -eq 'task')") -and $orchText.Contains("`$badWinRM = ([string]`$stopKind[`$row] -eq 'winrm')")) 'the health gate does not read $stopKind'
-    Assert-True ($orchText -match '\$badSignIn = \$badTask -or \$badWinRM' -and $orchText -match 'elseif \(\$badSignIn -or \(-not \$DryRun') 'a refused sign-in does not stop a dry run'
+    # 1.6.0: the gate takes the kind of stop from $stopKind and nothing else; a dry run goes on only
+    # where there is none (Get-AccountStopKind fills it from the helper's own fields)
+    Assert-True ($orchText.Contains('$kind = [string]$stopKind[$row]') -and $orchText.Contains('if ($DryRun -and -not $kind) {')) 'the health gate does not read $stopKind, or a dry run does not go on only where there is no account stop'
+    Assert-True ($orchText.Contains('$accountStop = Get-AccountStopKind $r') -and $orchText.Contains('if ($accountStop) { $stopKind[$row] = $accountStop }')) 'the collection does not take the account stop from the result''s own fields'
+    Assert-True (-not $orchText.Contains('The same passwords would be used on the other')) 'the dry-run line of 1.5.6 is still there'
 }
 # The orchestrator's own start loop and health gate (its text from '# Batches:' to the summary),
 # run with the real Start-ConnectorRun and Wait-RunAsTaskStart. In WinRM mode stand-ins replace
@@ -326,22 +342,42 @@ $script:WinRMError = { param([string]$HostName, [string]$Kind)
     $r.ErrorDetails = [System.Management.Automation.ErrorDetails]::new("[$HostName] " + $e.Message)
     $r }
 $script:TaskRefusedText = 'Could not start the task as EXAMPLE\admin: The user name or password is incorrect.'
+# 1.6.0: a run-as task not started for a reason of the server's own, which tried no account (an
+# earlier run's task still running there), as the helper words it; its result carries
+# TaskNotStarted false
+$script:TaskBusyText = 'Could not start the task as EXAMPLE\admin: a task named AccessConnectorUpgrade-RunAs is already running on this server (an earlier run is still working); nothing was started'
+# 1.6.0: a dry run that failed for a cause of the connector's own, and the service account refused
+# by the domain in the pre-flight (or not known), as the helper words them in its result
+$script:OwnCauseText = 'Not started: this server writes the command line of every new process to its Security event log (made up)'
+$script:SvcRejectedText = "pre-flight exit 1; the domain refused the service account's sign-in"
+$script:SvcUnknownText = 'pre-flight exit 1; the installer script did not say whether the domain refused the service account'
 $script:TaskStartedText = 'The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.'
 $script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun)
     # the helper's output on a connector, as the start loop reads it: 'started' (the task started
     # under the domain admin account: its line RUNAS_TASK_STARTED, then its message), 'refused' (it
     # could not be started: TaskNotStarted in its result), 'ended' (the helper ended before it got
-    # that far); 'started-old' and 'refused-old': the same from a helper before 1.5.7 (no
-    # RUNAS_TASK_STARTED line; no TaskNotStarted field). Masked as the helper masks it, with the
-    # passwords registered here: each message as its Say does (the message, not the time and
-    # level), and the result as its Write-Result does (Protect-JsonText).
+    # that far); 'started-old' and 'refused-old': the same from a helper before 1.6.0 (no
+    # RUNAS_TASK_STARTED line; no TaskNotStarted field). 1.6.0: 'dryfail' (a cause of the
+    # connector's own: DryRunFailed in a dry run, Blocked in a real run, no mark), 'svcrejected'
+    # (the domain refused the service account in the pre-flight: ServiceAccountRejected),
+    # 'svcunknown' (that pre-flight failed and its script did not say: ServiceAccountUnknown),
+    # 'keytabgood' (a keytab repair that found keys, as the helper's check before its task says
+    # it) and 'busy' (its task not started for a reason of the server's own, which tried no
+    # account: TaskNotStarted false). Masked as the helper masks it, with the passwords registered here: each message as its
+    # Say does (the message, not the time and level), and the result as its Write-Result does
+    # (Protect-JsonText).
     $ok = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' })
     $say = { param([string]$Level, [string]$Text) ('[10:00:02] [{0,-5}] ' -f $Level) + (Protect-Text $Text) }
     $res = { param($Object) 'RESULT_JSON:' + (Protect-JsonText (ConvertTo-Json -Compress -InputObject $Object)) }
     switch ($Outcome) {
         'refused' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = 'Error'; Message = (Protect-Text $script:TaskRefusedText); TaskNotStarted = $true }))) }
         'refused-old' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = 'Error'; Message = (Protect-Text $script:TaskRefusedText) }))) }
+        'busy' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = 'Error'; Message = (Protect-Text $script:TaskBusyText); TaskNotStarted = $false }))) }
         'ended' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Message = 'not started' }))) }
+        'dryfail' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Message = $script:OwnCauseText }))) }
+        'svcrejected' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Failed' }); Message = $script:SvcRejectedText; ServiceAccountRejected = $true }))) }
+        'svcunknown' { @((& $say 'INFO' "checks on $HostName"), (& $res ([ordered]@{ Status = 'DryRunFailed'; Message = $script:SvcUnknownText; ServiceAccountUnknown = $true }))) }
+        'keytabgood' { @((& $say 'INFO' "Keytab check on $HostName, running as EXAMPLE\administrator, before any task is started: the keytab is 340 bytes."), (& $say 'OK' $(if ($DryRun) { 'Check only: the keytab already holds keys (340 bytes), so a real run leaves this server alone and starts no task here. Nothing was changed.' } else { 'The keytab on this server already holds keys (340 bytes), so it is left as it is: no task was started and the domain admin account was not used here. Nothing was changed.' })), (& $res ([ordered]@{ Status = $ok; Message = $(if ($DryRun) { '' } else { 'keytab already usable (340 bytes); not changed, no task started' }) }))) }
         'started-old' { @((& $say 'INFO' "checks on $HostName"), (& $say 'INFO' $script:TaskStartedText), (& $say 'OK' "upgraded $HostName"), (& $res ([ordered]@{ Status = $ok; Message = '' }))) }
         default {
             # in Invoke-RunLoop, a connector in its $Kept: the logs, as the helper's Write-Result adds them
@@ -352,7 +388,11 @@ $script:HelperLines = { param([string]$HostName, [string]$Outcome, [bool]$DryRun
             }
             @((& $say 'INFO' "checks on $HostName"), 'RUNAS_TASK_STARTED', (& $say 'INFO' $script:TaskStartedText), (& $say 'OK' "upgraded $HostName"), (& $res $done)) }
     } }
-function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$Fail = @{}, [hashtable]$Later = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{}, [bool]$KeptOld = $false, [string]$Auth = 'Negotiate', [string]$ErrorLog = '', [bool]$NoErrorLog = $false, [string]$WriteFails = '', [string]$FirstHost = 'connector1.example.local', [int]$PerGroup = 2)
+function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$Fail = @{}, [hashtable]$Later = @{}, [bool]$DryRun = $true, [bool]$Parallel = $false, [bool]$ParallelTenants = $false, [bool]$ContinueOtherTenants = $false, [string]$LoopMode = 'WinRM', [hashtable]$Task = @{}, [string]$RunAsKind = '', [hashtable]$Kept = @{}, [bool]$KeptOld = $false, [string]$Auth = 'Negotiate', [string]$ErrorLog = '', [bool]$NoErrorLog = $false, [string]$WriteFails = '', [string]$FirstHost = 'connector1.example.local', [int]$PerGroup = 2, [string[]]$Only = @(), [int]$GroupCount = 2)
+    # $Only (1.6.0): only these hosts stay in the plan (one connector selected, say), in plan order.
+    # $GroupCount (1.6.0): how many groups (two unless given), TENANT1, TENANT2, TENANT3 ..., each
+    # of $PerGroup connectors, numbered on from connector1; a group after TENANT2 has $Services.
+    # (Not $Groups: the start loop has a $groups of its own, and PowerShell names ignore case.)
     # $Services: the groups' Services ('' for none named; a text, or a list as a fleet file written
     # by hand may hold). $Services2: the second group's (TENANT2) Services, when it is given; then
     # $Services is the first group's only. $Fail: host -> 'refused', 'unreachable',
@@ -364,12 +404,12 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
     # throws).
     # $Kept: host -> the event logs its result names (PasswordsInEventLog, -AllowPasswordsInEventLog),
     # masked as the helper masks its result, with PasswordsInPowerShellLog (true) where the
-    # PowerShell event log is one of them, as the 1.5.7 helper says it; $KeptOld: without that
-    # field, as a helper before 1.5.7 (WinRM: the result read back; SSH: the helper's result line).
+    # PowerShell event log is one of them, as the 1.6.0 helper says it; $KeptOld: without that
+    # field, as a helper before 1.6.0 (WinRM: the result read back; SSH: the helper's result line).
     # $Auth: the run's -Authentication value.
     # $FirstHost: the name of the first connector of the plan (TENANT1), as a fleet file gives it.
-    # $PerGroup: the connectors in each of the two groups (two unless given): connector1 (named
-    # as $FirstHost gives it) to connector<2 x $PerGroup>.example.local, the first half TENANT1.
+    # $PerGroup: the connectors in each group (two unless given): connector1 (named as $FirstHost
+    # gives it) to connector<$GroupCount x $PerGroup>.example.local, the first $PerGroup TENANT1.
     # The error log: a stand-in that keeps nothing, unless $ErrorLog names a file (the
     # orchestrator's own Write-ErrorEntry then writes it, as in a run with -ErrorLog) or
     # $NoErrorLog is set (its own Write-ErrorEntry as in a run without the switch). With either,
@@ -390,20 +430,23 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
     # assignment takes, here as in a real run.
     # $Task: host -> 'started' (default), 'refused' or 'ended', what the helper does there with the
     # domain admin account ($script:HelperLines); 'started-old' and 'refused-old' as a helper before
-    # 1.5.7 says the same
+    # 1.6.0 says the same
     # $RunAsKind: '' no domain admin account (no Kerberos Auth), 'tenant' one per tenant (typed at the
     # SSH prompt), 'shared' one for both (-RunAsCredential), 'signin' the WinRM sign-in reused;
     # given to both groups, also when $Services2 gives them different Services
     if (-not $script:RunLoop) { throw "the start loop was not found in the orchestrator (between '# Batches:' and the summary)" }
     $Mode = $LoopMode; $Authentication = $Auth; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'; $Reapply = $false
     $t1 = @{ Name = 'TENANT1'; Services = $Services }; $t2 = @{ Name = 'TENANT2'; Services = $(if ($PSBoundParameters.ContainsKey('Services2')) { $Services2 } else { $Services }) }
+    $tAll = [System.Collections.Generic.List[object]]::new(); $tAll.Add($t1); $tAll.Add($t2)
+    for ($g = 3; $g -le $GroupCount; $g++) { $tAll.Add(@{ Name = "TENANT$g"; Services = $Services }) }
     $plan = [System.Collections.Generic.List[object]]::new()
-    $hosts = @($FirstHost) + @(2..(2 * $PerGroup) | ForEach-Object { "connector$_.example.local" })
-    for ($n = 0; $n -lt $hosts.Count; $n++) { $plan.Add([pscustomobject]@{ Tenant = $(if ($n -lt $PerGroup) { $t1 } else { $t2 }); Host = $hosts[$n]; SshUser = 'administrator' }) }
-    $planTenants = [System.Collections.Generic.List[object]]::new(); $planTenants.Add($t1); $planTenants.Add($t2)
+    $hosts = @($FirstHost) + @(2..($tAll.Count * $PerGroup) | ForEach-Object { "connector$_.example.local" })
+    for ($n = 0; $n -lt $hosts.Count; $n++) { if ($Only.Count -and $hosts[$n] -notin $Only) { continue }; $plan.Add([pscustomobject]@{ Tenant = $tAll[[int][Math]::Floor($n / $PerGroup)]; Host = $hosts[$n]; SshUser = 'administrator' }) }
+    $planTenants = [System.Collections.Generic.List[object]]::new(); foreach ($pt in $tAll) { if (@($plan | Where-Object { $_.Tenant -eq $pt }).Count) { $planTenants.Add($pt) } }
     $acct = [pscustomobject]@{ UserName = 'EXAMPLE\admin' }   # Start-ConnectorRun reads only the name
-    $secrets = @{ TENANT1 = @{}; TENANT2 = @{} }; $creds = @{ TENANT1 = $acct; TENANT2 = $acct }; $runAs = @{}
-    if ($RunAsKind) { foreach ($tn in 'TENANT1', 'TENANT2') { $runAs[$tn] = @{ User = 'EXAMPLE\admin'; Password = $null; Key = $(switch ($RunAsKind) { 'tenant' { "tenant:$tn" } 'shared' { 'RunAsCredential' } default { '' } }) } } }
+    $secrets = @{}; $creds = @{}; $runAs = @{}
+    foreach ($pt in $tAll) { $secrets[$pt.Name] = @{}; $creds[$pt.Name] = $acct }
+    if ($RunAsKind) { foreach ($tn in @($tAll | ForEach-Object { $_.Name })) { $runAs[$tn] = @{ User = 'EXAMPLE\admin'; Password = $null; Key = $(switch ($RunAsKind) { 'tenant' { "tenant:$tn" } 'shared' { 'RunAsCredential' } default { '' } }) } } }
     $results = [System.Collections.Generic.List[object]]::new(); $haltedTenants = @{}; $haltAll = $false
     $tried = [System.Collections.Generic.List[string]]::new(); $said = [System.Collections.Generic.List[string]]::new(); $shown = [System.Collections.Generic.List[string]]::new()
     $headings = [System.Collections.Generic.List[string]]::new(); $other = [System.Collections.Generic.List[string]]::new()
@@ -421,7 +464,7 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
     function Invoke-Command { param($Session, [switch]$AsJob, $ArgumentList, $ScriptBlock)
         if ([string]$Later[[string]$Session.ComputerName] -eq 'start') { throw 'the helper could not be started (made up)' }
         $o = [string]$Task[[string]$Session.ComputerName]
-        [pscustomobject]@{ ComputerName = [string]$Session.ComputerName; State = $(if ($o -eq 'ended') { 'Completed' } else { 'Running' }) } }
+        [pscustomobject]@{ ComputerName = [string]$Session.ComputerName; State = $(if ($o -in 'ended', 'busy') { 'Completed' } else { 'Running' }) } }
     function Receive-Job { param($Job, [switch]$Keep, [switch]$Wait, [switch]$AutoRemoveJob)
         if (-not $Keep) { throw 'Receive-Job without -Keep while waiting for the task' }
         & $script:HelperLines $Job.ComputerName ([string]$Task[$Job.ComputerName]) $DryRun }
@@ -429,9 +472,16 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
     if ($LoopMode -eq 'WinRM') {
         function Complete-ConnectorRun { param($H)
             if ([string]$Later[[string]$H.X.Host] -eq 'collect') { throw 'the result could not be collected (made up)' }
-            # the helper's result read back (its message masked there); TaskNotStarted only from a 1.5.7 helper
+            # the helper's result read back (its message masked there); TaskNotStarted only from a 1.6.0 helper
             if ([string]$Task[[string]$H.X.Host] -eq 'refused') { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = (Protect-Text $script:TaskRefusedText); TaskNotStarted = $true } }
             if ([string]$Task[[string]$H.X.Host] -eq 'refused-old') { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = (Protect-Text $script:TaskRefusedText) } }
+            # 1.6.0: the result read back, its fields as the helper writes them
+            switch ([string]$Task[[string]$H.X.Host]) {
+                'dryfail' { return [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = (Protect-Text $script:OwnCauseText) } }
+                'svcrejected' { return [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Failed' }); Before = $null; After = $null; InstallerExit = 1; PatchExit = $null; Message = (Protect-Text $script:SvcRejectedText); ServiceAccountRejected = $true } }
+                'svcunknown' { return [pscustomobject]@{ Status = 'DryRunFailed'; Before = $null; After = $null; InstallerExit = 1; PatchExit = $null; Message = (Protect-Text $script:SvcUnknownText); ServiceAccountUnknown = $true } }
+                'busy' { return [pscustomobject]@{ Status = 'Error'; Before = $null; After = $null; InstallerExit = $null; PatchExit = $null; Message = (Protect-Text $script:TaskBusyText); TaskNotStarted = $false } }
+            }
             $o = [pscustomobject]@{ Status = $(if ($DryRun) { 'DryRunPassed' } else { 'Success' }); Before = $null; After = $null; InstallerExit = 0; PatchExit = 0; Message = '' }
             if ($Kept.ContainsKey([string]$H.X.Host)) {
                 $names = @($Kept[[string]$H.X.Host])
@@ -448,7 +498,7 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
         $events.Add('start:' + [string]$Conn.Host)
         $out = (& $script:HelperLines ([string]$Conn.Host) ([string]$Task[[string]$Conn.Host]) $DryRun) -join "`r`n"
         # the helper's output, read line by line (logged, once, when the line saying the task started
-        # is read: RUNAS_TASK_STARTED, or before 1.5.7 its message) or to the end
+        # is read: RUNAS_TASK_STARTED, or before 1.6.0 its message) or to the end
         $rd = [pscustomobject]@{ R = [IO.StringReader]::new($out + "`r`n"); Ev = $events; H = [string]$Conn.Host; Seen = $false }
         $rd | Add-Member -MemberType ScriptMethod -Name ReadLine -Value { $l = $this.R.ReadLine(); if ($null -ne $l -and -not $this.Seen -and ($l.Trim() -ceq 'RUNAS_TASK_STARTED' -or $l.Contains('The work is running on this server as a scheduled task under '))) { $this.Seen = $true; $this.Ev.Add('task:' + $this.H) }; return $l }
         $rd | Add-Member -MemberType ScriptMethod -Name ReadToEndAsync -Value { $this.R.ReadToEndAsync() }
@@ -485,7 +535,18 @@ function Invoke-RunLoop { param($Services = '', $Services2 = $null, [hashtable]$
         Waited = (@($said | Where-Object { $_ -like 'Waiting until *' } | ForEach-Object { ($_ -split ' ')[2] }) -join ','); Shown = @($shown); Events = (@($events) -join ','); Kept = (@($passwordsKept | ForEach-Object { $_.Host + '=' + (@($_.Logs) -join '+') }) -join ',')
         PsLog = (@($passwordsKept | ForEach-Object { $_.Host + '=' + $_.PowerShellLog }) -join ','); Advice = $(if ($passwordsKept.Count) { Get-PasswordChangeAdvice $passwordsKept } else { '' }) } }
 $script:All4 = 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local'
-$script:Stop1 = 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other connectors.'
+# The health gate's lines (1.6.0): each says only what is true for the run: why (the account or
+# password itself, or in a real run the connector's own failure), how many connectors not yet
+# started it leaves untried in its group and in the other groups, and the -Parallel and
+# -ContinueOtherTenants cases. Here for two groups of two, the first connector stopping.
+$script:Untried1 = 'so the account is not tried on the other TENANT1 connector not yet started.'
+$script:RestNoContinue = ' Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are not tried.'
+$script:RestParallel = ' With -Parallel that stops the rest of the run: the 2 connectors not yet started in the other groups are not tried.'
+$script:Stop1 = 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, ' + $script:Untried1 + $script:RestNoContinue
+$script:Stop1P = 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, ' + $script:Untried1 + $script:RestParallel
+$script:Stop1C = 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, ' + $script:Untried1 + ' The other groups go on (-ContinueOtherTenants).'
+$script:StopOwn1 = 'Stopping: connector1.example.local did not succeed (Error), and a real run stops at the first connector that does not: the other TENANT1 connector not yet started is left untouched. Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are left untouched.'
+$script:StopOwn1C = 'Stopping: connector1.example.local did not succeed (Error), and a real run stops at the first connector that does not: the other TENANT1 connector not yet started is left untouched. The other groups go on (-ContinueOtherTenants).'
 Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops the tenant and the run, in a dry run too (its reason read from ErrorDetails, or from the exception when there are none); a connector not reached stops only a real run, under each error id, code and category tried' {
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' }
     Assert-Equal $r.Tried 'connector1.example.local' 'dry run, first refused: connectors tried'
@@ -495,7 +556,7 @@ Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops
     Assert-Equal $r.Stops $script:Stop1 'dry run, first refused: the stop is said once'
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -ContinueOtherTenants $true
     Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector4.example.local' '-ContinueOtherTenants: connectors tried'
-    Assert-Equal $r.Stops 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other TENANT1 connectors.' '-ContinueOtherTenants: the stop'
+    Assert-Equal $r.Stops $script:Stop1C '-ContinueOtherTenants: the stop'
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'unreachable' }
     Assert-Equal $r.Tried $script:All4 'dry run, first not reached: connectors tried'
     Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'dry run, first not reached: statuses'
@@ -503,7 +564,7 @@ Invoke-TestCase 'WinRM health gate, the real start loop: a refused sign-in stops
     Assert-Equal $r.Stops '' 'a dry run stopped on a connector not reached'
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'unreachable' } -DryRun $false
     Assert-Equal $r.Tried 'connector1.example.local' 'real run, first not reached: connectors tried'
-    Assert-Equal $r.Stops 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.' 'real run, first not reached: the stop'
+    Assert-Equal $r.Stops $script:StopOwn1 'real run, first not reached: the stop'
     $r = Invoke-RunLoop -Fail @{ 'connector2.example.local' = 'refused' } -DryRun $false
     Assert-Equal $r.Status 'Success,Error,Skipped,Skipped' 'real run, second refused: statuses'
     # the refused stand-in has ErrorDetails in the shape PowerShell's source gives a failed
@@ -618,7 +679,7 @@ Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): named for a gr
     Assert-True ($r.Rows[0].Message -like 'Connecting to remote server connector1.example.local failed with the following error message : WinRM cannot process the request.*0x80090322*') "no Kerberos Auth: the row keeps its own error: $($r.Rows[0].Message)"
     $r = Invoke-RunLoop -Services 'DirectorySyncService,UserAuthService,KerberosAuthService' -Fail @{ 'connector1.example.local' = 'wrongprincipal' } -RunAsKind 'signin' -DryRun $false
     Assert-Equal $r.Tried 'connector1.example.local' 'Kerberos Auth, real run: connectors tried'
-    Assert-Equal $r.Stops 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.' 'Kerberos Auth, real run: the stop'
+    Assert-Equal $r.Stops $script:StopOwn1 'Kerberos Auth, real run: the stop'
     # Made up: 0x80090322 known only by its number, WinRM's text without the code. The start
     # loop gives the gate the error itself, not its text, so each is named, in a dry run and a
     # real run; a group without Kerberos Auth keeps the error's own text.
@@ -834,7 +895,7 @@ Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): both connector
     $two = @{ 'connector1.example.local' = 'wrongprincipal'; 'connector2.example.local' = 'wrongprincipal' }
     $m1 = Get-WinRMWrongPrincipalMessage 'connector1.example.local'; $m2 = Get-WinRMWrongPrincipalMessage 'connector2.example.local'
     $later = 'not attempted - an earlier connector failed'
-    $stop = 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.'
+    $stop = $script:StopOwn1
     # a dry run: both are tried, both fail, the other group goes on; no stop
     $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin'
     Assert-Equal $r.Tried $script:All4 'dry run: connectors tried'
@@ -848,7 +909,7 @@ Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): both connector
     Assert-Equal $r.Status 'Error,Error,DryRunPassed,DryRunPassed' 'dry run, -Parallel: statuses'
     Assert-Equal "$($r.Rows[0].Message)|$($r.Rows[1].Message)" "$m1|$m2" 'dry run, -Parallel: the rows'
     Assert-Equal $r.Stops '' 'dry run, -Parallel: a stop'
-    # a real run: the first is named too, and as for any connector that did not finish healthy
+    # a real run: the first is named too, and as for any connector that does not succeed
     # the ones not yet started are left alone, the second of the group among them
     $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin' -DryRun $false
     Assert-Equal $r.Tried 'connector1.example.local' 'real run: connectors tried'
@@ -860,12 +921,14 @@ Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): both connector
     Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector4.example.local' 'real run, -ContinueOtherTenants: connectors tried'
     Assert-Equal $r.Status 'Error,Skipped,Success,Success' 'real run, -ContinueOtherTenants: statuses'
     Assert-Equal "$($r.Rows[0].Message)|$($r.Rows[1].Message)" "$m1|$later" 'real run, -ContinueOtherTenants: the rows of the group'
-    Assert-Equal $r.Stops $stop 'real run, -ContinueOtherTenants: the stop'
-    # -Parallel starts all four together, so both of the group are tried and both rows are named
+    Assert-Equal $r.Stops $script:StopOwn1C 'real run, -ContinueOtherTenants: the stop'
+    # -Parallel starts all four together, so both of the group are tried and both rows are named;
+    # no connector is left to stop, so no stop is said (1.6.0; before, one for each failed row)
     $r = Invoke-RunLoop -Services $k -Fail $two -RunAsKind 'signin' -DryRun $false -Parallel $true
     Assert-Equal $r.Tried $script:All4 'real run, -Parallel: connectors tried'
     Assert-Equal $r.Status 'Error,Error,Success,Success' 'real run, -Parallel: statuses'
     Assert-Equal "$($r.Rows[0].Message)|$($r.Rows[1].Message)" "$m1|$m2" 'real run, -Parallel: the rows'
+    Assert-Equal $r.Stops '' 'real run, -Parallel: a stop said with no connector left to stop'
 }
 Invoke-TestCase 'WinRM 0x80090322 in the real start loop (1.5.6): two groups in one run, one with Kerberos Auth and one without, both failing with 0x80090322: only the connector whose own group has Kerberos Auth is named, the other keeps WinRM''s own error; either group first, one connector at a time, with -Parallel and with -ParallelTenants, in a dry run and a real run' {
     # The example fleet file has such a pair: one group with Kerberos Auth, one without. The
@@ -1543,7 +1606,7 @@ Invoke-TestCase 'WinRM 0x80090322 with -Authentication Kerberos, as seen on 2026
     $r = Invoke-RunLoop -Services $k -Fail @{ $h = 'wrongprincipalkerberos' } -RunAsKind 'signin' -Auth 'Kerberos' -DryRun $false
     Assert-Equal $r.Tried $h 'Kerberos Auth, real run: connectors tried'
     Assert-Equal $r.Rows[0].Message (Get-WinRMWrongPrincipalMessage $h) 'Kerberos Auth, real run: the row'
-    Assert-Equal $r.Stops 'Stopping: connector1.example.local did not finish healthy. Connectors not yet started are left untouched.' 'Kerberos Auth, real run: the stop'
+    Assert-Equal $r.Stops $script:StopOwn1 'Kerberos Auth, real run: the stop'
     # a group without Kerberos Auth keeps WinRM's own error, and a dry run does not stop
     $r = Invoke-RunLoop -Fail @{ $h = 'wrongprincipalkerberos' } -Auth 'Kerberos'
     Assert-Equal $r.Status 'Error,DryRunPassed,DryRunPassed,DryRunPassed' 'no Kerberos Auth, dry run: statuses'
@@ -1686,7 +1749,7 @@ Invoke-TestCase 'masking (2026-12-11): a password that holds white space is mask
                 # not at all. The run's own messages are among that text (two letters and two spaces,
                 # as 'n  t', would otherwise hide 'n t' in 'sign in to'). Up to 1.5.6 the stop after a
                 # refused WinRM sign-in or run-as task, and the wait for the task, read them; since
-                # 1.5.7 they read marks set apart from the messages, which are only shown.
+                # 1.6.0 they read marks set apart from the messages, which are only shown.
                 $script:SecretValues.Clear(); Register-Secret ('a b' + $sp); Register-Secret ($sp + $sp + 'cd'); Register-Secret ('    '); Register-Secret ($sp + 'ab' + $sp + 'c')
                 foreach ($t in "grab a`tbite", 'a  b c', "x`tcd y", 'abcd', "a    b`tc", "x ab`tc y", 'x ab  c y') { Assert-Equal (Protect-Text $t) $t "${n}: a password with fewer than 4 characters that are not white space, or one of only white space, hid ordinary text in '$t'" }
                 Assert-Equal (Protect-Text 'x a b y') 'x ********y' "${n}: a short trimmed password is still masked as registered (4 characters)"
@@ -1877,7 +1940,7 @@ Invoke-TestCase 'masking order (2026-12-11): the first SSH step''s message is ma
         Assert-Equal (@(ConvertFrom-RemoteErrorText $x) -join ' / ') 'it said Pa55 / word-in-a-record there' 'nothing registered: the record as before'
     } finally { $script:SecretValues.Clear() }
 }
-Invoke-TestCase 'staging folder step over SSH (1.5.7): ''Nothing was copied.'' ends the message of a step that signed in and failed whatever password is registered (signed, could, prepare, over, but could, denied.), and not that of a step ssh could not sign in for; the message masked' {
+Invoke-TestCase 'staging folder step over SSH (1.6.0): ''Nothing was copied.'' ends the message of a step that signed in and failed whatever password is registered (signed, could, prepare, over, but could, denied.), and not that of a step ssh could not sign in for; the message masked' {
     $c = [pscustomobject]@{ Host = 'connector1.example.local'; SshUser = 'administrator' }
     $err = "New-Item : Access to the path 'C:\ProgramData\AccessConnectorUpdate' is denied."
     $raw = "signed in to connector1.example.local over SSH, but could not prepare C:\ProgramData\AccessConnectorUpdate: $err"
@@ -1891,7 +1954,7 @@ Invoke-TestCase 'staging folder step over SSH (1.5.7): ''Nothing was copied.'' e
     try {
         foreach ($pw in '', 'signed', 'could', 'prepare', 'over', 'but could', 'denied.') {
             $script:SecretValues.Clear(); if ($pw) { Register-Secret $pw }
-            # the rule before 1.5.7, applied to the masked line: a full stop when it has none, then the words
+            # the rule before 1.6.0, applied to the masked line: a full stop when it has none, then the words
             $m = (Protect-Text $raw).TrimEnd(); if ($m -notmatch '[.!?]$') { $m += '.' }
             $e = & $step ([pscustomobject]@{ ExitCode = 1; Lines = @(); Errors = @($err); TimedOut = $false })
             Assert-Equal $e ($m + ' Nothing was copied.') "'$pw': signed in, the step failed"
@@ -1925,12 +1988,12 @@ if ($j0 -ge 0 -and $orchText.IndexOf("if (`$Mode -eq 'WinRM' -and -not `$IsWindo
         $script:PromptPart = [scriptblock]::Create($pt)
     }
 }
-function Invoke-PromptPart { param([string]$PartMode = 'WinRM', [object[]]$Groups, [bool]$DryRun = $true, [string]$Auth = 'Negotiate', [bool]$WithYes = $false)
+function Invoke-PromptPart { param([string]$PartMode = 'WinRM', [object[]]$Groups, [bool]$DryRun = $true, [string]$Auth = 'Negotiate', [bool]$WithYes = $false, [bool]$WithReapply = $false)
     # $Groups: the selected fleet groups (hashtables with Name, Services, Installer, ConfigFile and,
     # for a Kerberos group, Pfx), two connectors each, connector1 to connector<2n>.example.local.
     # $planTenants keeps the first group of each name, as the orchestrator's does.
     if (-not $script:PromptPart) { throw "the part between the WinRM stop and the end of the prompts was not found in the orchestrator" }
-    $Mode = $PartMode; $Authentication = $Auth; $Yes = $WithYes; $Parallel = $false; $ParallelTenants = $false; $SkipDomainCheck = $false
+    $Mode = $PartMode; $Authentication = $Auth; $Yes = $WithYes; $Reapply = $WithReapply; $Parallel = $false; $ParallelTenants = $false; $SkipDomainCheck = $false
     $Credential = $null; $RunAsCredential = $null; $Connector = $null; $SshKey = ''; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'
     $FleetConfig = 'fleet.psd1'; $fleetWhy = 'a test'
     $plan = [System.Collections.Generic.List[object]]::new(); $planTenants = [System.Collections.Generic.List[object]]::new()
@@ -1948,7 +2011,8 @@ function Invoke-PromptPart { param([string]$PartMode = 'WinRM', [object[]]$Group
     function Stop-Run { param([string]$Message, [string]$Stage) $events.Add("stop:$Message"); throw "Stop-Run: $Message" }
     function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record, [switch]$LogOnly) $events.Add("error:$Message") }
     function Write-UiBlank { }
-    function Write-Host { param($Object, [switch]$NoNewline) }
+    $hostLines = [System.Collections.Generic.List[string]]::new()   # what goes to the screen otherwise: the plan
+    function Write-Host { param($Object, [switch]$NoNewline) $hostLines.Add([string]$Object) }
     function Get-HangingLines { param([string]$Text, [int]$Hang, [int]$Width) $Text }
     function Format-TenantOptions { param($T) '' }
     function Add-AuditAccount { param([string]$Role, [string]$Name) }
@@ -1966,7 +2030,8 @@ function Invoke-PromptPart { param([string]$PartMode = 'WinRM', [object[]]$Group
         NoteLevels = @($ev | Where-Object { $_ -like 'say:*:`[note`] -Mode WinRM:*' } | ForEach-Object { ($_ -split ':')[1] })
         LastNote = $(for ($i = $ev.Count - 1; $i -ge 0; $i--) { if ($ev[$i] -like 'say:*:`[note`] -Mode WinRM:*') { $i; break } }) -as [int]
         Yes = (& $first 'yes'); FirstPrompt = $(if ($prompts.Count) { $prompts[0] } else { -1 }); Prompts = $prompts.Count
-        Creds = @($ev | Where-Object { $_ -like 'cred:*' }).Count } }
+        Creds = @($ev | Where-Object { $_ -like 'cred:*' }).Count
+        Warns = @($ev | Where-Object { $_ -like 'warn:*' } | ForEach-Object { $_.Substring(5) }); HostLines = @($hostLines) } }
 Invoke-TestCase '-Mode WinRM note (2026-12-11): a group with Kerberos Auth Service gets a note, word for word, before the plan, before YES and before the first account or password prompt, in a dry run and a real run; once for each such group, in plan order, a second group of the same name included; for every -Authentication value; never for -Mode SSH or a group without it; it stops nothing' {
     $k = @{ Name = 'TENANT1'; Services = 'DirectorySyncService,UserAuthService,KerberosAuthService,VirtualAppService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json'; Pfx = 'ChildCerts/connector.pfx' }
     $nok = @{ Name = 'TENANT2'; Services = 'DirectorySyncService,UserAuthService,VirtualAppService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json' }
@@ -2036,6 +2101,60 @@ Invoke-TestCase '-Mode WinRM note (2026-12-11): a group with Kerberos Auth Servi
         Assert-True (@($r.Events | Where-Object { $_ -match '0x80090322|WinRM may not' }).Count -eq 0) "SSH, real=${real}: WinRM named: $($r.Events -join ' | ')"
         Assert-True ($r.Prompts -gt 0) "SSH, real=${real}: no prompt reached, so the lines above prove little"
     }
+}
+Invoke-TestCase 'repair modes before YES (1.6.0): the warnings and the plan line say only what will happen: a keytab is repaired only where it is empty or missing, a certificate is put on only where it is not served already (or everywhere with -Reapply); the domain admin prompt says where it is used; a dry run asks nothing and says check only' {
+    $k = @{ Name = 'TENANT1'; Services = 'DirectorySyncService,UserAuthService,KerberosAuthService,VirtualAppService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json'; Pfx = 'ChildCerts/connector.example.local.pfx' }
+    $planOf = { param($R) @($R.HostLines | Where-Object { $_ -match '^\s+Action\s+: ' } | ForEach-Object { ($_ -replace '^\s+Action\s+: ', '').Trim() }) -join ' | ' }
+    # a keytab repair
+    $r = Invoke-PromptPart -PartMode 'RepairKeytab' -Groups @($k) -DryRun $false
+    Assert-Equal $r.Stopped '' 'keytab repair: the part stopped'
+    Assert-Equal ($r.Warns -join ' | ') 'Each connector''s keytab is checked first. Only a connector whose keytab is empty or missing is repaired: there a one-time task under the domain admin account resets the password of its Kerberos AD account and writes a new keytab, and Kerberos sign-in through that connector stops for about a minute while its service restarts. A connector whose keytab holds keys is left as it is, with no task started there.' 'keytab repair: the warning before YES'
+    Assert-Equal (& $planOf $r) 'keytab check, then repair only where it is empty or missing' 'keytab repair: the plan line'
+    Assert-True (@($r.Events) -ccontains 'cred:Domain admin that runs the keytab repair on the TENANT1 connectors whose keytab is empty or missing:') "keytab repair: the account prompt: $(@($r.Events | Where-Object { $_ -like 'cred:*' }) -join ' | ')"
+    Assert-True ($r.Yes -ge 0 -and $r.Yes -lt $r.FirstPrompt) 'keytab repair: YES is not asked before the account'
+    $r = Invoke-PromptPart -PartMode 'RepairKeytab' -Groups @($k) -DryRun $true
+    Assert-Equal "$($r.Warns.Count)|$($r.Yes)" '0|-1' 'keytab check: a warning or YES in a dry run'
+    # a dry run repairs nothing: the account only signs in to the check's task, where a real run would use it
+    Assert-Equal (@($r.Events | Where-Object { $_ -like 'cred:*' }) -join ' | ') 'cred:Domain admin whose sign-in the keytab check tests on the TENANT1 connectors whose keytab is empty or missing:' 'keytab check: the account prompt'
+    Assert-Equal (& $planOf $r) 'keytab check only (the domain admin task is tried only where the keytab is empty or missing)' 'keytab check: the plan line'
+    # a certificate repair, without and with -Reapply
+    $r = Invoke-PromptPart -PartMode 'RepairCertificate' -Groups @($k) -DryRun $false
+    Assert-Equal $r.Stopped '' 'certificate repair: the part stopped'
+    # (a certificate change cut short there earlier is undone first, whatever the service serves:
+    # Invoke-CertificateRepair runs Resume-InterruptedCertChange -Fix before it looks)
+    Assert-Equal ($r.Warns -join ' | ') 'Only on a connector whose Kerberos Auth service does not already serve the certificate in the PFX is that service stopped, given the certificate and started again; Kerberos sign-in through it stops for a few minutes. A connector that already serves it is left as it is, apart from a certificate change cut short there earlier, which is undone first: that stops its Kerberos Auth service, puts back the configuration from before that change and starts it again. The other services keep running.' 'certificate repair: the warning before YES'
+    $fnCert = [string]($hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-CertificateRepair' }, $true)).Extent.Text
+    Assert-True ($fnCert.IndexOf('Resume-InterruptedCertChange -Here $Here -Root $root -Fix (-not $Check)') -gt 0 -and $fnCert.IndexOf('Resume-InterruptedCertChange') -lt $fnCert.IndexOf('if ($plan.Current -and -not $Reapply)')) 'the undo of a change cut short no longer comes before the already-serves check: the warning says more than happens'
+    Assert-Equal (& $planOf $r) 'Kerberos certificate from connector.example.local.pfx, only where it is not served already' 'certificate repair: the plan line'
+    $r = Invoke-PromptPart -PartMode 'RepairCertificate' -Groups @($k) -DryRun $false -WithReapply $true
+    Assert-Equal ($r.Warns -join ' | ') 'On each connector the Kerberos Auth service is stopped, given the certificate from the PFX and started again, also where it already serves that certificate (-Reapply). Kerberos sign-in through that connector stops for a few minutes. The other services keep running.' 'certificate repair, -Reapply: the warning before YES'
+    Assert-Equal (& $planOf $r) 'Kerberos certificate from connector.example.local.pfx, also where it is served already (-Reapply)' 'certificate repair, -Reapply: the plan line'
+    $r = Invoke-PromptPart -PartMode 'RepairCertificate' -Groups @($k) -DryRun $true
+    Assert-Equal "$($r.Warns.Count)|$(& $planOf $r)" '0|check only: connector.example.local.pfx' 'certificate check: no warning, the plan line'
+    # no warning of a repair mode says 'On each connector' without -Reapply any more
+    foreach ($m in 'RepairKeytab', 'RepairCertificate') {
+        $r = Invoke-PromptPart -PartMode $m -Groups @($k) -DryRun $false
+        Assert-True (-not (@($r.Warns) -match '^On each connector')) "${m}: a warning says On each connector: $($r.Warns -join ' | ')"
+    }
+}
+Invoke-TestCase 'repair modes in the start loop (1.6.0): a keytab check is said to start, with the repair only where needed in a real run; a connector whose keytab holds keys ends with its own truthful lines and result, and a dry run of the group goes on to every connector' {
+    foreach ($dry in $true, $false) {
+        $r = Invoke-RunLoop -LoopMode 'RepairKeytab' -RunAsKind 'tenant' -DryRun $dry -Task @{ 'connector1.example.local' = 'keytabgood' }
+        $kind = $(if ($dry) { 'dry run' } else { 'real run' })
+        Assert-Equal $r.Tried $script:All4 "${kind}: connectors tried"
+        $started = @($r.Said | Where-Object { $_ -like 'Keytab check started on connector1.example.local*' })
+        Assert-Equal ($started -join ' | ') $(if ($dry) { 'Keytab check started on connector1.example.local...' } else { 'Keytab check started on connector1.example.local (repaired only if its keytab is empty or missing)...' }) "${kind}: the line"
+        Assert-Equal @($r.Said | Where-Object { $_ -like 'Keytab repair started*' }).Count 0 "${kind}: said a repair started"
+        Assert-Equal $r.Rows[0].Status $(if ($dry) { 'DryRunPassed' } else { 'Success' }) "${kind}: the good keytab's status"
+        Assert-Equal $r.Rows[0].Message $(if ($dry) { '' } else { 'keytab already usable (340 bytes); not changed, no task started' }) "${kind}: the good keytab's message"
+        Assert-True (@($r.Shown) -match 'no task (was started|here)') "${kind}: the helper's own line is not shown: $(@($r.Shown) -join ' / ')"
+    }
+    # a dry run where the first keytab check fails for a cause of the server's own goes on
+    $r = Invoke-RunLoop -LoopMode 'RepairKeytab' -RunAsKind 'tenant' -Task @{ 'connector1.example.local' = 'dryfail' }
+    Assert-Equal "$($r.Tried) | $($r.Status) | $($r.Stops)" "$($script:All4) | DryRunFailed,DryRunPassed,DryRunPassed,DryRunPassed | " 'a failed keytab check: the dry run goes on'
+    # and the account refused stops it, as before
+    $r = Invoke-RunLoop -LoopMode 'RepairKeytab' -RunAsKind 'tenant' -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Stops)" ('connector1.example.local | Stopping: the task could not be started on connector1.example.local with the domain admin account given, ' + $script:Untried1 + $script:RestNoContinue) 'the task refused: the stop'
 }
 Invoke-TestCase 'WinRM error-log line (1.5.6): a line that cannot be written, or cannot be built, changes nothing and is left out without a word: each of the three paths ends as without it, and the next session that fails in the same run still gets its line; the function that writes the line, run by itself, says nothing and writes nothing when the line cannot be built or written, also under ErrorActionPreference Continue with a real write that fails' {
     $k = 'DirectorySyncService,UserAuthService,KerberosAuthService'
@@ -2182,18 +2301,23 @@ Invoke-TestCase 'WinRM health gate with -Parallel and -ParallelTenants: a refuse
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -Parallel $true
     Assert-Equal $r.Tried 'connector1.example.local' '-Parallel, first refused: connectors tried'
     Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' '-Parallel, first refused: statuses'
-    Assert-Equal $r.Stops $script:Stop1 '-Parallel, first refused: the stop is said once'
+    Assert-Equal $r.Stops $script:Stop1P '-Parallel, first refused: the stop is said once'
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -Parallel $true -ContinueOtherTenants $true
     Assert-Equal $r.Tried 'connector1.example.local' '-Parallel ignores -ContinueOtherTenants'
+    Assert-Equal $r.Stops $script:Stop1P '-Parallel -ContinueOtherTenants: the stop names -Parallel'
     $r = Invoke-RunLoop -Fail @{ 'connector2.example.local' = 'refused' } -Parallel $true
     Assert-Equal $r.Tried 'connector1.example.local,connector2.example.local' '-Parallel, second refused: connectors tried'
     Assert-Equal $r.Status 'DryRunPassed,Error,Skipped,Skipped' '-Parallel, second refused: the one already started is collected'
+    # (1.6.0) the first was started before the refusal, so it is not among the connectors left untried
+    Assert-Equal $r.Stops ('Stopping: connector2.example.local refused the WinRM sign-in with the account given.' + $script:RestParallel) '-Parallel, second refused: the stop'
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'unreachable' } -Parallel $true
     Assert-Equal $r.Tried $script:All4 '-Parallel, first not reached: connectors tried'
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -ParallelTenants $true
     Assert-Equal $r.Tried 'connector1.example.local' '-ParallelTenants, first refused: connectors tried'
+    Assert-Equal $r.Stops $script:Stop1 '-ParallelTenants, first refused: the stop (the other group''s first connector, beside it in the batch, was not started either)'
     $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -ParallelTenants $true -ContinueOtherTenants $true
     Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector4.example.local' '-ParallelTenants -ContinueOtherTenants: connectors tried'
+    Assert-Equal $r.Stops $script:Stop1C '-ParallelTenants -ContinueOtherTenants: the stop'
 }
 # The staging folder step (1.5.3): the helper's Protect-StageFolder, which both folder steps run on
 # the connector before anything is copied, runs here under pwsh on a temporary folder (a link is a
@@ -2617,7 +2741,9 @@ Invoke-TestCase 'staging folder (1.5.3): one function for every path; it is ASCI
         Assert-Equal $e "Protect-StageFolder was not found in $(Join-Path $tmp 'Invoke-ConnectorUpgradeLocal.ps1'): use the two FleetDeploy scripts of one release together" 'a helper without the function'
     } finally { $script:Here = $keep; $script:StageFolderText = $keepText; Remove-Item -LiteralPath $tmp -Recurse -Force }
 }
-$script:StopTask = 'Stopping: the task could not be started on connector1.example.local with the account given, so it is not tried on the other connectors.'
+$script:StopTask = 'Stopping: the task could not be started on connector1.example.local with the domain admin account given, ' + $script:Untried1 + $script:RestNoContinue
+$script:StopTaskP = 'Stopping: the task could not be started on connector1.example.local with the domain admin account given, ' + $script:Untried1 + $script:RestParallel
+$script:StopTaskC = 'Stopping: the task could not be started on connector1.example.local with the domain admin account given, ' + $script:Untried1 + ' The other groups go on (-ContinueOtherTenants).'
 Invoke-TestCase 'domain admin account with -Parallel over SSH: the first connector under it is waited for until its task has started; a refused one leaves the others alone, in a dry run too' {
     # the account typed per tenant: the first connector of each tenant is waited for
     $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true
@@ -2632,7 +2758,7 @@ Invoke-TestCase 'domain admin account with -Parallel over SSH: the first connect
         Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' "refused (dry run $dry): statuses"
         Assert-Equal $r.Rows[0].Message $script:TaskRefusedText "refused (dry run $dry): the row"
         Assert-Equal $r.Rows[2].Message 'not attempted - an earlier connector failed' "refused (dry run $dry): a connector not started"
-        Assert-Equal $r.Stops $script:StopTask "refused (dry run $dry): the stop is said once"
+        Assert-Equal $r.Stops $script:StopTaskP "refused (dry run $dry): the stop is said once"
     }
     # -Parallel ignores -ContinueOtherTenants, as for a refused WinRM sign-in
     $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -ContinueOtherTenants $true -Task @{ 'connector1.example.local' = 'refused' }
@@ -2645,7 +2771,7 @@ Invoke-TestCase 'domain admin account with -Parallel over SSH: the first connect
 }
 Invoke-TestCase 'masking and the run''s stops (2026-12-11): with a password registered whose pieces are one or two letters with white space between them (n, two spaces, t; s, two spaces, a), a refused WinRM sign-in still stops the run (also a real one with -Parallel), a run-as task that cannot be started still stops it, and the first connector under a domain admin account is still waited for until its task has started' {
     # Up to 1.5.6 the stops and the wait read the run's own messages after they were masked;
-    # since 1.5.7 they read marks kept apart from them (the next cases). Made-up passwords. Were
+    # since 1.6.0 they read marks kept apart from them (the next cases). Made-up passwords. Were
     # the looser search run for these, 'n t' in 'sign in to' and 's a' in 'as a' would be masked
     # (and, up to 1.5.6, nothing would have stopped).
     $sp = ' '
@@ -2667,7 +2793,7 @@ Invoke-TestCase 'masking and the run''s stops (2026-12-11): with a password regi
         }
     } finally { $script:SecretValues.Clear() }
 }
-Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that is a word of the message (sign, Could, over, WinRM, in to, task, start), a refused WinRM sign-in still stops the run as designed: in a dry run and a real run, with -ContinueOtherTenants (only that tenant), with -Parallel (also when the second connector refuses), with -ParallelTenants (with and without -ContinueOtherTenants), each stop said once and the others Skipped as not attempted; the message masked in the row, on screen and in the error log' {
+Invoke-TestCase 'masking and the stops (1.6.0): with a password registered that is a word of the message (sign, Could, over, WinRM, in to, task, start), a refused WinRM sign-in still stops the run as designed: in a dry run and a real run, with -ContinueOtherTenants (only that tenant), with -Parallel (also when the second connector refuses), with -ParallelTenants (with and without -ContinueOtherTenants), each stop said once and the others Skipped as not attempted; the message masked in the row, on screen and in the error log' {
     $w = Join-Path ([IO.Path]::GetTempPath()) ('acmask_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
     try {
         foreach ($pw in $script:WordPasswords) {
@@ -2688,14 +2814,14 @@ Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that 
                 $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real) -ContinueOtherTenants $true
                 Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector4.example.local' "${what}, -ContinueOtherTenants: connectors tried"
                 Assert-Equal $r.Status "Error,Skipped,$ok,$ok" "${what}, -ContinueOtherTenants: statuses"
-                Assert-Equal $r.Stops 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other TENANT1 connectors.' "${what}, -ContinueOtherTenants: the stop"
+                Assert-Equal $r.Stops $script:Stop1C "${what}, -ContinueOtherTenants: the stop"
                 Assert-Equal $r.Rows[1].Message $script:NotAttempted "${what}, -ContinueOtherTenants: the other TENANT1 connector"
                 # -Parallel: the connectors not yet started are left alone
                 $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real) -Parallel $true
-                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:Stop1) "${what}, -Parallel"
+                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:Stop1P) "${what}, -Parallel"
                 $r = Invoke-RunLoop -Fail @{ 'connector2.example.local' = 'refused' } -DryRun (-not $real) -Parallel $true
                 Assert-Equal ($r.Tried + ' | ' + $r.Status) "connector1.example.local,connector2.example.local | $ok,Error,Skipped,Skipped" "${what}, -Parallel, the second refused"
-                Assert-Equal $r.Stops 'Stopping: connector2.example.local refused the WinRM sign-in with the account given, so it is not tried on the other connectors.' "${what}, -Parallel, the second refused: the stop"
+                Assert-Equal $r.Stops ('Stopping: connector2.example.local refused the WinRM sign-in with the account given.' + $script:RestParallel) "${what}, -Parallel, the second refused: the stop"
                 # -ParallelTenants: the first of TENANT1 and of TENANT2 together; the one not yet
                 # started is left alone, and so is every later one (with -ContinueOtherTenants, only TENANT1's)
                 $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real) -ParallelTenants $true
@@ -2704,7 +2830,7 @@ Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that 
                 foreach ($i in 1..3) { Assert-Equal $r.Rows[$i].Message $script:NotAttempted "${what}, -ParallelTenants: row $i" }
                 $r = Invoke-RunLoop -Fail @{ 'connector1.example.local' = 'refused' } -DryRun (-not $real) -ParallelTenants $true -ContinueOtherTenants $true
                 Assert-Equal ($r.Tried + ' | ' + $r.Status) "connector1.example.local,connector3.example.local,connector4.example.local | Error,$ok,Skipped,$ok" "${what}, -ParallelTenants -ContinueOtherTenants"
-                Assert-Equal $r.Stops 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so it is not tried on the other TENANT1 connectors.' "${what}, -ParallelTenants -ContinueOtherTenants: the stop"
+                Assert-Equal $r.Stops $script:Stop1C "${what}, -ParallelTenants -ContinueOtherTenants: the stop"
                 Assert-Equal $r.Rows[2].Message $script:NotAttempted "${what}, -ParallelTenants -ContinueOtherTenants: the other TENANT1 connector"
             }
             # with -ErrorLog: the failure's entry and its line on screen (the orchestrator's own
@@ -2721,13 +2847,13 @@ Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that 
         }
     } finally { $script:SecretValues.Clear(); Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
 }
-Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that is a word of the message (sign, Could, over, WinRM, in to, task, start), a run-as task that cannot be started still stops the run as designed: over SSH one at a time, with -Parallel and with -ParallelTenants, over WinRM one at a time and with -Parallel, in a dry run and a real run, -ContinueOtherTenants stopping only that tenant; the stop said once, the others Skipped as not attempted, the message masked in the row, on screen and in the error log' {
+Invoke-TestCase 'masking and the stops (1.6.0): with a password registered that is a word of the message (sign, Could, over, WinRM, in to, task, start), a run-as task that cannot be started still stops the run as designed: over SSH one at a time, with -Parallel and with -ParallelTenants, over WinRM one at a time and with -Parallel, in a dry run and a real run, -ContinueOtherTenants stopping only that tenant; the stop said once, the others Skipped as not attempted, the message masked in the row, on screen and in the error log' {
     $runs = @(
-        @{ Label = 'SSH, one at a time'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'tenant' } },
-        @{ Label = 'SSH, -Parallel'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'tenant'; Parallel = $true } },
-        @{ Label = 'SSH, -RunAsCredential, -ParallelTenants'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'shared'; ParallelTenants = $true } },
-        @{ Label = 'WinRM, -RunAsCredential, one at a time'; Args = @{ LoopMode = 'WinRM'; RunAsKind = 'shared' } },
-        @{ Label = 'WinRM, -RunAsCredential, -Parallel'; Args = @{ LoopMode = 'WinRM'; RunAsKind = 'shared'; Parallel = $true } })
+        @{ Label = 'SSH, one at a time'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'tenant' }; Stop = $script:StopTask },
+        @{ Label = 'SSH, -Parallel'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'tenant'; Parallel = $true }; Stop = $script:StopTaskP },
+        @{ Label = 'SSH, -RunAsCredential, -ParallelTenants'; Args = @{ LoopMode = 'SSH'; RunAsKind = 'shared'; ParallelTenants = $true }; Stop = $script:StopTask },
+        @{ Label = 'WinRM, -RunAsCredential, one at a time'; Args = @{ LoopMode = 'WinRM'; RunAsKind = 'shared' }; Stop = $script:StopTask },
+        @{ Label = 'WinRM, -RunAsCredential, -Parallel'; Args = @{ LoopMode = 'WinRM'; RunAsKind = 'shared'; Parallel = $true }; Stop = $script:StopTaskP })
     $w = Join-Path ([IO.Path]::GetTempPath()) ('acmask_' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $w -Force
     try {
         foreach ($pw in $script:WordPasswords) {
@@ -2744,17 +2870,17 @@ Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that 
                     $l = "${what}, $($run.Label)"
                     Assert-Equal $r.Tried 'connector1.example.local' "${l}: connectors tried"
                     Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' "${l}: statuses"
-                    Assert-Equal $r.Stops $script:StopTask "${l}: the stop"
+                    Assert-Equal $r.Stops $run.Stop "${l}: the stop"
                     Assert-Equal $r.Rows[0].Message $row0 "${l}: the row"
                     foreach ($i in 1..3) { Assert-Equal $r.Rows[$i].Message $script:NotAttempted "${l}: row $i" }
                 }
                 # -ContinueOtherTenants, one at a time: only TENANT1 stops
                 $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -DryRun (-not $real) -ContinueOtherTenants $true -Task @{ 'connector1.example.local' = 'refused' }
-                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ("connector1.example.local,connector3.example.local,connector4.example.local | Error,Skipped,$ok,$ok | " + $script:StopTask) "${what}, -ContinueOtherTenants"
+                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ("connector1.example.local,connector3.example.local,connector4.example.local | Error,Skipped,$ok,$ok | " + $script:StopTaskC) "${what}, -ContinueOtherTenants"
                 # -ParallelTenants -ContinueOtherTenants: the first of TENANT2 refused; TENANT1 goes on
                 $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true -ContinueOtherTenants $true -DryRun (-not $real) -Task @{ 'connector3.example.local' = 'refused' }
                 Assert-Equal ($r.Tried + ' | ' + $r.Status) "connector1.example.local,connector3.example.local,connector2.example.local | $ok,Error,$ok,Skipped" "${what}, -ParallelTenants -ContinueOtherTenants"
-                Assert-Equal $r.Stops 'Stopping: the task could not be started on connector3.example.local with the account given, so it is not tried on the other connectors.' "${what}, -ParallelTenants -ContinueOtherTenants: the stop"
+                Assert-Equal $r.Stops 'Stopping: the task could not be started on connector3.example.local with the domain admin account given, so the account is not tried on the other TENANT2 connector not yet started. The other groups go on (-ContinueOtherTenants).' "${what}, -ParallelTenants -ContinueOtherTenants: the stop"
             }
             # with -ErrorLog, in each of the runs above: the failure's entry and its line on screen
             # (the orchestrator's own Write-ErrorEntry, '<host>: Error - <message>') are masked, and
@@ -2764,7 +2890,7 @@ Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that 
                 $f = Join-Path $w ('errors-' + [guid]::NewGuid().ToString('N') + '.log')
                 $r = Invoke-RunLoop @a -Task @{ 'connector1.example.local' = 'refused' } -ErrorLog $f
                 $l = "'$pw', $($run.Label), -ErrorLog"
-                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:StopTask) "${l}: as without it"
+                Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $run.Stop) "${l}: as without it"
                 $log = Get-Content -Raw -LiteralPath $f
                 Assert-True ($log -cnotmatch $rx) "${l}: the error log holds the password: $log"
                 Assert-True ($log.Contains("[upgrade] connector1.example.local: Error - $row0")) "${l}: the row's entry is not in the error log: $log"
@@ -2774,7 +2900,7 @@ Invoke-TestCase 'masking and the stops (1.5.7): with a password registered that 
         }
     } finally { $script:SecretValues.Clear(); Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
 }
-Invoke-TestCase 'masking and the wait (1.5.7): with a password registered that is a word of the helper''s message (task, work, this, server, running, under, scheduled task), the first connector under a domain admin account is still waited for only until its task has started (RUNAS_TASK_STARTED), and the others start then, as designed; the message is still shown, masked, and the line for the orchestrator is not' {
+Invoke-TestCase 'masking and the wait (1.6.0): with a password registered that is a word of the helper''s message (task, work, this, server, running, under, scheduled task), the first connector under a domain admin account is still waited for only until its task has started (RUNAS_TASK_STARTED), and the others start then, as designed; the message is still shown, masked, and the line for the orchestrator is not' {
     $c = { param([string]$List) ($List -split ',' | ForEach-Object { $_ -replace '\.example\.local$', '' }) -join ',' }
     try {
         foreach ($pw in 'task', 'work', 'this', 'server', 'running', 'under', 'scheduled task') {
@@ -2794,31 +2920,464 @@ Invoke-TestCase 'masking and the wait (1.5.7): with a password registered that i
             $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true
             Assert-Equal ($r.Tried + ' | ' + $r.Waited + ' | ' + $r.Status) ($script:All4 + ' | connector1.example.local | DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed') "'$pw', WinRM, -RunAsCredential, -Parallel"
         }
-        # a helper before 1.5.7 (no RUNAS_TASK_STARTED): its message, when it is not masked, still counts
+        # a helper before 1.6.0 (no RUNAS_TASK_STARTED): its message, when it is not masked, still counts
         $script:SecretValues.Clear()
         $old = @{ 'connector1.example.local' = 'started-old'; 'connector2.example.local' = 'started-old'; 'connector3.example.local' = 'started-old'; 'connector4.example.local' = 'started-old' }
         $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -Task $old
-        Assert-Equal ($r.Waited + ' | ' + (& $c $r.Events)) 'connector1.example.local,connector3.example.local | start:connector1,task:connector1,start:connector2,start:connector3,task:connector3,start:connector4' 'a helper before 1.5.7'
+        Assert-Equal ($r.Waited + ' | ' + (& $c $r.Events)) 'connector1.example.local,connector3.example.local | start:connector1,task:connector1,start:connector2,start:connector3,task:connector3,start:connector4' 'a helper before 1.6.0'
     } finally { $script:SecretValues.Clear() }
 }
-Invoke-TestCase 'Test-TaskNotStarted (1.5.7): the helper''s field TaskNotStarted decides; a result without it, from a helper before 1.5.7, is judged by its message' {
+Invoke-TestCase 'Test-TaskNotStarted and Test-TaskStartFailed (1.6.0): the helper''s field TaskNotStarted decides, its value whether Windows refused the account, its being there whether the task was not started at all (what stops a real run, as up to 1.5.6); a result without it, from a helper before 1.6.0, is judged by its message' {
+    # the task not started at all: the field there, true or false, whatever its message says
+    Assert-True (Test-TaskStartFailed ([pscustomobject]@{ Status = 'Error'; Message = '********'; TaskNotStarted = $true })) 'started: the field true'
+    Assert-True (Test-TaskStartFailed ('{"Status":"Error","Message":"Could not ******** the ******** as EXAMPLE\\admin: x","TaskNotStarted":false}' | ConvertFrom-Json)) 'started: the field false, read back from the result line'
+    Assert-True (Test-TaskStartFailed ([pscustomobject]@{ Status = 'Error'; Message = '********'; TaskNotStarted = 'false' })) 'started: the field as the text false'
+    # without the field, Test-TaskNotStarted alone decides (from the message), so this says no
+    Assert-True (-not (Test-TaskStartFailed ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskBusyText }))) 'started: no field (a helper before 1.6.0)'
+    Assert-True (-not (Test-TaskStartFailed ([pscustomobject]@{ Status = 'Blocked'; Message = $script:OwnCauseText }))) 'started: another result'
+    Assert-True (-not (Test-TaskStartFailed $null)) 'started: no result'
+    Assert-True (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskBusyText })) 'a task not started, no field: the message, as before 1.6.0'
     Assert-True (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = '********'; TaskNotStarted = $true })) 'the field, the message masked whole'
     Assert-True (Test-TaskNotStarted ('{"Status":"Error","Message":"Could not ******** the ******** as EXAMPLE\\admin: x","TaskNotStarted":true}' | ConvertFrom-Json)) 'the field, read back from the result line'
     Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskRefusedText; TaskNotStarted = $false }))) 'the field false: the message does not count'
     Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskRefusedText; TaskNotStarted = 'false' }))) 'the field as the text false'
-    Assert-True (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskRefusedText })) 'no field: the message (a helper before 1.5.7)'
+    Assert-True (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = $script:TaskRefusedText })) 'no field: the message (a helper before 1.6.0)'
     Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Unhealthy'; Message = 'only 2 of 3 services running' }))) 'another result'
     Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = 'the task as EXAMPLE\admin ended without a result; see C:\x.log on this server' }))) 'a task that started and ended without a result'
     Assert-True (-not (Test-TaskNotStarted $null)) 'no result'
-    # a helper before 1.5.7, its message masked: still not stopped on, as before 1.5.7 (the field is what fixes it)
+    # a helper before 1.6.0, its message masked: still not stopped on, as before 1.6.0 (the field is what fixes it)
     Assert-True (-not (Test-TaskNotStarted ([pscustomobject]@{ Status = 'Error'; Message = 'Could not ******** the task as EXAMPLE\admin: x' }))) 'no field, the message masked'
-    # in the start loop: a helper before 1.5.7 still stops the run by its message
+    # in the start loop: a helper before 1.6.0 still stops the run by its message
     $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Task @{ 'connector1.example.local' = 'refused-old' }
-    Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:StopTask) 'a helper before 1.5.7, over SSH'
+    Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:StopTask) 'a helper before 1.6.0, over SSH'
     $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'refused-old' }
-    Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:StopTask) 'a helper before 1.5.7, over WinRM, -Parallel'
+    Assert-Equal ($r.Tried + ' | ' + $r.Status + ' | ' + $r.Stops) ('connector1.example.local | Error,Skipped,Skipped,Skipped | ' + $script:StopTaskP) 'a helper before 1.6.0, over WinRM, -Parallel'
 }
-Invoke-TestCase 'summary CSV (1.5.7): the rows written to it keep their eight columns, in order, whatever stopped the run (what stopped it is kept apart from the rows)' {
+Invoke-TestCase 'stop line (1.6.0): Get-StopLine says only what is true: nothing when no connector is left untried; why (the account or password itself, by kind, or a real run''s own failure with its status); how many of its own group and of the other groups are left, one or several; -Parallel or -ContinueOtherTenants as the reason the rest of the run stops; the other groups going on' {
+    $c = 'connector1.example.local'
+    $p = @{ Connector = $c; Tenant = 'TENANT1'; Status = 'Error' }
+    # nothing left untried: no line, for every kind, with or without groups going on
+    foreach ($k in 'winrm', 'task', 'svc', 'svcunknown', '') {
+        foreach ($dry in $true, $false) { Assert-Equal (Get-StopLine @p -Kind $k -LeftTenant 0 -LeftOther 0 -OthersGoOn 3 -Parallel $false -DryRun $dry) '' "kind '$k', dry $dry, nothing left: a line" }
+    }
+    $causes = [ordered]@{
+        winrm      = "Stopping: $c refused the WinRM sign-in with the account given, so the account is not tried on "
+        task       = "Stopping: the task could not be started on $c with the domain admin account given, so the account is not tried on "
+        svc        = "Stopping: the domain refused the service account's sign-in on $c, so the service account is not tried on "
+        svcunknown = "Stopping: the pre-flight on $c failed without saying whether the domain refused the service account, so the service account is not tried on " }
+    foreach ($k in $causes.Keys) {
+        Assert-Equal (Get-StopLine @p -Kind $k -LeftTenant 1 -LeftOther 0 -OthersGoOn 0 -Parallel $false -DryRun $true) ($causes[$k] + 'the other TENANT1 connector not yet started.') "$k, one of its group left"
+        Assert-Equal (Get-StopLine @p -Kind $k -LeftTenant 3 -LeftOther 0 -OthersGoOn 0 -Parallel $false -DryRun $false) ($causes[$k] + 'the other 3 TENANT1 connectors not yet started.') "$k, three of its group left"
+        Assert-Equal (Get-StopLine @p -Kind $k -LeftTenant 1 -LeftOther 2 -OthersGoOn 0 -Parallel $false -DryRun $false) ($causes[$k] + 'the other TENANT1 connector not yet started. Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are not tried.') "$k, others stopped"
+        Assert-Equal (Get-StopLine @p -Kind $k -LeftTenant 1 -LeftOther 1 -OthersGoOn 0 -Parallel $true -DryRun $true) ($causes[$k] + 'the other TENANT1 connector not yet started. With -Parallel that stops the rest of the run: the connector not yet started in another group is not tried.') "$k, -Parallel, one of another group"
+        # its own group done (its last connector), the other groups stopped: the cause, then the rest
+        $head = $causes[$k].Substring(0, $causes[$k].IndexOf(', so the '))
+        Assert-Equal (Get-StopLine @p -Kind $k -LeftTenant 0 -LeftOther 2 -OthersGoOn 0 -Parallel $false -DryRun $false) ($head + '. Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are not tried.') "$k, the last of its group, others stopped"
+    }
+    # the other groups go on: -ContinueOtherTenants, or in a dry run the service account's own group only
+    Assert-Equal (Get-StopLine @p -Kind 'winrm' -LeftTenant 1 -LeftOther 0 -OthersGoOn 2 -Parallel $false -DryRun $true) ($causes.winrm + 'the other TENANT1 connector not yet started. The other groups go on (-ContinueOtherTenants).') 'winrm, -ContinueOtherTenants'
+    Assert-Equal (Get-StopLine @p -Kind 'task' -LeftTenant 2 -LeftOther 0 -OthersGoOn 1 -Parallel $false -DryRun $false) ($causes.task + 'the other 2 TENANT1 connectors not yet started. The other groups go on (-ContinueOtherTenants).') 'task, -ContinueOtherTenants'
+    Assert-Equal (Get-StopLine @p -Kind 'svc' -LeftTenant 2 -LeftOther 0 -OthersGoOn 3 -Parallel $false -DryRun $true) ($causes.svc + 'the other 2 TENANT1 connectors not yet started. The other groups go on.') 'svc, dry run: its own group only'
+    Assert-Equal (Get-StopLine @p -Kind 'svcunknown' -LeftTenant 1 -LeftOther 0 -OthersGoOn 3 -Parallel $false -DryRun $true) ($causes.svcunknown + 'the other TENANT1 connector not yet started. The other groups go on.') 'svcunknown, dry run: its own group only'
+    Assert-Equal (Get-StopLine @p -Kind 'svc' -LeftTenant 2 -LeftOther 0 -OthersGoOn 3 -Parallel $false -DryRun $false) ($causes.svc + 'the other 2 TENANT1 connectors not yet started. The other groups go on (-ContinueOtherTenants).') 'svc, real run, -ContinueOtherTenants'
+    # a real run's own failure: its status, the rule, and the connectors left untouched
+    $own = "Stopping: $c did not succeed (Unhealthy), and a real run stops at the first connector that does not"
+    $q = @{ Connector = $c; Tenant = 'TENANT1'; Status = 'Unhealthy'; Kind = ''; DryRun = $false }
+    Assert-Equal (Get-StopLine @q -LeftTenant 1 -LeftOther 0 -OthersGoOn 0 -Parallel $false) ($own + ': the other TENANT1 connector not yet started is left untouched.') 'own, one left'
+    Assert-Equal (Get-StopLine @q -LeftTenant 2 -LeftOther 3 -OthersGoOn 0 -Parallel $false) ($own + ': the other 2 TENANT1 connectors not yet started are left untouched. Without -ContinueOtherTenants that stops the rest of the run: the 3 connectors not yet started in the other groups are left untouched.') 'own, others stopped'
+    Assert-Equal (Get-StopLine @q -LeftTenant 0 -LeftOther 1 -OthersGoOn 0 -Parallel $false) ($own + '. Without -ContinueOtherTenants that stops the rest of the run: the connector not yet started in another group is left untouched.') 'own, the last of its group'
+    Assert-Equal (Get-StopLine @q -LeftTenant 1 -LeftOther 0 -OthersGoOn 2 -Parallel $false) ($own + ': the other TENANT1 connector not yet started is left untouched. The other groups go on (-ContinueOtherTenants).') 'own, -ContinueOtherTenants'
+    Assert-Equal (Get-StopLine -Connector $c -Tenant 'TENANT1' -Status 'Blocked' -Kind '' -LeftTenant 1 -LeftOther 0 -OthersGoOn 0 -Parallel $false -DryRun $false) "Stopping: $c did not succeed (Blocked), and a real run stops at the first connector that does not: the other TENANT1 connector not yet started is left untouched." 'own, the status named'
+    # no line says 'did not finish healthy' or 'not tried on the other connectors' any more
+    foreach ($k in 'winrm', 'task', 'svc', 'svcunknown', '') { foreach ($lt in 0, 1, 2) { foreach ($lo in 0, 1, 2) { foreach ($par in $true, $false) {
+        $l = Get-StopLine @p -Kind $k -LeftTenant $lt -LeftOther $lo -OthersGoOn 1 -Parallel $par -DryRun ($k -ne '')
+        Assert-True ($l -notmatch 'finish healthy|tried on the other connectors|left untouched\.\s*Connectors') "an old wording: $l"
+        if ($lt -eq 0) { Assert-True ($l -notmatch 'TENANT1 connector') "a group connector left where none is: $l" }
+        if ($lo -eq 0) { Assert-True ($l -notmatch 'in the other groups|in another group') "another group's connectors where none is left: $l" } } } } }
+}
+Invoke-TestCase 'stop line (1.6.0): a group Name with braces (a fleet file written by hand may hold one) is said as it is, never read as a format string, in every line and count; where another group has stopped too, the groups that have not stopped are said to go on' {
+    foreach ($tn in 'EU{west}', 'T{0}', '{1}', 'a{0}{1}b', 'x}{') {
+        foreach ($k in 'winrm', 'task', 'svc', 'svcunknown', '') {
+            foreach ($lt in 1, 2, 3) {
+                $l = Get-StopLine -Connector 'connector1.example.local' -Tenant $tn -Kind $k -Status 'Blocked' -LeftTenant $lt -LeftOther 2 -OthersGoOn 0 -Parallel $false -DryRun ($k -ne '')
+                $want = $(if ($lt -eq 1) { "the other $tn connector not yet started" } else { "the other $lt $tn connectors not yet started" })
+                Assert-True ($l.Contains($want) -and $l.EndsWith('the 2 connectors not yet started in the other groups are ' + $(if ($k) { 'not tried.' } else { 'left untouched.' }))) "'$tn', kind '$k', $lt left: $l"
+            }
+        }
+        Assert-Equal (Get-GoOnLine -Connector 'connector1.example.local' -Tenant $tn -Left 2) "The dry run failed on connector1.example.local, but no account was refused there, so it goes on: the other 2 $tn connectors not yet started are still tried." "'$tn': the go-on line"
+        Assert-Equal (Get-GoOnLine -Connector 'connector1.example.local' -Tenant $tn -Left 1) "The dry run failed on connector1.example.local, but no account was refused there, so it goes on: the other $tn connector not yet started is still tried." "'$tn': the go-on line, one left"
+    }
+    $p = @{ Connector = 'connector1.example.local'; Tenant = 'TENANT1'; Status = 'Blocked'; LeftTenant = 1; LeftOther = 0; OthersGoOn = 2; Parallel = $false }
+    Assert-Equal (Get-StopLine @p -Kind '' -DryRun $false -OthersStopped $true) 'Stopping: connector1.example.local did not succeed (Blocked), and a real run stops at the first connector that does not: the other TENANT1 connector not yet started is left untouched. The groups that have not stopped go on (-ContinueOtherTenants).' 'another group stopped too, a real run'
+    Assert-Equal (Get-StopLine @p -Kind 'svc' -DryRun $true -OthersStopped $true) "Stopping: the domain refused the service account's sign-in on connector1.example.local, so the service account is not tried on the other TENANT1 connector not yet started. The groups that have not stopped go on." 'another group stopped too, the service account in a dry run'
+    Assert-Equal (Get-StopLine @p -Kind 'winrm' -DryRun $true -OthersStopped $false) 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so the account is not tried on the other TENANT1 connector not yet started. The other groups go on (-ContinueOtherTenants).' 'no other group stopped'
+    # where the stop covers the rest of the run, or no other group goes on, that says nothing
+    Assert-Equal (Get-StopLine @p -Kind '' -DryRun $false -OthersStopped $true -OthersGoOn 0) 'Stopping: connector1.example.local did not succeed (Blocked), and a real run stops at the first connector that does not: the other TENANT1 connector not yet started is left untouched.' 'another group stopped, none goes on'
+    # the format operator is used nowhere in it
+    $fn = [string]$defs['Get-StopLine']; $t9 = $null; $e9 = $null
+    Assert-True (-not @([System.Management.Automation.Language.Parser]::ParseInput($fn, [ref]$t9, [ref]$e9).FindAll({ param($n) $n -is [System.Management.Automation.Language.BinaryExpressionAst] -and "$($n.Operator)" -eq 'Format' }, $true)).Count) 'Get-StopLine uses -f'
+}
+Invoke-TestCase 'dry run goes on (1.6.0): Get-GoOnLine names the group and how many of it are still tried, one or several, and says nothing when none is left; Get-AccountStopKind takes the kind from the result''s own fields only' {
+    Assert-Equal (Get-GoOnLine -Connector 'connector1.example.local' -Tenant 'TENANT1' -Left 1) 'The dry run failed on connector1.example.local, but no account was refused there, so it goes on: the other TENANT1 connector not yet started is still tried.' 'one left'
+    Assert-Equal (Get-GoOnLine -Connector 'connector1.example.local' -Tenant 'TENANT1' -Left 2) 'The dry run failed on connector1.example.local, but no account was refused there, so it goes on: the other 2 TENANT1 connectors not yet started are still tried.' 'two left'
+    Assert-Equal (Get-GoOnLine -Connector 'connector1.example.local' -Tenant 'TENANT1' -Left 0) '' 'none left'
+    Assert-Equal (Get-AccountStopKind ([pscustomobject]@{ Status = 'Error'; Message = 'x'; TaskNotStarted = $true })) 'task' 'TaskNotStarted'
+    Assert-Equal (Get-AccountStopKind ([pscustomobject]@{ Status = 'DryRunFailed'; Message = 'x'; ServiceAccountRejected = $true })) 'svc' 'ServiceAccountRejected'
+    Assert-Equal (Get-AccountStopKind ([pscustomobject]@{ Status = 'DryRunFailed'; Message = 'x'; ServiceAccountUnknown = $true })) 'svcunknown' 'ServiceAccountUnknown'
+    Assert-Equal (Get-AccountStopKind ([pscustomobject]@{ Status = 'DryRunFailed'; Message = 'x'; ServiceAccountRejected = $false; ServiceAccountUnknown = $false })) '' 'both false'
+    # the message is never read for the service account: its words, unmasked or masked, decide nothing
+    Assert-Equal (Get-AccountStopKind ([pscustomobject]@{ Status = 'DryRunFailed'; Message = $script:SvcRejectedText })) '' 'the words of the message alone'
+    Assert-Equal (Get-AccountStopKind ([pscustomobject]@{ Status = 'DryRunFailed'; Message = 'pre-flight exit 1' })) '' 'a pre-flight failure without a mark'
+    Assert-Equal (Get-AccountStopKind $null) '' 'no result'
+    # read back from the helper's line as Write-Result writes it, a password that is a word of the message registered
+    try {
+        foreach ($pw in 'domain', 'refused', 'service', 'account', 'true', 'ServiceAccountRejected') {
+            $script:SecretValues.Clear(); Register-Secret $pw
+            $line = [string](Write-Result -Result ([pscustomobject]@{ Status = 'DryRunFailed'; Message = (Protect-Text $script:SvcRejectedText); ServiceAccountRejected = $true }) -LogDir $null 6>&1)
+            Assert-Equal (Get-AccountStopKind ($line.Substring(12) | ConvertFrom-Json)) 'svc' "'$pw': the field read back: $line"
+        }
+    } finally { $script:SecretValues.Clear() }
+}
+Invoke-TestCase 'stop lines in the real start loop (1.6.0): no line where no connector is left untried (one connector selected, the last connector, -Parallel with every connector started); the last of a group names only the other groups; each said once' {
+    foreach ($mode in 'WinRM', 'SSH') {
+        $acct = $(if ($mode -eq 'SSH') { 'tenant' } else { '' })
+        # one connector selected: a refused account and a real run's own failure stop nothing, and say nothing
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind 'tenant' -Only @('connector1.example.local') -Task @{ 'connector1.example.local' = 'refused' }
+        Assert-Equal "$($r.Tried) | $($r.Status) | $($r.Stops)" 'connector1.example.local | Error | ' "${mode}, one connector, the task refused"
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $acct -Only @('connector1.example.local') -Task @{ 'connector1.example.local' = 'svcrejected' }
+        Assert-Equal "$($r.Tried) | $($r.Status) | $($r.Stops)" 'connector1.example.local | DryRunFailed | ' "${mode}, one connector, the service account refused"
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $acct -Only @('connector1.example.local') -Task @{ 'connector1.example.local' = 'dryfail' } -DryRun $false
+        Assert-Equal "$($r.Tried) | $($r.Status) | $($r.Stops)" 'connector1.example.local | Blocked | ' "${mode}, one connector, a real run's own failure"
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $acct -Only @('connector1.example.local') -Task @{ 'connector1.example.local' = 'dryfail' }
+        Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local | DryRunFailed' "${mode}, one connector, a dry run's own failure"
+        Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 0 "${mode}, one connector: a dry run said to go on with no connector left"
+        # the last connector of the run: nothing left
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind 'tenant' -Task @{ 'connector4.example.local' = 'refused' }
+        Assert-Equal "$($r.Tried) | $($r.Stops)" "$($script:All4) | " "${mode}, the last connector, the task refused"
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $acct -Task @{ 'connector4.example.local' = 'dryfail' } -DryRun $false
+        Assert-Equal "$($r.Tried) | $($r.Stops)" "$($script:All4) | " "${mode}, the last connector, a real run's own failure"
+        # the last of its group: only the other groups are named
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind 'tenant' -Task @{ 'connector2.example.local' = 'refused' }
+        Assert-Equal $r.Stops ('Stopping: the task could not be started on connector2.example.local with the domain admin account given.' + $script:RestNoContinue) "${mode}, the last of TENANT1, the task refused"
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind 'tenant' -Task @{ 'connector2.example.local' = 'refused' } -ContinueOtherTenants $true
+        Assert-Equal "$($r.Tried) | $($r.Stops)" "$($script:All4) | " "${mode}, the last of TENANT1, -ContinueOtherTenants: nothing left to stop"
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $acct -Task @{ 'connector2.example.local' = 'dryfail' } -DryRun $false
+        Assert-Equal $r.Stops 'Stopping: connector2.example.local did not succeed (Blocked), and a real run stops at the first connector that does not. Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are left untouched.' "${mode}, the last of TENANT1, a real run's own failure"
+    }
+    # -Parallel with every connector started: a task refused at collection (not waited for: the
+    # account had started a task on connector1), the service account refused, a real run's own
+    # failures: no connector is left, so no line; each row keeps its own result
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind 'shared' -Parallel $true -Task @{ 'connector3.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Status) | $($r.Stops)" "$($script:All4) | DryRunPassed,DryRunPassed,Error,DryRunPassed | " '-Parallel, the task refused at collection'
+    $r = Invoke-RunLoop -LoopMode WinRM -Parallel $true -Task @{ 'connector1.example.local' = 'svcrejected'; 'connector3.example.local' = 'svcrejected' } -DryRun $false
+    Assert-Equal "$($r.Tried) | $($r.Status) | $($r.Stops)" "$($script:All4) | Failed,Success,Failed,Success | " '-Parallel, the service account refused on two'
+    $r = Invoke-RunLoop -LoopMode WinRM -Parallel $true -Task @{ 'connector1.example.local' = 'dryfail'; 'connector2.example.local' = 'dryfail' } -DryRun $false
+    Assert-Equal "$($r.Tried) | $($r.Status) | $($r.Stops)" "$($script:All4) | Blocked,Blocked,Success,Success | " '-Parallel, a real run''s own failures'
+    # a real run, -Parallel: the first started fails, the second refuses the sign-in: the
+    # connectors not started are put down to the refusal, and said once
+    $r = Invoke-RunLoop -Parallel $true -DryRun $false -Fail @{ 'connector3.example.local' = 'refused' } -Task @{ 'connector1.example.local' = 'dryfail' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector2.example.local,connector3.example.local | Blocked,Success,Error,Skipped' '-Parallel, own failure then a refusal: tried and statuses'
+    Assert-Equal $r.Stops 'Stopping: connector3.example.local refused the WinRM sign-in with the account given, so the account is not tried on the other TENANT2 connector not yet started.' '-Parallel, own failure then a refusal: the stop'
+}
+Invoke-TestCase 'dry run tests every connector (1.6.0): a group of three whose first connector fails for a cause of its own: all three are tried, each with its own result, the run goes on in one line; a real run still stops there' {
+    foreach ($mode in 'WinRM', 'SSH') {
+        foreach ($acct in '', 'tenant') {
+            if ($mode -eq 'WinRM' -and $acct) { continue }
+            $l = "$mode$(if ($acct) { ', domain admin account' })"
+            $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $acct -PerGroup 3 -Task @{ 'connector1.example.local' = 'dryfail' }
+            Assert-Equal $r.Tried 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local,connector5.example.local,connector6.example.local' "${l}: connectors tried"
+            Assert-Equal $r.Status 'DryRunFailed,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed' "${l}: statuses"
+            Assert-Equal $r.Rows[0].Message $script:OwnCauseText "${l}: the first row keeps its own cause"
+            Assert-Equal "$($r.Rows[1].Message)|$($r.Rows[2].Message)" '|' "${l}: the other two of the group have their own results"
+            Assert-Equal $r.Stops '' "${l}: a stop"
+            Assert-Equal (@($r.Said | Where-Object { $_ -like 'The dry run failed on *' }) -join ' | ') 'The dry run failed on connector1.example.local, but no account was refused there, so it goes on: the other 2 TENANT1 connectors not yet started are still tried.' "${l}: the line"
+            # every connector of the group failing for a cause of its own: all tried, the line once
+            $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $acct -PerGroup 3 -Task @{ 'connector1.example.local' = 'dryfail'; 'connector2.example.local' = 'dryfail'; 'connector3.example.local' = 'dryfail' }
+            Assert-Equal $r.Status 'DryRunFailed,DryRunFailed,DryRunFailed,DryRunPassed,DryRunPassed,DryRunPassed' "${l}, all three fail: statuses"
+            Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 1 "${l}, all three fail: the line once"
+            # a real run: unchanged, the first one stops the rest
+            $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $acct -PerGroup 3 -Task @{ 'connector1.example.local' = 'dryfail' } -DryRun $false
+            Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local | Blocked,Skipped,Skipped,Skipped,Skipped,Skipped' "${l}, real run: tried and statuses"
+            Assert-Equal $r.Stops 'Stopping: connector1.example.local did not succeed (Blocked), and a real run stops at the first connector that does not: the other 2 TENANT1 connectors not yet started are left untouched. Without -ContinueOtherTenants that stops the rest of the run: the 3 connectors not yet started in the other groups are left untouched.' "${l}, real run: the stop"
+        }
+    }
+    # a connector not reached (WinRM) and a copy that fails (SSH) are the connector's own too
+    $r = Invoke-RunLoop -PerGroup 3 -Fail @{ 'connector1.example.local' = 'unreachable' }
+    Assert-Equal "$($r.Status) | $($r.Stops)" 'Error,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed | ' 'not reached: statuses and a stop'
+    Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on connector1.example.local, but no account was refused there, so it goes on: the other 2 TENANT1 connectors*' }).Count 1 'not reached: the line'
+    $r = Invoke-RunLoop -LoopMode SSH -PerGroup 3 -Later @{ 'connector2.example.local' = 'copy' }
+    Assert-Equal "$($r.Status) | $($r.Stops)" 'DryRunPassed,Error,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed | ' 'a copy that fails: statuses and a stop'
+    Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on connector2.example.local, but no account was refused there, so it goes on: the other TENANT1 connector not yet started is still tried.' }).Count 1 'a copy that fails: the line'
+    # -ParallelTenants: the line for each group whose connector failed; -Parallel: none (nothing left)
+    $r = Invoke-RunLoop -PerGroup 3 -ParallelTenants $true -Task @{ 'connector1.example.local' = 'dryfail'; 'connector4.example.local' = 'dryfail' }
+    Assert-Equal $r.Status 'DryRunFailed,DryRunFailed,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed' '-ParallelTenants: statuses'
+    Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 2 '-ParallelTenants: a line for each group'
+    $r = Invoke-RunLoop -PerGroup 3 -Parallel $true -Task @{ 'connector1.example.local' = 'dryfail' }
+    Assert-Equal "$($r.Status) | $($r.Stops)" 'DryRunFailed,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed | ' '-Parallel: statuses and a stop'
+    Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 0 '-Parallel: a line with every connector started'
+    # the gate has no rule of its own for a mode any more: a certificate repair's dry run, which
+    # never stopped (it has no account to refuse), goes on by the same rule as every dry run
+    Assert-True (-not $orchText.Contains("if (`$DryRun -and `$Mode -eq 'RepairCertificate') { }")) 'the certificate repair''s own rule in the gate is still there'
+    $g0 = $orchText.IndexOf('# HEALTH GATE'); $g1 = $orchText.IndexOf("Write-UiSection 'SUMMARY'")
+    Assert-True ($g0 -gt 0 -and $g1 -gt $g0 -and $orchText.Substring($g0, $g1 - $g0) -notmatch '\$Mode') 'the health gate reads -Mode'
+}
+Invoke-TestCase 'dry run stops on the account (1.6.0): a group of three whose first connector fails on the account or password itself (a WinRM sign-in refused, a run-as task not started, the service account refused by the domain, or not known to be): the others of the group are Skipped, with the line naming the cause and how many; the other groups as the cause decides' {
+    $all6 = 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local,connector5.example.local,connector6.example.local'
+    $rest3 = ' Without -ContinueOtherTenants that stops the rest of the run: the 3 connectors not yet started in the other groups are not tried.'
+    # a WinRM sign-in refused: the group and the rest of the run, or the group only with -ContinueOtherTenants
+    $r = Invoke-RunLoop -PerGroup 3 -Fail @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local | Error,Skipped,Skipped,Skipped,Skipped,Skipped' 'WinRM refused: tried and statuses'
+    Assert-Equal $r.Stops ('Stopping: connector1.example.local refused the WinRM sign-in with the account given, so the account is not tried on the other 2 TENANT1 connectors not yet started.' + $rest3) 'WinRM refused: the stop'
+    foreach ($i in 1..5) { Assert-Equal $r.Rows[$i].Message $script:NotAttempted "WinRM refused: row $i" }
+    $r = Invoke-RunLoop -PerGroup 3 -Fail @{ 'connector1.example.local' = 'refused' } -ContinueOtherTenants $true
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector4.example.local,connector5.example.local,connector6.example.local | Error,Skipped,Skipped,DryRunPassed,DryRunPassed,DryRunPassed' 'WinRM refused, -ContinueOtherTenants: tried and statuses'
+    Assert-Equal $r.Stops 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so the account is not tried on the other 2 TENANT1 connectors not yet started. The other groups go on (-ContinueOtherTenants).' 'WinRM refused, -ContinueOtherTenants: the stop'
+    # a run-as task not started, over SSH and WinRM
+    foreach ($mode in 'SSH', 'WinRM') {
+        $r = Invoke-RunLoop -LoopMode $mode -RunAsKind $(if ($mode -eq 'SSH') { 'tenant' } else { 'shared' }) -PerGroup 3 -Task @{ 'connector1.example.local' = 'refused' }
+        Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local | Error,Skipped,Skipped,Skipped,Skipped,Skipped' "${mode}, task not started: tried and statuses"
+        Assert-Equal $r.Stops ('Stopping: the task could not be started on connector1.example.local with the domain admin account given, so the account is not tried on the other 2 TENANT1 connectors not yet started.' + $rest3) "${mode}, task not started: the stop"
+    }
+    # the service account refused by the domain: its group only, in a dry run; the rest of the
+    # run in a real run, as every real failure
+    foreach ($mode in 'WinRM', 'SSH') {
+        $r = Invoke-RunLoop -LoopMode $mode -PerGroup 3 -Task @{ 'connector1.example.local' = 'svcrejected' }
+        Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector4.example.local,connector5.example.local,connector6.example.local | DryRunFailed,Skipped,Skipped,DryRunPassed,DryRunPassed,DryRunPassed' "${mode}, service account refused: tried and statuses"
+        Assert-Equal $r.Stops "Stopping: the domain refused the service account's sign-in on connector1.example.local, so the service account is not tried on the other 2 TENANT1 connectors not yet started. The other groups go on." "${mode}, service account refused: the stop"
+        Assert-Equal "$($r.Rows[1].Message)|$($r.Rows[2].Message)" "$($script:NotAttempted)|$($script:NotAttempted)" "${mode}, service account refused: the rows not tried"
+        Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 0 "${mode}, service account refused: said to go on"
+        $r = Invoke-RunLoop -LoopMode $mode -PerGroup 3 -Task @{ 'connector1.example.local' = 'svcunknown' }
+        Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector4.example.local,connector5.example.local,connector6.example.local | DryRunFailed,Skipped,Skipped,DryRunPassed,DryRunPassed,DryRunPassed' "${mode}, not known: tried and statuses"
+        Assert-Equal $r.Stops 'Stopping: the pre-flight on connector1.example.local failed without saying whether the domain refused the service account, so the service account is not tried on the other 2 TENANT1 connectors not yet started. The other groups go on.' "${mode}, not known: the stop"
+        $r = Invoke-RunLoop -LoopMode $mode -PerGroup 3 -Task @{ 'connector1.example.local' = 'svcrejected' } -DryRun $false
+        Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local | Failed,Skipped,Skipped,Skipped,Skipped,Skipped' "${mode}, service account refused, real run: tried and statuses"
+        Assert-Equal $r.Stops ("Stopping: the domain refused the service account's sign-in on connector1.example.local, so the service account is not tried on the other 2 TENANT1 connectors not yet started." + $rest3) "${mode}, service account refused, real run: the stop"
+    }
+    # the second of the group refused after the first failed for a cause of its own: the first
+    # does not stop the dry run, the second does
+    $r = Invoke-RunLoop -LoopMode SSH -PerGroup 3 -Task @{ 'connector1.example.local' = 'dryfail'; 'connector2.example.local' = 'svcrejected' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector2.example.local,connector4.example.local,connector5.example.local,connector6.example.local | DryRunFailed,DryRunFailed,Skipped,DryRunPassed,DryRunPassed,DryRunPassed' 'own, then the service account: tried and statuses'
+    Assert-Equal $r.Stops "Stopping: the domain refused the service account's sign-in on connector2.example.local, so the service account is not tried on the other TENANT1 connector not yet started. The other groups go on." 'own, then the service account: the stop'
+    # a password that is a word of the message decides nothing: the mark is a field of its own
+    try {
+        foreach ($pw in 'domain', 'refused', 'service', 'account', 'pre-flight') {
+            $script:SecretValues.Clear(); Register-Secret $pw
+            foreach ($mode in 'WinRM', 'SSH') {
+                $r = Invoke-RunLoop -LoopMode $mode -PerGroup 3 -Task @{ 'connector1.example.local' = 'svcrejected' }
+                Assert-Equal $r.Status 'DryRunFailed,Skipped,Skipped,DryRunPassed,DryRunPassed,DryRunPassed' "'$pw', ${mode}: statuses"
+                Assert-True ([string]$r.Rows[0].Message -cnotmatch (& $script:PasswordRx $pw)) "'$pw', ${mode}: the row is not masked: $($r.Rows[0].Message)"
+            }
+        }
+    } finally { $script:SecretValues.Clear() }
+    Assert-Equal $all6.Split(',').Count 6 'the six connectors'
+}
+Invoke-TestCase 'run-as task not started for a reason of the server''s own (1.6.0): its result''s TaskNotStarted is false (an earlier run''s task still running there, say), which tried no account, so a dry run takes it for that connector''s own failure: it goes on to every connector, and the next connector under the account is waited for on its own; a real run stops there as at any failure, and as up to 1.5.6 (with -Parallel and -ParallelTenants: the next case); only a task Windows refused with the account stops a dry run' {
+    $all6 = 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local,connector5.example.local,connector6.example.local'
+    foreach ($m in @(@{ Mode = 'SSH'; Kind = 'tenant' }, @{ Mode = 'WinRM'; Kind = 'shared' })) {
+        $l = "$($m.Mode), the account $($m.Kind)"
+        # a dry run, one connector at a time: all tried, said once, nothing stopped
+        $r = Invoke-RunLoop -LoopMode $m.Mode -RunAsKind $m.Kind -PerGroup 3 -Task @{ 'connector1.example.local' = 'busy' }
+        Assert-Equal "$($r.Tried) | $($r.Status) | $($r.Stops)" "$all6 | Error,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed | " "${l}, dry run"
+        Assert-Equal $r.Rows[0].Message $script:TaskBusyText "${l}, dry run: the row"
+        Assert-Equal (@($r.Said | Where-Object { $_ -like 'The dry run failed on *' }) -join ' | ') 'The dry run failed on connector1.example.local, but no account was refused there, so it goes on: the other 2 TENANT1 connectors not yet started are still tried.' "${l}, dry run: the line"
+        # a real run: stops there as at any failure, the line naming the status, not the account
+        $r = Invoke-RunLoop -LoopMode $m.Mode -RunAsKind $m.Kind -PerGroup 3 -DryRun $false -Task @{ 'connector1.example.local' = 'busy' }
+        Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local | Error,Skipped,Skipped,Skipped,Skipped,Skipped' "${l}, real run"
+        Assert-Equal $r.Stops 'Stopping: connector1.example.local did not succeed (Error), and a real run stops at the first connector that does not: the other 2 TENANT1 connectors not yet started are left untouched. Without -ContinueOtherTenants that stops the rest of the run: the 3 connectors not yet started in the other groups are left untouched.' "${l}, real run: the stop"
+    }
+    # a dry run with -Parallel over SSH, the account typed per tenant: the first under it proves
+    # nothing, so the next is waited for on its own, and nothing is left alone
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -Task @{ 'connector1.example.local' = 'busy' }
+    Assert-Equal "$($r.Tried) | $($r.Waited) | $($r.Status) | $($r.Stops)" "$($script:All4) | connector1.example.local,connector2.example.local,connector3.example.local | Error,DryRunPassed,DryRunPassed,DryRunPassed | " '-Parallel over SSH, dry run'
+    Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 0 '-Parallel over SSH, dry run: a line with every connector started'
+    # a dry run with -Parallel over WinRM with -RunAsCredential, and -ParallelTenants over SSH with it: the same
+    $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'busy' }
+    Assert-Equal "$($r.Tried) | $($r.Waited) | $($r.Stops)" "$($script:All4) | connector1.example.local,connector2.example.local | " '-Parallel over WinRM'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind shared -ParallelTenants $true -Task @{ 'connector1.example.local' = 'busy' }
+    Assert-Equal "$($r.Tried) | $($r.Waited) | $($r.Stops)" 'connector1.example.local,connector3.example.local,connector2.example.local,connector4.example.local | connector1.example.local,connector3.example.local | ' '-ParallelTenants over SSH'
+    # the account refused as the task was registered: a refusal, as before, in the same runs
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -PerGroup 3 -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local | Error,Skipped,Skipped,Skipped,Skipped,Skipped' 'the account refused, dry run'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -DryRun $false -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Stops)" ('connector1.example.local | ' + $script:StopTaskP) 'the account refused, real run, -Parallel'
+    $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Stops)" ('connector1.example.local | ' + $script:StopTaskP) 'the account refused, WinRM, -Parallel'
+}
+# 1.6.0 keeps a real run's stop rules (the owner's decision of 2026-12-12). Up to 1.5.6 every run-as
+# task that could not be started ('Could not start the task as ...') left the connectors not yet
+# started alone in the start loop with -Parallel and -ParallelTenants, whatever the reason after
+# the colon. A real run still does; only a dry run goes on after a reason of the server's own. A
+# task not started for the server's own reason ('busy', TaskNotStarted false) and one Windows
+# refused with the account ('refused', TaskNotStarted true), which 1.5.6 took alike, leave the same
+# connectors alone in a real run; what each run below expects is what the start loop of 1.5.6
+# (52bce77), with its own Wait-RunAsTaskStart and a 1.5.6 helper's output, gave for it when the two
+# were compared on 2026-12-12. Only the stop line differs: it names the status, not the account.
+Invoke-TestCase 'run-as task not started for a reason of the server''s own, with -Parallel and -ParallelTenants (1.6.0): a real run leaves the connectors not yet started alone exactly as up to 1.5.6, as for a task Windows refused with the account, its line naming the status, not the account; a dry run of the same goes on to every connector, the next under the account waited for on its own' {
+    $own = { param([string]$C, [string]$Left, [string]$Rest) "Stopping: $C did not succeed (Error), and a real run stops at the first connector that does not: $Left.$Rest" }
+    $c1 = 'connector1.example.local'
+    $one1 = 'the other TENANT1 connector not yet started is left untouched'
+    $restP = ' With -Parallel that stops the rest of the run: the 2 connectors not yet started in the other groups are left untouched.'
+    $restN = ' Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are left untouched.'
+    $goOn1 = 'The dry run failed on connector1.example.local, but no account was refused there, so it goes on: the other TENANT1 connector not yet started is still tried.'
+    $pt4 = 'connector1.example.local,connector3.example.local,connector2.example.local,connector4.example.local'
+    # each run: the task not started there (At); a real run's connectors tried, waited for and
+    # statuses as 1.5.6 gave them (Real) and its line (Stop); a dry run's (Dry) and its line (GoOn)
+    $runs = @(
+        @{ L = '-Parallel over SSH, the account typed per tenant'; A = @{ LoopMode = 'SSH'; RunAsKind = 'tenant'; Parallel = $true }; At = $c1
+           Real = "$c1 | $c1 | Error,Skipped,Skipped,Skipped"; Stop = (& $own $c1 $one1 $restP)
+           Dry = "$($script:All4) | $c1,connector2.example.local,connector3.example.local | Error,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = '' },
+        @{ L = '-Parallel over SSH, the account per tenant, -ContinueOtherTenants (which -Parallel ignores)'; A = @{ LoopMode = 'SSH'; RunAsKind = 'tenant'; Parallel = $true; ContinueOtherTenants = $true }; At = $c1
+           Real = "$c1 | $c1 | Error,Skipped,Skipped,Skipped"; Stop = (& $own $c1 $one1 $restP)
+           Dry = "$($script:All4) | $c1,connector2.example.local,connector3.example.local | Error,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = '' },
+        @{ L = '-Parallel over SSH, the first of TENANT2 under its own account'; A = @{ LoopMode = 'SSH'; RunAsKind = 'tenant'; Parallel = $true }; At = 'connector3.example.local'
+           Real = "$c1,connector2.example.local,connector3.example.local | $c1,connector3.example.local | Success,Success,Error,Skipped"; Stop = (& $own 'connector3.example.local' 'the other TENANT2 connector not yet started is left untouched' '')
+           Dry = "$($script:All4) | $c1,connector3.example.local,connector4.example.local | DryRunPassed,DryRunPassed,Error,DryRunPassed"; GoOn = '' },
+        @{ L = '-Parallel over SSH, one account for both (-RunAsCredential)'; A = @{ LoopMode = 'SSH'; RunAsKind = 'shared'; Parallel = $true }; At = $c1
+           Real = "$c1 | $c1 | Error,Skipped,Skipped,Skipped"; Stop = (& $own $c1 $one1 $restP)
+           Dry = "$($script:All4) | $c1,connector2.example.local | Error,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = '' },
+        @{ L = '-Parallel over WinRM, -RunAsCredential'; A = @{ LoopMode = 'WinRM'; RunAsKind = 'shared'; Parallel = $true }; At = $c1
+           Real = "$c1 | $c1 | Error,Skipped,Skipped,Skipped"; Stop = (& $own $c1 $one1 $restP)
+           Dry = "$($script:All4) | $c1,connector2.example.local | Error,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = '' },
+        @{ L = '-Parallel over WinRM, the sign-in reused (nothing waited for, so nothing is known before the others start)'; A = @{ LoopMode = 'WinRM'; RunAsKind = 'signin'; Parallel = $true }; At = $c1
+           Real = "$($script:All4) |  | Error,Success,Success,Success"; Stop = ''
+           Dry = "$($script:All4) |  | Error,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = '' },
+        @{ L = '-ParallelTenants over SSH, -RunAsCredential'; A = @{ LoopMode = 'SSH'; RunAsKind = 'shared'; ParallelTenants = $true }; At = $c1
+           Real = "$c1 | $c1 | Error,Skipped,Skipped,Skipped"; Stop = (& $own $c1 $one1 $restN)
+           Dry = "$pt4 | $c1,connector3.example.local | Error,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = $goOn1 },
+        @{ L = '-ParallelTenants over SSH, -RunAsCredential, -ContinueOtherTenants'; A = @{ LoopMode = 'SSH'; RunAsKind = 'shared'; ParallelTenants = $true; ContinueOtherTenants = $true }; At = $c1
+           Real = "$c1,connector3.example.local,connector4.example.local | $c1,connector3.example.local | Error,Success,Skipped,Success"; Stop = (& $own $c1 $one1 ' The other groups go on (-ContinueOtherTenants).')
+           Dry = "$pt4 | $c1,connector3.example.local | Error,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = $goOn1 },
+        @{ L = '-ParallelTenants over SSH, the account per tenant, groups of three, the first of TENANT2'; A = @{ LoopMode = 'SSH'; RunAsKind = 'tenant'; ParallelTenants = $true; PerGroup = 3 }; At = 'connector4.example.local'
+           Real = "$c1,connector4.example.local | $c1,connector4.example.local | Success,Error,Skipped,Skipped,Skipped,Skipped"; Stop = (& $own 'connector4.example.local' 'the other 2 TENANT2 connectors not yet started are left untouched' $restN)
+           Dry = "$c1,connector4.example.local,connector2.example.local,connector5.example.local,connector3.example.local,connector6.example.local | $c1,connector4.example.local,connector5.example.local | DryRunPassed,Error,DryRunPassed,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = 'The dry run failed on connector4.example.local, but no account was refused there, so it goes on: the other 2 TENANT2 connectors not yet started are still tried.' },
+        @{ L = '-ParallelTenants over WinRM, -RunAsCredential'; A = @{ LoopMode = 'WinRM'; RunAsKind = 'shared'; ParallelTenants = $true }; At = $c1
+           Real = "$c1 | $c1 | Error,Skipped,Skipped,Skipped"; Stop = (& $own $c1 $one1 $restN)
+           Dry = "$pt4 | $c1,connector3.example.local | Error,DryRunPassed,DryRunPassed,DryRunPassed"; GoOn = $goOn1 })
+    foreach ($x in $runs) {
+        $a = $x.A
+        # a real run: as up to 1.5.6
+        $r = Invoke-RunLoop @a -DryRun $false -Task @{ $x.At = 'busy' }
+        Assert-Equal "$($r.Tried) | $($r.Waited) | $($r.Status)" $x.Real "$($x.L), real run: tried, waited for, statuses"
+        Assert-Equal $r.Stops $x.Stop "$($x.L), real run: the stop"
+        Assert-Equal @($r.Rows | Where-Object { $_.Message -eq $script:NotAttempted }).Count @($r.Rows | Where-Object { $_.Status -eq 'Skipped' }).Count "$($x.L), real run: a connector skipped that was attempted"
+        Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 0 "$($x.L), real run: a dry run's line"
+        # and as for a task Windows refused with the account there, which 1.5.6 did not tell apart:
+        # the same connectors tried, waited for and (over SSH) started in the same order
+        $rr = Invoke-RunLoop @a -DryRun $false -Task @{ $x.At = 'refused' }
+        Assert-Equal "$($rr.Tried) | $($rr.Waited) | $($rr.Status) | $($rr.Events)" "$($r.Tried) | $($r.Waited) | $($r.Status) | $($r.Events)" "$($x.L), real run: not as for the account refused"
+        # a dry run of the same: every connector tried, the next under the account waited for on its own
+        $d = Invoke-RunLoop @a -Task @{ $x.At = 'busy' }
+        Assert-Equal "$($d.Tried) | $($d.Waited) | $($d.Status)" $x.Dry "$($x.L), dry run: tried, waited for, statuses"
+        Assert-Equal "$($d.Stops) | $(@($d.Said | Where-Object { $_ -like 'The dry run failed on *' }) -join ' | ')" " | $($x.GoOn)" "$($x.L), dry run: the lines"
+        Assert-Equal @($d.Rows | Where-Object { $_.Message -eq $script:NotAttempted }).Count 0 "$($x.L), dry run: connectors left alone"
+    }
+    # the row of the task not started keeps the helper's message, and no account is blamed
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -Parallel $true -DryRun $false -Task @{ $c1 = 'busy' }
+    Assert-Equal $r.Rows[0].Message $script:TaskBusyText 'the row of the task not started'
+    Assert-True ($r.Stops -notlike '*account*') "the line blames the account: $($r.Stops)"
+    Assert-Equal $r.Events "start:$c1" 'the order over SSH: nothing started after the first'
+}
+Invoke-TestCase 'stop lines with -ParallelTenants (1.6.0): a batch with several failed rows is judged whole before any line is said, so no line says that connectors are still tried, or that the other groups go on, where another row of the same batch stops them' {
+    $own = { param([string]$C, [string]$T, [string]$Rest) "Stopping: $C did not succeed (Blocked), and a real run stops at the first connector that does not: the other $T connector not yet started is left untouched.$Rest" }
+    # (1) a dry run without -ContinueOtherTenants: connector1 fails for a cause of its own while
+    # connector4, in the same batch, refuses the WinRM sign-in (or, over SSH, its task the account)
+    $r = Invoke-RunLoop -ParallelTenants $true -PerGroup 3 -Task @{ 'connector1.example.local' = 'dryfail' } -Fail @{ 'connector4.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector4.example.local | DryRunFailed,Error,Skipped,Skipped,Skipped,Skipped' 'WinRM refused beside an own failure: tried and statuses'
+    Assert-Equal $r.Stops 'Stopping: connector4.example.local refused the WinRM sign-in with the account given, so the account is not tried on the other 2 TENANT2 connectors not yet started. Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are not tried.' 'WinRM refused beside an own failure: the stop'
+    Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 0 'WinRM refused beside an own failure: said to go on'
+    $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true -PerGroup 3 -Task @{ 'connector1.example.local' = 'dryfail'; 'connector4.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector4.example.local | DryRunFailed,Error,Skipped,Skipped,Skipped,Skipped' 'the task refused beside an own failure: tried and statuses'
+    Assert-Equal $r.Stops 'Stopping: the task could not be started on connector4.example.local with the domain admin account given, so the account is not tried on the other 2 TENANT2 connectors not yet started. Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are not tried.' 'the task refused beside an own failure: the stop'
+    Assert-Equal @($r.Said | Where-Object { $_ -like 'The dry run failed on *' }).Count 0 'the task refused beside an own failure: said to go on'
+    # with -ContinueOtherTenants the group whose own failure did not stop it goes on, and says so
+    $r = Invoke-RunLoop -ParallelTenants $true -ContinueOtherTenants $true -PerGroup 3 -Fail @{ 'connector1.example.local' = 'refused' } -Task @{ 'connector4.example.local' = 'dryfail' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector4.example.local,connector5.example.local,connector6.example.local | Error,DryRunFailed,Skipped,DryRunPassed,Skipped,DryRunPassed' 'WinRM refused, -ContinueOtherTenants, beside an own failure: tried and statuses'
+    Assert-Equal $r.Stops 'Stopping: connector1.example.local refused the WinRM sign-in with the account given, so the account is not tried on the other 2 TENANT1 connectors not yet started. The other groups go on (-ContinueOtherTenants).' 'WinRM refused, -ContinueOtherTenants, beside an own failure: the stop'
+    Assert-Equal (@($r.Said | Where-Object { $_ -like 'The dry run failed on *' }) -join ' | ') 'The dry run failed on connector4.example.local, but no account was refused there, so it goes on: the other 2 TENANT2 connectors not yet started are still tried.' 'WinRM refused, -ContinueOtherTenants, beside an own failure: the line'
+    # (2) a dry run: the service account refused on the first connector of both groups (two groups
+    # sharing one service account, the same wrong password typed for each): neither line says that
+    # the other groups go on
+    $r = Invoke-RunLoop -ParallelTenants $true -Task @{ 'connector1.example.local' = 'svcrejected'; 'connector3.example.local' = 'svcrejected' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector3.example.local | DryRunFailed,DryRunFailed,Skipped,Skipped' 'two service accounts refused: tried and statuses'
+    Assert-Equal $r.Stops "Stopping: the domain refused the service account's sign-in on connector1.example.local, so the service account is not tried on the other TENANT1 connector not yet started. | Stopping: the domain refused the service account's sign-in on connector3.example.local, so the service account is not tried on the other TENANT2 connector not yet started." 'two service accounts refused: the stops'
+    # beside a group whose dry run failed for a cause of its own, which goes on
+    $r = Invoke-RunLoop -ParallelTenants $true -PerGroup 3 -Task @{ 'connector1.example.local' = 'svcrejected'; 'connector4.example.local' = 'dryfail' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector4.example.local,connector5.example.local,connector6.example.local | DryRunFailed,DryRunFailed,Skipped,DryRunPassed,Skipped,DryRunPassed' 'a service account beside an own failure: tried and statuses'
+    Assert-Equal $r.Stops "Stopping: the domain refused the service account's sign-in on connector1.example.local, so the service account is not tried on the other 2 TENANT1 connectors not yet started. The other groups go on." 'a service account beside an own failure: the stop'
+    Assert-Equal (@($r.Said | Where-Object { $_ -like 'The dry run failed on *' }) -join ' | ') 'The dry run failed on connector4.example.local, but no account was refused there, so it goes on: the other 2 TENANT2 connectors not yet started are still tried.' 'a service account beside an own failure: the line'
+    # (3) a real run with -ContinueOtherTenants: both first connectors fail; neither line says that
+    # the other groups go on. Without the switch the first line counts every connector left, once.
+    $r = Invoke-RunLoop -ParallelTenants $true -ContinueOtherTenants $true -DryRun $false -Task @{ 'connector1.example.local' = 'dryfail'; 'connector3.example.local' = 'dryfail' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector3.example.local | Blocked,Blocked,Skipped,Skipped' 'real, -ContinueOtherTenants, two failures: tried and statuses'
+    Assert-Equal $r.Stops ((& $own 'connector1.example.local' 'TENANT1' '') + ' | ' + (& $own 'connector3.example.local' 'TENANT2' '')) 'real, -ContinueOtherTenants, two failures: the stops'
+    $r = Invoke-RunLoop -ParallelTenants $true -DryRun $false -Task @{ 'connector1.example.local' = 'dryfail'; 'connector3.example.local' = 'dryfail' }
+    Assert-Equal $r.Stops (& $own 'connector1.example.local' 'TENANT1' ' Without -ContinueOtherTenants that stops the rest of the run: the connector not yet started in another group is left untouched.') 'real, two failures: one stop, every connector left counted once'
+    # (4) three groups: two stop in one batch and the third goes on, so the lines say that the
+    # groups that have not stopped go on
+    $r = Invoke-RunLoop -GroupCount 3 -ParallelTenants $true -ContinueOtherTenants $true -DryRun $false -Task @{ 'connector1.example.local' = 'dryfail'; 'connector3.example.local' = 'dryfail' }
+    Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector3.example.local,connector5.example.local,connector6.example.local | Blocked,Blocked,Success,Skipped,Skipped,Success' 'three groups, real, -ContinueOtherTenants: tried and statuses'
+    Assert-Equal $r.Stops ((& $own 'connector1.example.local' 'TENANT1' ' The groups that have not stopped go on (-ContinueOtherTenants).') + ' | ' + (& $own 'connector3.example.local' 'TENANT2' ' The groups that have not stopped go on (-ContinueOtherTenants).')) 'three groups, real, -ContinueOtherTenants: the stops'
+    $r = Invoke-RunLoop -GroupCount 3 -ParallelTenants $true -Task @{ 'connector1.example.local' = 'svcrejected'; 'connector3.example.local' = 'svcrejected' }
+    Assert-Equal "$($r.Tried) | $($r.Stops)" "connector1.example.local,connector3.example.local,connector5.example.local,connector6.example.local | Stopping: the domain refused the service account's sign-in on connector1.example.local, so the service account is not tried on the other TENANT1 connector not yet started. The groups that have not stopped go on. | Stopping: the domain refused the service account's sign-in on connector3.example.local, so the service account is not tried on the other TENANT2 connector not yet started. The groups that have not stopped go on." 'three groups, dry run, two service accounts refused'
+    # one at a time, three groups: a group stopped earlier, with a connector of it left, is not among
+    # those that go on either
+    $r = Invoke-RunLoop -GroupCount 3 -ContinueOtherTenants $true -DryRun $false -Task @{ 'connector1.example.local' = 'dryfail'; 'connector3.example.local' = 'dryfail' }
+    Assert-Equal "$($r.Tried) | $($r.Stops)" ('connector1.example.local,connector3.example.local,connector5.example.local,connector6.example.local | ' + (& $own 'connector1.example.local' 'TENANT1' ' The other groups go on (-ContinueOtherTenants).') + ' | ' + (& $own 'connector3.example.local' 'TENANT2' ' The groups that have not stopped go on (-ContinueOtherTenants).')) 'three groups one at a time, real, -ContinueOtherTenants'
+    # (5) a later batch, the accounts proven in the first: the service account refused on one group's
+    # connector and, beside it, the task refused at collection on another's (not waited for, its
+    # account having started a task): the task's stop covers the rest of the run, so the line of
+    # the service account does not say that any group goes on, though a third still had connectors
+    $r = Invoke-RunLoop -GroupCount 3 -PerGroup 3 -LoopMode SSH -RunAsKind tenant -ParallelTenants $true -Task @{ 'connector2.example.local' = 'svcrejected'; 'connector5.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Waited)" 'connector1.example.local,connector4.example.local,connector7.example.local,connector2.example.local,connector5.example.local,connector8.example.local | connector1.example.local,connector4.example.local,connector7.example.local' 'a later batch: tried and waited for'
+    Assert-Equal $r.Status 'DryRunPassed,DryRunPassed,DryRunPassed,DryRunFailed,Error,DryRunPassed,Skipped,Skipped,Skipped' 'a later batch: statuses'
+    Assert-Equal $r.Stops "Stopping: the domain refused the service account's sign-in on connector2.example.local, so the service account is not tried on the other TENANT1 connector not yet started. | Stopping: the task could not be started on connector5.example.local with the domain admin account given, so the account is not tried on the other TENANT2 connector not yet started. Without -ContinueOtherTenants that stops the rest of the run: the connector not yet started in another group is not tried." 'a later batch: the stops'
+    # the harness: three groups of two, numbered on
+    $r = Invoke-RunLoop -GroupCount 3
+    Assert-Equal "$($r.Tried) | $(@($r.Rows | ForEach-Object { $_.Tenant }) -join ',')" 'connector1.example.local,connector2.example.local,connector3.example.local,connector4.example.local,connector5.example.local,connector6.example.local | TENANT1,TENANT1,TENANT2,TENANT2,TENANT3,TENANT3' 'three groups: the plan'
+}
+# The orchestrator's switch-conflict lines (from '$warn = ...' to the loop that says them), run for
+# a mode and the switches given, as on a command line.
+$k0 = $orchText.IndexOf('$warn = [System.Collections.Generic.List[string]]::new()'); $k1 = $orchText.IndexOf("foreach (`$w in `$warn) { Say `$w 'WARN' }")
+$script:SwitchWarnBlock = $null
+if ($k0 -ge 0 -and $k1 -gt $k0) { $script:SwitchWarnBlock = [scriptblock]::Create($orchText.Substring($k0, $k1 - $k0) + "`n`$warn") }
+function Get-SwitchWarnings { param([string]$M, [string[]]$Given = @())
+    if (-not $script:SwitchWarnBlock) { throw "the switch-conflict lines were not found in the orchestrator (from '`$warn = ...' to the loop that says them)" }
+    $keep = $script:Supplied
+    try {
+        $script:Supplied = [System.Collections.Generic.HashSet[string]]::new([string[]]$Given)
+        $Mode = $M; $Authentication = 'Negotiate'; $RemoteStageDir = 'C:\ProgramData\AccessConnectorUpdate'; $Fleet = ''
+        foreach ($n in 'DryRun', 'ForceReinstall', 'SkipJavaPatch', 'SkipDomainCheck', 'Parallel', 'ParallelTenants', 'ContinueOtherTenants', 'Yes') { Set-Variable -Name $n -Value ([bool]($Given -contains $n)) }
+        @(& $script:SwitchWarnBlock)
+    } finally { $script:Supplied = $keep }
+}
+Invoke-TestCase 'repair modes with -Parallel (1.6.0): the repair modes ignore -Parallel and run one connector at a time, so a stop line there does not name it, and -ContinueOtherTenants is honoured, with no line that says it is ignored; SSH and WinRM still say -Parallel ignores it' {
+    # (the start loop's harness has no PFX for a certificate repair, which runs through the same
+    # start loop and health gate as a keytab repair; both modes ignore -Parallel alike: $parallelRun)
+    Assert-True ($orchText.Contains("`$parallelRun = [bool](`$Parallel -and `$Mode -notin 'RepairKeytab','RepairCertificate')")) 'the -Parallel the run uses is not -Parallel outside the repair modes'
+    foreach ($m in 'RepairKeytab') {
+        $acct = 'tenant'
+        $r = Invoke-RunLoop -LoopMode $m -RunAsKind $acct -Parallel $true -DryRun $false -Task @{ 'connector1.example.local' = 'dryfail' }
+        Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local | Blocked,Skipped,Skipped,Skipped' "${m}, -Parallel: one at a time, stopped"
+        Assert-Equal $r.Stops 'Stopping: connector1.example.local did not succeed (Blocked), and a real run stops at the first connector that does not: the other TENANT1 connector not yet started is left untouched. Without -ContinueOtherTenants that stops the rest of the run: the 2 connectors not yet started in the other groups are left untouched.' "${m}, -Parallel: the stop"
+        $r = Invoke-RunLoop -LoopMode $m -RunAsKind $acct -Parallel $true -ContinueOtherTenants $true -DryRun $false -Task @{ 'connector1.example.local' = 'dryfail' }
+        Assert-Equal "$($r.Tried) | $($r.Status)" 'connector1.example.local,connector3.example.local,connector4.example.local | Blocked,Skipped,Success,Success' "${m}, -Parallel -ContinueOtherTenants: tried and statuses"
+        Assert-Equal $r.Stops 'Stopping: connector1.example.local did not succeed (Blocked), and a real run stops at the first connector that does not: the other TENANT1 connector not yet started is left untouched. The other groups go on (-ContinueOtherTenants).' "${m}, -Parallel -ContinueOtherTenants: the stop"
+    }
+    foreach ($m in 'RepairKeytab', 'RepairCertificate') {
+        $w = Get-SwitchWarnings -M $m -Given @('Parallel', 'ContinueOtherTenants')
+        Assert-True (@($w) -ccontains "[ignored] -Parallel has no effect with -Mode $m.") "${m}: -Parallel not named as ignored: $(@($w) -join ' | ')"
+        Assert-True (-not (@($w) -match 'ContinueOtherTenants')) "${m}: -ContinueOtherTenants named as ignored: $(@($w) -join ' | ')"
+    }
+    # a keytab repair's account refused, with -Parallel given: the same rule, without -Parallel in the line
+    $r = Invoke-RunLoop -LoopMode RepairKeytab -RunAsKind tenant -Parallel $true -Task @{ 'connector1.example.local' = 'refused' }
+    Assert-Equal "$($r.Tried) | $($r.Stops)" ('connector1.example.local | ' + $script:StopTask) 'RepairKeytab, -Parallel, the account refused'
+    foreach ($m in 'SSH', 'WinRM') {
+        $w = Get-SwitchWarnings -M $m -Given @('Parallel', 'ContinueOtherTenants')
+        Assert-Equal @($w | Where-Object { $_ -like '`[ignored`] -ContinueOtherTenants: with -Parallel everything starts together*' }).Count 1 "${m}: $(@($w) -join ' | ')"
+        Assert-Equal @(Get-SwitchWarnings -M $m -Given @('ContinueOtherTenants')).Count 0 "${m}: -ContinueOtherTenants alone"
+    }
+}
+Invoke-TestCase 'summary CSV (1.6.0): the rows written to it keep their eight columns, in order, whatever stopped the run (what stopped it is kept apart from the rows)' {
     $want = '"Tenant","Connector","Status","From","To","InstallerExit","PatchExit","Message"'
     try {
         $script:SecretValues.Clear(); Register-Secret 'task'
@@ -2891,7 +3450,7 @@ Invoke-TestCase 'domain admin account over WinRM: -RunAsCredential is waited for
     $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'refused' }
     Assert-Equal $r.Tried 'connector1.example.local' 'refused: connectors tried'
     Assert-Equal $r.Status 'Error,Skipped,Skipped,Skipped' 'refused: statuses'
-    Assert-Equal $r.Stops $script:StopTask 'refused: the stop'
+    Assert-Equal $r.Stops $script:StopTaskP 'refused: the stop'
     $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind shared -Parallel $true -Task @{ 'connector1.example.local' = 'ended' }
     Assert-Equal $r.Waited 'connector1.example.local,connector2.example.local' 'ended, then started: connectors waited for'
     $r = Invoke-RunLoop -LoopMode WinRM -RunAsKind signin -Parallel $true
@@ -2901,16 +3460,23 @@ Invoke-TestCase 'domain admin account over WinRM: -RunAsCredential is waited for
 Invoke-TestCase 'domain admin account: the line waited for is the helper''s, said only once its task has started; the account key is set per run (static)' {
     $i = $helperText.IndexOf('Start-ScheduledTask -TaskName $taskName -ErrorAction Stop'); $j = $helperText.IndexOf('Say "The work is running on this server as a scheduled task under $RunAsUser. Its output follows."')
     Assert-True ($i -gt 0 -and $j -gt $i) 'the helper does not say the line after Start-ScheduledTask'
-    # 1.5.7: RUNAS_TASK_STARTED, written as it is, between the two and nowhere else in the helper
+    # 1.6.0: RUNAS_TASK_STARTED, written as it is, between the two and nowhere else in the helper
     $k = $helperText.IndexOf("Write-Host 'RUNAS_TASK_STARTED'")
     Assert-True ($k -gt $i -and $k -lt $j -and $helperText.IndexOf("Write-Host 'RUNAS_TASK_STARTED'", $k + 1) -lt 0 -and @([regex]::Matches($helperText, 'RUNAS_TASK_STARTED')).Count -eq @([regex]::Matches($helperText, "Write-Host 'RUNAS_TASK_STARTED'")).Count + 1) 'the helper does not write RUNAS_TASK_STARTED once, as it is, after Start-ScheduledTask and before its message (its help names it too)'
     Assert-True ($helperText.Contains('$msg = Protect-Text ("Could not start the task as $RunAsUser" + '': '' +')) 'the helper''s task error is not the one waited for'
-    Assert-True ($helperText.Contains('Message=$msg; TaskNotStarted=$true })')) 'the helper''s result for a task that could not be started has no TaskNotStarted'
+    # 1.6.0: TaskNotStarted true only where Register-ScheduledTask, given the account and its
+    # password, failed: the mark set right before that call and cleared right after it, nowhere else
+    Assert-True ($helperText.Contains('Message=$msg; TaskNotStarted=[bool]$accountTried })')) 'the helper''s result for a task that could not be started has no TaskNotStarted, or not from the mark'
+    $iMark = $helperText.IndexOf("`$accountTried = `$true`n            Register-ScheduledTask -TaskName `$taskName -Action `$action -User `$RunAsUser -Password `$runPlain -RunLevel Highest -Force -ErrorAction Stop | Out-Null`n            `$accountTried = `$false")
+    Assert-True ($iMark -gt 0 -and @([regex]::Matches($helperText, '\$accountTried = \$true')).Count -eq 1 -and @([regex]::Matches($helperText, '\$accountTried = \$false')).Count -eq 2) 'the mark is not set right around the Register-ScheduledTask that is given the password, and only there'
     Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'started' $true) -join "`n")) } }) 'started' 'the helper''s line'
     Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'refused' $true) -join "`n")) } }) 'refused' 'the helper''s error'
-    # a helper before 1.5.7: its message, and its result without the field
-    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'started-old' $true) -join "`n")) } }) 'started' 'the line of a helper before 1.5.7'
-    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'refused-old' $true) -join "`n")) } }) 'refused' 'the error of a helper before 1.5.7'
+    # 1.6.0: a task not started for a reason of the server's own (TaskNotStarted false)
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'busy' $true) -join "`n")) } }) 'own' 'the helper''s error for a reason of the server''s own'
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'ended' $true) -join "`n")) } }) 'ended' 'another result'
+    # a helper before 1.6.0: its message, and its result without the field
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'started-old' $true) -join "`n")) } }) 'started' 'the line of a helper before 1.6.0'
+    Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@(& $script:HelperLines 'c1' 'refused-old' $true) -join "`n")) } }) 'refused' 'the error of a helper before 1.6.0'
     Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new("only a line`n") } }) 'ended' 'no result'
     Assert-True ($orchText.Contains('$key = if ($RunAsCredential) { ''RunAsCredential'' } elseif ($Mode -eq ''WinRM'') { '''' } else { "tenant:$($t.Name)" }')) 'the account key'
     Assert-True ($orchText.Contains('$runAs[$t.Name] = @{ User = $rc.UserName; Password = $rc.Password; Key = $key }')) 'the key is not kept with the account'
@@ -2938,7 +3504,7 @@ Invoke-TestCase 'domain admin account typed per tenant with -ParallelTenants ove
     $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true -Task @{ 'connector3.example.local' = 'refused' }
     Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local' 'TENANT2 refused: connectors tried'
     Assert-Equal $r.Status 'DryRunPassed,Error,Skipped,Skipped' 'TENANT2 refused: statuses'
-    Assert-Equal $r.Stops 'Stopping: the task could not be started on connector3.example.local with the account given, so it is not tried on the other connectors.' 'TENANT2 refused: the stop'
+    Assert-Equal $r.Stops 'Stopping: the task could not be started on connector3.example.local with the domain admin account given, so the account is not tried on the other TENANT2 connector not yet started. Without -ContinueOtherTenants that stops the rest of the run: the connector not yet started in another group is not tried.' 'TENANT2 refused: the stop'
     $r = Invoke-RunLoop -LoopMode SSH -RunAsKind tenant -ParallelTenants $true -ContinueOtherTenants $true -Task @{ 'connector3.example.local' = 'refused' }
     Assert-Equal $r.Tried 'connector1.example.local,connector3.example.local,connector2.example.local' 'TENANT2 refused, -ContinueOtherTenants: connectors tried'
     Assert-Equal $r.Waited 'connector1.example.local,connector3.example.local' 'TENANT2 refused, -ContinueOtherTenants: connectors waited for'
@@ -2954,7 +3520,7 @@ Invoke-TestCase 'domain admin account with -Parallel and -ParallelTenants: the h
     $pt = & $param '-ParallelTenants'
     foreach ($w in 'As with -Parallel, the first Kerberos connector under each domain admin account (typed for a tenant, or -RunAsCredential) starts on its own, a few seconds before the others', 'could lock the account out') {
         Assert-True ($pt.Contains($w)) "the -ParallelTenants help does not say: $w" }
-    Assert-True ((& $param '-ContinueOtherTenants').Contains('Ignored with -Parallel. Otherwise (one at a time or with -ParallelTenants), a -RunAsCredential that cannot start the task is tried once in each tenant.')) 'the -ContinueOtherTenants help does not say that a shared account is tried once per tenant'
+    Assert-True ((& $param '-ContinueOtherTenants').Contains('Ignored with -Parallel, except in the repair modes, which ignore -Parallel instead and run one connector at a time. Otherwise (one at a time or with -ParallelTenants), a -RunAsCredential that cannot start the task is tried once in each tenant.')) 'the -ContinueOtherTenants help does not say that a shared account is tried once per tenant, or that the repair modes honour it'
     Assert-True ($orchText.Contains('The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped domain admin password is tried once.')) 'the -Parallel YES warning does not say it'
     Assert-True ($orchText.Contains('one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task.')) 'the -Parallel YES warning does not name the two exceptions'
 }
@@ -3446,7 +4012,7 @@ Invoke-TestCase 'helper: the result notes where -AllowPasswordsInEventLog let th
         Assert-Equal ([string](Write-Result -Result ([pscustomobject]@{ Status = 'Verified'; State = 1 }) -LogDir $null 6>&1)) 'RESULT_JSON:{"Status":"Verified","State":1}' 'Verify'
     } finally { $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
 }
-Invoke-TestCase 'helper (1.5.7): the result of a run-as task that could not be started carries TaskNotStarted as a JSON true, which masking leaves whole whatever password is registered (task, start, Could, true, TaskNotStarted), while the message is masked' {
+Invoke-TestCase 'helper (1.6.0): the result of a run-as task that could not be started carries TaskNotStarted as a JSON true, which masking leaves whole whatever password is registered (task, start, Could, true, TaskNotStarted), while the message is masked' {
     try {
         $script:PasswordLogNote = ''; $script:PasswordLogs = @()
         foreach ($pw in 'task', 'start', 'Could', 'true', 'TaskNotStarted', 'Error') {
@@ -3473,22 +4039,29 @@ $i0 = $helperText.IndexOf('# ---- run as a one-time scheduled task under another
 $i1 = $(if ($i0 -ge 0) { $helperText.IndexOf('$script:RunAsSawResult = $false', $i0) } else { -1 })
 $script:RunAsBlock = $null
 if ($i0 -ge 0 -and $i1 -gt $i0) { $script:RunAsBlock = [scriptblock]::Create(($helperText.Substring($i0, $i1 - $i0) -creplace '\bexit 1\b', "throw 'EXIT 1'") + "`n}") }
-function Invoke-RunAsBlock { param([string]$Fails = '')
+function Invoke-RunAsBlock { param([string]$Fails = '', [switch]$Upgrade, [bool]$DryRun = $false)
     # $Fails: '' (the task starts), 'register' (Register-ScheduledTask refuses the account, as for
-    # a wrong password) or 'start' (Start-ScheduledTask fails after the task was registered)
+    # a wrong password) or 'start' (Start-ScheduledTask fails after the task was registered); and
+    # (1.6.0) failures before the account is given to Windows, which try no account: 'running' (an
+    # earlier run's task of that name still running on the server), 'unregister' (that old task
+    # cannot be removed), 'lock' (the staging folder lock refused), 'noaccount' and 'nopassword'
+    # (none given), 'icacls' (an upgrade's secrets file cannot be restricted, with -Upgrade).
+    # -Upgrade: an upgrade or its dry run ($DryRun), which writes a secrets file for the task; else
+    # a keytab repair, which writes none.
     if (-not $script:RunAsBlock) { throw "the run-as block was not found in the helper (from '# ---- run as a one-time scheduled task under another account' to its relay)" }
     $out = [ordered]@{ Lines = [System.Collections.Generic.List[string]]::new(); Exit = $false; Error = ''; Audit = ''; Registered = 0; Unregistered = 0 }
-    $RunAsTask = $true; $RunAsUser = 'EXAMPLE\admin'; $RepairKeytab = $true; $RepairCertificate = $false; $CheckOnly = $false; $Schedule = $null
-    $RunAsPassword = [securestring]::new(); foreach ($ch in 'Made-up-Pw-1234'.ToCharArray()) { $RunAsPassword.AppendChar($ch) }
-    $here = Join-Path ([IO.Path]::GetTempPath()) 'AccessConnectorUpdate'; $logDir = Join-Path $here 'Logs'; $job = [pscustomobject]@{ DryRun = $false }
+    $RunAsTask = $true; $RunAsUser = $(if ($Fails -eq 'noaccount') { '' } else { 'EXAMPLE\admin' }); $RepairKeytab = (-not $Upgrade); $RepairCertificate = $false; $CheckOnly = $false; $Schedule = $null
+    $RunAsPassword = [securestring]::new(); if ($Fails -ne 'nopassword') { foreach ($ch in 'Made-up-Pw-1234'.ToCharArray()) { $RunAsPassword.AppendChar($ch) } }
+    $ConfigFilePassword = [securestring]::new(); foreach ($ch in 'Made-up-Cfg-5678'.ToCharArray()) { $ConfigFilePassword.AppendChar($ch) }
+    $here = Join-Path ([IO.Path]::GetTempPath()) 'AccessConnectorUpdate'; $logDir = Join-Path $here 'Logs'; $job = [pscustomobject]@{ DryRun = $DryRun }
     $script:TaskAuditLog = ''; $script:TaskErrorLog = ''; $script:PasswordLogNote = ''; $script:PasswordLogs = @()
     function Write-Host { param($Object) $out.Lines.Add([string]$Object) }
     function Say { param([string]$Message, [string]$Level = 'INFO') $out.Lines.Add(('[10:00:02] [{0,-5}] ' -f $Level) + (Protect-Text $Message)) }
     function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) $out.Error = "[$Stage] $Message" }
     function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail) $out.Audit = "$Outcome $Stage $Detail" }
-    function Get-ScheduledTask { param($TaskName, $ErrorAction) $null }
-    function Unregister-ScheduledTask { param($TaskName, $Confirm, $ErrorAction) $out.Unregistered++ }
-    function Protect-StageFolder { param($Path, $RunAs) 'ok' }
+    function Get-ScheduledTask { param($TaskName, $ErrorAction) if ($Fails -in 'running', 'unregister') { [pscustomobject]@{ State = $(if ($Fails -eq 'running') { 'Running' } else { 'Ready' }) } } else { $null } }
+    function Unregister-ScheduledTask { param($TaskName, $Confirm, $ErrorAction) if ($Fails -eq 'unregister') { throw 'Access is denied (made up).' }; $out.Unregistered++ }
+    function Protect-StageFolder { param($Path, $RunAs) if ($Fails -eq 'lock') { 'items in it are owned by an account other than Administrators (made up)' } else { 'ok' } }
     function New-ScheduledTaskAction { param($Execute, $Argument) [pscustomobject]@{ Execute = $Execute } }
     function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) $null }
     function Register-ScheduledTask { param($TaskName, $Action, $User, $Password, $RunLevel, $Principal, [switch]$Force, $ErrorAction)
@@ -3496,37 +4069,336 @@ function Invoke-RunAsBlock { param([string]$Fails = '')
         $out.Registered++ }
     function Start-ScheduledTask { param($TaskName, $ErrorAction) if ($Fails -eq 'start') { throw 'The task could not be started.' } }
     function Remove-Item { param($LiteralPath, [switch]$Force, $ErrorAction) }
+    # an upgrade's secrets file (written nowhere here) and its access, through icacls
+    function Set-Content { param($LiteralPath, $Value, $Encoding, $ErrorAction) }
+    function icacls.exe { $global:LASTEXITCODE = $(if ($Fails -eq 'icacls') { 5 } else { 0 }) }
+    function Protect-MachineText { param([string]$Text) 'protected (made up)' }
     try { . $script:RunAsBlock } catch { if ($_.Exception.Message -eq 'EXIT 1') { $out.Exit = $true } else { throw } }
     [pscustomobject]$out }
-Invoke-TestCase 'helper, run-as task (1.5.7): its own start block, run with stand-ins, writes RUNAS_TASK_STARTED before its message once the task has started, and a result line with TaskNotStarted (true) when the task could not be registered or started, whatever word password is registered (task, start, Could, sign); the orchestrator reads both' {
+Invoke-TestCase 'helper, run-as task (1.6.0): its own start block, run with stand-ins, writes RUNAS_TASK_STARTED before its message once the task has started; when the task could not be started, its result line carries TaskNotStarted, true only where Windows refused to register the task with the account (the one step that hands it the password) and false for every other failure, which no wrong password causes (Start-ScheduledTask after the account was accepted, an earlier run''s task still running, the old task not removed, the staging folder lock refused, no account or password, the secrets file not restricted), whatever word password is registered (task, start, Could, sign); the orchestrator reads both' {
+    $cases = @(
+        @{ Fails = 'register'; Account = $true; Reg = '0|0' },
+        @{ Fails = 'start'; Account = $false; Reg = '1|1' },
+        @{ Fails = 'running'; Account = $false; Reg = '0|0' },
+        @{ Fails = 'unregister'; Account = $false; Reg = '0|0' },
+        @{ Fails = 'lock'; Account = $false; Reg = '0|0' },
+        @{ Fails = 'noaccount'; Account = $false; Reg = '0|0' },
+        @{ Fails = 'nopassword'; Account = $false; Reg = '0|0' },
+        @{ Fails = 'icacls'; Account = $false; Reg = '0|0'; Upgrade = $true },
+        @{ Fails = 'register'; Account = $true; Reg = '0|0'; Upgrade = $true; DryRun = $true },
+        @{ Fails = 'running'; Account = $false; Reg = '0|0'; Upgrade = $true; DryRun = $true })
     try {
         foreach ($pw in '', 'task', 'start', 'Could', 'sign') {
             $script:SecretValues.Clear(); if ($pw) { Register-Secret $pw }
             $rx = $(if ($pw) { & $script:PasswordRx $pw } else { '\A\z' })
-            foreach ($fails in 'register', 'start') {
-                $what = "'$pw', the task could not be $(if ($fails -eq 'register') { 'registered' } else { 'started' })"
-                $r = Invoke-RunAsBlock -Fails $fails
+            foreach ($c in $cases) {
+                $what = "'$pw', $($c.Fails)$(if ($c.Upgrade) { ', an upgrade' })$(if ($c.DryRun) { ' (dry run)' })"
+                $r = Invoke-RunAsBlock -Fails $c.Fails -Upgrade:([bool]$c.Upgrade) -DryRun ([bool]$c.DryRun)
                 Assert-True $r.Exit "${what}: the block did not end with exit 1"
                 $res = @($r.Lines | Where-Object { $_.StartsWith('RESULT_JSON:') })
                 Assert-True ($res.Count -eq 1 -and @($r.Lines) -cnotcontains 'RUNAS_TASK_STARTED') "${what}: the lines: $(@($r.Lines) -join ' / ')"
                 $o = $res[0].Substring(12) | ConvertFrom-Json
-                Assert-True ($o.TaskNotStarted -eq $true -and $o.Status -eq 'Error') "${what}: the result: $($res[0])"
-                Assert-True (Test-TaskNotStarted $o) "${what}: the orchestrator does not take it for a task that could not be started"
-                Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@($r.Lines) -join "`n")) } }) 'refused' "${what}: the wait"
+                # the field is there, true or false, never left out: a result without it is judged by its message, which starts the same way
+                Assert-True ($null -ne $o.PSObject.Properties['TaskNotStarted'] -and $o.TaskNotStarted -is [bool] -and $o.TaskNotStarted -eq $c.Account -and $o.Status -eq 'Error') "${what}: the result: $($res[0])"
+                if (-not $pw) { Assert-True ([string]$o.Message -like 'Could not start the task as *') "${what}: the message: $($o.Message)" }
+                Assert-Equal (Test-TaskNotStarted $o) $c.Account "${what}: the orchestrator's Test-TaskNotStarted"
+                # the task not started, whatever the cause: what stops a real run, as up to 1.5.6
+                Assert-True (Test-TaskStartFailed $o) "${what}: the orchestrator's Test-TaskStartFailed"
+                Assert-Equal (Get-AccountStopKind $o) $(if ($c.Account) { 'task' } else { '' }) "${what}: the orchestrator's kind"
+                Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@($r.Lines) -join "`n")) } }) $(if ($c.Account) { 'refused' } else { 'own' }) "${what}: the wait"
                 if ($pw) { Assert-True ([string]$o.Message -cnotmatch $rx -and $r.Error -cnotmatch $rx -and $r.Audit -cnotmatch $rx) "${what}: not masked: $($o.Message) | $($r.Error) | $($r.Audit)" }
-                Assert-True ([string]$o.Message -like '*EXAMPLE\admin: *' -and $r.Error.StartsWith('[runas] ') -and $r.Audit.StartsWith('FAILED runas ')) "${what}: the message, the error entry or the audit entry: $($o.Message) | $($r.Error) | $($r.Audit)"
-                Assert-Equal "$($r.Registered)|$($r.Unregistered)" $(if ($fails -eq 'register') { '0|0' } else { '1|1' }) "${what}: registered and removed again"
+                Assert-True ($r.Error.StartsWith('[runas] ') -and $r.Audit.StartsWith('FAILED runas ')) "${what}: the error entry or the audit entry: $($r.Error) | $($r.Audit)"
+                Assert-Equal "$($r.Registered)|$($r.Unregistered)" $c.Reg "${what}: registered and removed"
             }
-            $r = Invoke-RunAsBlock
-            Assert-True (-not $r.Exit -and $r.Registered -eq 1 -and $r.Unregistered -eq 0) "'$pw', started: exit $($r.Exit), registered $($r.Registered), removed $($r.Unregistered)"
-            Assert-Equal @($r.Lines | Where-Object { $_.StartsWith('RESULT_JSON:') }).Count 0 "'$pw', started: a result line"
-            $k = [array]::IndexOf(@($r.Lines), 'RUNAS_TASK_STARTED')
-            Assert-True ($k -ge 0 -and $k -lt @($r.Lines).Count - 1 -and @($r.Lines)[$k + 1] -ceq ('[10:00:02] [INFO ] ' + (Protect-Text 'The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.'))) "'$pw', started: RUNAS_TASK_STARTED, then the message: $(@($r.Lines) -join ' / ')"
-            Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@($r.Lines) -join "`n")) } }) 'started' "'$pw', started: the wait"
+            # the causes named in the message, as the helper gives them (the account's own name stays)
+            $r = Invoke-RunAsBlock -Fails 'running'
+            Assert-True (@($r.Lines) -match [regex]::Escape((Protect-Text 'is already running on this server (an earlier run is still working); nothing was started'))) "'$pw', running: the cause: $(@($r.Lines) -join ' / ')"
+            foreach ($up in $false, $true) {
+                $r = Invoke-RunAsBlock -Upgrade:$up
+                Assert-True (-not $r.Exit -and $r.Registered -eq 1 -and $r.Unregistered -eq 0) "'$pw', started (upgrade $up): exit $($r.Exit), registered $($r.Registered), removed $($r.Unregistered)"
+                Assert-Equal @($r.Lines | Where-Object { $_.StartsWith('RESULT_JSON:') }).Count 0 "'$pw', started (upgrade $up): a result line"
+                $k = [array]::IndexOf(@($r.Lines), 'RUNAS_TASK_STARTED')
+                Assert-True ($k -ge 0 -and $k -lt @($r.Lines).Count - 1 -and @($r.Lines)[$k + 1] -ceq ('[10:00:02] [INFO ] ' + (Protect-Text 'The work is running on this server as a scheduled task under EXAMPLE\admin. Its output follows.'))) "'$pw', started (upgrade $up): RUNAS_TASK_STARTED, then the message: $(@($r.Lines) -join ' / ')"
+                Assert-Equal (Wait-RunAsTaskStart -H @{ Proc = [pscustomobject]@{ StandardOutput = [IO.StringReader]::new((@($r.Lines) -join "`n")) } }) 'started' "'$pw', started (upgrade $up): the wait"
+            }
         }
     } finally { $script:SecretValues.Clear(); $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
 }
-Invoke-TestCase 'event-log advice (1.5.7): the helper says in PasswordsInPowerShellLog, from its own list before the result is masked, that the PowerShell event log may keep the passwords, and the relay keeps or sets it; the orchestrator reads it (Test-PasswordsInPowerShellLog), so a password that is part of that log''s name (Shell, event, Power, PowerShell event) no longer leaves the run-as account out of the advice; a result without the field is judged by the names' {
+# 1.6.0: a keytab repair checks the keytab first, before its run-as task. The helper's block for it
+# (from its comment to the event-log check), run with stand-ins for what the server answers
+# (Get-ConnectorState, Test-Path, Get-Module) and for what it writes; 'exit n' becomes a throw.
+# Get-KeytabRepairPlan is the helper's own.
+$i0 = $helperText.IndexOf('# ---- keytab repair through the run-as task (-RunAsTask, -RunAsUser)'); $i1 = $helperText.IndexOf('# ---- a server that records command parameters')
+$script:KeytabFirstBlock = $null
+if ($i0 -ge 0 -and $i1 -gt $i0) { $script:KeytabFirstBlock = [scriptblock]::Create(($helperText.Substring($i0, $i1 - $i0) -creplace '\bexit ([01])\b', "throw 'EXIT `$1'")) }
+function Invoke-KeytabFlow { param([int]$Keytab = 340, [bool]$Kerberos = $true, [bool]$HasVendorScript = $true, [bool]$HasKtpass = $true, [bool]$AdModule = $true, [bool]$Check = $false, [string]$RegisterFails = '')
+    # One connector of a keytab repair started remotely (-RunAsTask): the helper's check-first block
+    # and, when it does not end the run, its run-as block ($script:RunAsBlock), as a real run reaches
+    # it (the event-log check and the reading of standard input in between are left out). Returns
+    # the exit, the lines written, the result, the error and audit entries, and how many tasks were
+    # registered and started.
+    if (-not $script:KeytabFirstBlock) { throw "the check-first block was not found in the helper (from '# ---- keytab repair through the run-as task' to '# ---- a server that records command parameters')" }
+    if (-not $script:RunAsBlock) { throw 'the run-as block was not found in the helper' }
+    $out = [ordered]@{ Lines = [System.Collections.Generic.List[string]]::new(); Exit = ''; Error = ''; Audit = ''; Result = $null; Registered = 0; Started = 0 }
+    $RepairKeytab = $true; $RepairCertificate = $false; $RunAsTask = $true; $RunAsUser = 'EXAMPLE\admin'; $CheckOnly = $Check; $Schedule = $null
+    $RunAsPassword = [securestring]::new(); foreach ($ch in 'Made-up-Pw-1234'.ToCharArray()) { $RunAsPassword.AppendChar($ch) }
+    $here = Join-Path ([IO.Path]::GetTempPath()) 'AccessConnectorUpdate'; $logDir = Join-Path $here 'Logs'; $job = [pscustomobject]@{ DryRun = $Check }
+    $script:TaskAuditLog = ''; $script:TaskErrorLog = ''; $script:PasswordLogNote = ''; $script:PasswordLogs = @()
+    $svc = @(if ($Kerberos) { [pscustomobject]@{ Key = 'KerberosAuthService'; Name = 'AccessKerberosAuthService'; Status = 'Running' } }) + @([pscustomobject]@{ Key = 'UserAuthService'; Name = 'AccessUserAuthService'; Status = 'Running' })
+    function Get-ConnectorState { [pscustomobject]@{ Computer = 'CONNECTOR1'; InstalledVersion = '26.10.0.0'; InstallRoot = 'C:\Program Files\Access Connector'; Services = $svc; KeytabBytes = $Keytab; WhoAmI = 'example\administrator'; Cert = $null } }
+    function Test-Path { param([string]$LiteralPath, $PathType)
+        if ($LiteralPath -like '*setupKerberos.ps1') { return $HasVendorScript }
+        if ($LiteralPath -like '*ktpass.exe') { return $HasKtpass }
+        return $true }
+    function Get-Module { param([switch]$ListAvailable, [string]$Name) if ($AdModule -and $Name -eq 'ActiveDirectory') { [pscustomobject]@{ Name = 'ActiveDirectory' } } }
+    # a Windows path, which Join-Path refuses where there is no C: drive
+    function Join-Path { param($Path, $ChildPath) if ([string]$Path -match '^[A-Za-z]:') { ([string]$Path).TrimEnd('\') + '\' + $ChildPath } else { Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath } }
+    function Write-Host { param($Object) $out.Lines.Add([string]$Object) }
+    function Say { param([string]$Message, [string]$Level = 'INFO') $out.Lines.Add("[$Level] " + (Protect-Text $Message)) }
+    function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) $out.Error = "[$Stage] $Message"; $out.Lines.Add("[ERROR] $Message") }
+    function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail) $out.Audit = "$Outcome $Stage $Detail" }
+    function Get-ScheduledTask { param($TaskName, $ErrorAction) $null }
+    function Unregister-ScheduledTask { param($TaskName, $Confirm, $ErrorAction) }
+    function Protect-StageFolder { param($Path, $RunAs) 'ok' }
+    function New-ScheduledTaskAction { param($Execute, $Argument) [pscustomobject]@{ Execute = $Execute } }
+    function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) $null }
+    function Register-ScheduledTask { param($TaskName, $Action, $User, $Password, $RunLevel, $Principal, [switch]$Force, $ErrorAction)
+        if ($RegisterFails) { throw $RegisterFails }
+        $out.Registered++ }
+    function Start-ScheduledTask { param($TaskName, $ErrorAction) $out.Started++ }
+    function Remove-Item { param($LiteralPath, [switch]$Force, $ErrorAction) }
+    $keepEnv = @{ SystemRoot = $env:SystemRoot; COMPUTERNAME = $env:COMPUTERNAME }
+    try {
+        $env:SystemRoot = 'C:\Windows'; $env:COMPUTERNAME = 'CONNECTOR1'
+        try { . $script:KeytabFirstBlock; . $script:RunAsBlock } catch { if ($_.Exception.Message -like 'EXIT *') { $out.Exit = $_.Exception.Message } else { throw } }
+    } finally { $env:SystemRoot = $keepEnv.SystemRoot; $env:COMPUTERNAME = $keepEnv.COMPUTERNAME; $script:SecretValues.Clear() }
+    $res = @($out.Lines | Where-Object { $_.StartsWith('RESULT_JSON:') })
+    if ($res.Count) { $out.Result = $res[-1].Substring(12) | ConvertFrom-Json }
+    [pscustomobject]$out }
+Invoke-TestCase 'keytab repair checks first (1.6.0): Get-KeytabRepairPlan: needed only where the keytab is empty or missing and nothing keeps a repair from running; the checks that need no domain, in order, are problems, a keytab with keys included' {
+    # (the stand-ins' own variables have names Get-KeytabRepairPlan does not use: PowerShell looks a
+    # name up through the functions that called it, so a $vendor of its own would be taken)
+    $run = { param([int]$Keytab, [bool]$HasKerberos = $true, [bool]$HasVendorScript = $true, [bool]$HasKtpass = $true, [bool]$HasAdModule = $true)
+        & {
+            $svc = @(if ($HasKerberos) { [pscustomobject]@{ Key = 'KerberosAuthService'; Name = 'AccessKerberosAuthService'; Status = 'Running' } })
+            function Get-ConnectorState { [pscustomobject]@{ InstallRoot = 'C:\Program Files\Access Connector'; Services = $svc; KeytabBytes = $Keytab; WhoAmI = 'example\administrator' } }
+            function Test-Path { param([string]$LiteralPath) if ($LiteralPath -like '*setupKerberos.ps1') { $HasVendorScript } elseif ($LiteralPath -like '*ktpass.exe') { $HasKtpass } else { $true } }
+            function Get-Module { param([switch]$ListAvailable, [string]$Name) if ($HasAdModule) { 'ActiveDirectory' } }
+            # a Windows path, which Join-Path refuses where there is no C: drive
+            function Join-Path { param($Path, $ChildPath) if ([string]$Path -match '^[A-Za-z]:') { ([string]$Path).TrimEnd('\') + '\' + $ChildPath } else { Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath } }
+            $keep = $env:SystemRoot
+            try { $env:SystemRoot = 'C:\Windows'; Get-KeytabRepairPlan } finally { $env:SystemRoot = $keep }
+        } }
+    $p = & $run 340; Assert-Equal "$($p.Needed)|$(@($p.Problems).Count)|$($p.State.KeytabBytes)" 'False|0|340' 'keys: not needed'
+    $p = & $run 32; Assert-Equal "$($p.Needed)|$(@($p.Problems).Count)" 'False|0' '32 bytes: keys (the size the rest of the tool takes as usable)'
+    $p = & $run 31; Assert-Equal "$($p.Needed)|$(@($p.Problems).Count)" 'True|0' '31 bytes: needed'
+    $p = & $run 6; Assert-Equal "$($p.Needed)|$(@($p.Problems).Count)" 'True|0' 'empty: needed'
+    $p = & $run -1; Assert-Equal "$($p.Needed)|$(@($p.Problems).Count)" 'True|0' 'missing: needed'
+    $p = & $run 340 $false; Assert-Equal "$($p.Needed)|$(@($p.Problems) -join '; ')" 'False|the Kerberos Auth service is not installed on this server' 'no Kerberos Auth service, an old keytab file there: a problem, never good'
+    $p = & $run 6 $true $false $false $false
+    Assert-Equal "$($p.Needed)|$(@($p.Problems) -join '; ')" 'False|the vendor script was not found: C:\Program Files\Access Connector\Support\scripts\setupKerberos.ps1; ktpass.exe is not on this server (Windows feature RSAT-ADDS-Tools); the ActiveDirectory PowerShell module is not installed (Windows feature RSAT-AD-PowerShell)' 'the other three, in order'
+    $p = & $run 340 $true $true $true $false; Assert-Equal "$($p.Needed)|$(@($p.Problems).Count)" 'False|1' 'keys, but the ActiveDirectory module missing: a problem, as the task found before 1.6.0'
+    # Invoke-KeytabRepair, in the task, takes the same checks from it, in the same order, then its own
+    $fn = [string]($hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-KeytabRepair' }, $true)).Extent.Text
+    Assert-True ($fn.Contains('$plan = Get-KeytabRepairPlan') -and $fn.Contains('$problems = @($plan.Problems)') -and $fn.Contains("a built-in service account cannot reset the AD account password")) 'Invoke-KeytabRepair does not take its checks from Get-KeytabRepairPlan'
+    Assert-True (-not $fn.Contains("'the Kerberos Auth service is not installed on this server'")) 'Invoke-KeytabRepair keeps a second copy of the checks'
+}
+Invoke-TestCase 'keytab repair checks first (1.6.0): a group with one good and one bad keytab: the domain admin task is registered only on the bad one; the good one is checked and left alone with a line that says so, in a real run and a dry run' {
+    foreach ($check in $false, $true) {
+        $kind = $(if ($check) { 'dry run' } else { 'real run' })
+        $good = Invoke-KeytabFlow -Keytab 340 -Check $check
+        $bad = Invoke-KeytabFlow -Keytab 6 -Check $check
+        Assert-Equal "$($good.Registered)|$($good.Started)" '0|0' "${kind}, good keytab: tasks registered and started"
+        Assert-Equal "$($bad.Registered)|$($bad.Started)" '1|1' "${kind}, bad keytab: tasks registered and started"
+        Assert-Equal $good.Exit 'EXIT 0' "${kind}, good keytab: the exit"
+        Assert-Equal $bad.Exit '' "${kind}, bad keytab: the run went on into its task"
+        Assert-True (@($good.Lines) -cnotcontains 'RUNAS_TASK_STARTED') "${kind}, good keytab: a task said started"
+        Assert-True (@($bad.Lines) -ccontains 'RUNAS_TASK_STARTED') "${kind}, bad keytab: the task not said started"
+        $first = '[INFO] Keytab check on CONNECTOR1, running as example\administrator, before any task is started: the keytab is 340 bytes.'
+        if ($check) {
+            Assert-Equal "$($good.Result.Status)|$($good.Result.Message)|$($good.Result.DryRun)" 'DryRunPassed||True' 'dry run, good keytab: the result'
+            Assert-Equal (@($good.Lines | Where-Object { -not $_.StartsWith('RESULT_JSON:') }) -join ' / ') ($first + ' / [OK] Check only: the keytab already holds keys (340 bytes), so a real run leaves this server alone and starts no task here. Nothing was changed.') 'dry run, good keytab: the lines'
+            Assert-Equal $good.Audit 'SUCCESS keytab check only: keytab holds keys (340 bytes); no task started' 'dry run, good keytab: the audit entry'
+            Assert-True (@($bad.Lines) -ccontains '[INFO] Keytab check on CONNECTOR1: the keytab is 6 bytes, so the check goes on in a one-time task under the domain admin account, which it tests, unless a check before that task refuses it.') "dry run, bad keytab: the line: $(@($bad.Lines) -join ' / ')"
+        } else {
+            Assert-Equal "$($good.Result.Status)|$($good.Result.Message)" 'Success|keytab already usable (340 bytes); not changed, no task started' 'real run, good keytab: the result'
+            Assert-Equal (@($good.Lines | Where-Object { -not $_.StartsWith('RESULT_JSON:') }) -join ' / ') ($first + ' / [OK] The keytab on this server already holds keys (340 bytes), so it is left as it is: no task was started and the domain admin account was not used here. Nothing was changed.') 'real run, good keytab: the lines'
+            Assert-Equal $good.Audit 'SUCCESS keytab keytab already usable (340 bytes); not changed, no task started' 'real run, good keytab: the audit entry'
+            Assert-True (@($bad.Lines) -ccontains '[INFO] Keytab check on CONNECTOR1: the keytab is 6 bytes, so the repair goes on, in a one-time task under the domain admin account, unless a check before that task refuses it.') "real run, bad keytab: the line: $(@($bad.Lines) -join ' / ')"
+        }
+        # no line says that a repair resets anything on the good one, and no error is written for it
+        Assert-True (-not (@($good.Lines) -match 'resets|Running the vendor')) "${kind}, good keytab: a line speaks of a repair: $(@($good.Lines) -join ' / ')"
+        Assert-Equal $good.Error '' "${kind}, good keytab: an error entry"
+        # a keytab that is missing is repaired too
+        $gone = Invoke-KeytabFlow -Keytab -1 -Check $check
+        Assert-Equal "$($gone.Registered)|$($gone.Exit)" '1|' "${kind}, missing keytab: through the task"
+        Assert-True (@($gone.Lines) -match 'the keytab is missing, so the') "${kind}, missing keytab: the line: $(@($gone.Lines) -join ' / ')"
+        # a server a repair cannot run on: refused before any task, as the task refused it before 1.6.0
+        $no = Invoke-KeytabFlow -Keytab 340 -Kerberos $false -Check $check
+        Assert-Equal "$($no.Registered)|$($no.Exit)|$($no.Result.Status)" ("0|EXIT 1|" + $(if ($check) { 'DryRunFailed' } else { 'Blocked' })) "${kind}, no Kerberos Auth service: refused before a task"
+        # (a dry run says what a real run would do: it starts no repair, so none is 'not started')
+        Assert-Equal $no.Error $(if ($check) { '[keytab] Keytab check: a real run would not repair this server: the Kerberos Auth service is not installed on this server. Nothing was changed.' } else { '[keytab] Keytab repair not started: the Kerberos Auth service is not installed on this server. Nothing was changed.' }) "${kind}, no Kerberos Auth service: the error entry"
+        Assert-Equal $no.Audit 'FAILED keytab the Kerberos Auth service is not installed on this server' "${kind}, no Kerberos Auth service: the audit entry"
+        $noAd = Invoke-KeytabFlow -Keytab 6 -AdModule $false -Check $check
+        Assert-Equal "$($noAd.Registered)|$($noAd.Exit)" '0|EXIT 1' "${kind}, an empty keytab, no ActiveDirectory module: refused before a task"
+        # the task refused for the bad one: TaskNotStarted, as before
+        $refused = Invoke-KeytabFlow -Keytab 6 -Check $check -RegisterFails 'The user name or password is incorrect.'
+        Assert-True ($refused.Exit -eq 'EXIT 1' -and $refused.Result.TaskNotStarted -eq $true -and (Get-AccountStopKind $refused.Result) -eq 'task') "${kind}, bad keytab, the account refused: $($refused.Exit) $($refused.Result | ConvertTo-Json -Compress)"
+    }
+    # the block comes before the event-log check and before standard input is read, so the
+    # account's password is not read on a server whose keytab holds keys; and before the task
+    $kb = $helperText.IndexOf('# ---- keytab repair through the run-as task (-RunAsTask, -RunAsUser)')
+    Assert-True ($kb -gt $helperText.IndexOf('if (-not $isAdmin)') -and $kb -lt $helperText.IndexOf('# ---- a server that records command parameters') -and $kb -lt $helperText.IndexOf('# ---- collect secrets') -and $kb -lt $helperText.IndexOf('# ---- run as a one-time scheduled task under another account')) 'the check-first block is not after the elevation check and before the event-log check, the secrets and the task'
+}
+Invoke-TestCase 'keytab repair wording (1.6.0): the helper no longer says ''The repair resets it.'' where the keytab holds keys; the orchestrator says ''Keytab check started'', and the repair modes'' YES warnings and plan lines say only what will happen' {
+    Assert-True (-not $helperText.Contains('The repair resets it.')) 'the helper still says The repair resets it.'
+    Assert-True ($helperText.Contains("The keytab on this server holds keys, so the account is left as it is.") -and $helperText.Contains("A repair resets it.")) 'the AD account line is not told apart by the keytab'
+    $fn = [string]($hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-KeytabRepair' }, $true)).Extent.Text
+    Assert-True ($fn -match "if \(\`$before\.KeytabBytes -ge 32\) \{ Say \(""AD account '\{0\}' exists; its password was last set \{1\}\. The keytab on this server holds keys") 'the AD account line does not test the keytab size'
+    Assert-True ($fn.Contains("was not found. The keytab on this server holds keys, so this run leaves it as it is.")) 'the line for an AD account not found does not test the keytab size'
+    Assert-True (-not $orchText.Contains('Keytab repair started on')) 'the orchestrator still says Keytab repair started'
+    Assert-True ($orchText.Contains('Say "Keytab check started on $($X.Host)$(if ($DryRun) { '''' } else { '' (repaired only if its keytab is empty or missing)'' })..."')) 'the keytab check line'
+    Assert-True (-not $orchText.Contains("Write-UiWarn 'On each connector the Kerberos AD account password is reset")) 'the keytab repair YES warning still says On each connector'
+    Assert-True (-not $orchText.Contains("{ 'Kerberos certificate from ' }")) 'the certificate repair plan line still has no condition'
+    # the task of a check (-CheckOnly) says it is a check, and a check that a real run would refuse
+    # says that, not that a repair was not started: Invoke-KeytabRepair itself, with stand-ins for a
+    # server without the Kerberos Auth service
+    $ikr = [string]($hast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-KeytabRepair' }, $true)).Extent.Text
+    foreach ($chk in $true, $false) {
+        $o = & {
+            $said = [System.Collections.Generic.List[string]]::new(); $errs = [System.Collections.Generic.List[string]]::new()
+            . ([scriptblock]::Create($ikr))
+            function Get-ConnectorState { [pscustomobject]@{ InstallRoot = 'C:\Program Files\Access Connector'; Services = @(); KeytabBytes = 6; WhoAmI = 'example\administrator' } }
+            function Test-Path { param([string]$LiteralPath) $true }
+            function Get-Module { param([switch]$ListAvailable, [string]$Name) 'ActiveDirectory' }
+            function Join-Path { param($Path, $ChildPath) ([string]$Path).TrimEnd('\') + '\' + $ChildPath }
+            function Say { param([string]$Message, [string]$Level = 'INFO') $said.Add("[$Level] $Message") }
+            function Write-Host { param($Object) $said.Add([string]$Object) }
+            function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) $errs.Add("[$Stage] $Message") }
+            function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail) }
+            $keepEnv = @{ SystemRoot = $env:SystemRoot; COMPUTERNAME = $env:COMPUTERNAME }
+            try {
+                $env:SystemRoot = 'C:\Windows'; $env:COMPUTERNAME = 'CONNECTOR1'
+                $code = Invoke-KeytabRepair -Here ([IO.Path]::GetTempPath()) -LogDir $null -Check $chk
+            } finally { $env:SystemRoot = $keepEnv.SystemRoot; $env:COMPUTERNAME = $keepEnv.COMPUTERNAME }
+            [pscustomobject]@{ Code = $code; Said = @($said); Errors = @($errs) } }
+        $what = $(if ($chk) { 'check' } else { 'repair' })
+        Assert-Equal $o.Code 1 "${what}: the exit code"
+        Assert-Equal $o.Said[0] ("[INFO] Keytab $what on CONNECTOR1, running as example\administrator. The keytab is 6 bytes now.") "${what}: the first line"
+        Assert-Equal ($o.Errors -join ' | ') $(if ($chk) { '[keytab] Keytab check: a real run would not repair this server: the Kerberos Auth service is not installed on this server. Nothing was changed.' } else { '[keytab] Keytab repair not started: the Kerberos Auth service is not installed on this server. Nothing was changed.' }) "${what}: the error entry"
+    }
+    # module logging stops a keytab repair only where its keytab needs repair: the orchestrator's
+    # help says so as the helper's does (since 1.6.0 the helper ends before that check elsewhere)
+    Assert-True ($orchText.Contains("Module logging also stops a certificate repair, and a keytab repair on a connector whose keytab is empty or missing: both give the helper a password. On any other connector a keytab repair ends before that check, with no password read (since 1.6.0).") -and -not $orchText.Contains('Module logging also stops the repair modes')) 'the orchestrator''s NOTES on module logging and the repairs'
+    Assert-True ($helperText.Contains('on a server whose keytab is empty or missing; on any other server that keytab repair ends before a password is read')) 'the helper''s NOTES on module logging and the keytab repair'
+}
+# The helper's handling of the wrapper's result (from the exit codes to the line after a failed
+# install), run with stand-ins; the wrapper's object is set as a wrapper of 1.6.0 leaves it, or not
+# at all, as an earlier one leaves it. 'exit' becomes a throw.
+$i0 = $helperText.IndexOf('$okCodes = 0, 3010, 1641'); $i1 = $helperText.IndexOf('Say "Installer finished (exit $($result.InstallerExit))." ''OK''')
+$script:AfterWrapperBlock = $null
+if ($i0 -ge 0 -and $i1 -gt $i0) {
+    $bt = $helperText.Substring($i0, $i1 - $i0)
+    $ba = [scriptblock]::Create($bt).Ast
+    foreach ($x in @($ba.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExitStatementAst] }, $true) | Sort-Object { $_.Extent.StartOffset } -Descending)) { $bt = $bt.Substring(0, $x.Extent.StartOffset) + "throw 'EXIT'" + $bt.Substring($x.Extent.EndOffset) }
+    $script:AfterWrapperBlock = [scriptblock]::Create($bt)
+}
+function Invoke-AfterWrapper { param([int]$Exit = 1, [bool]$DryRun = $true, [bool]$Live = $true, $Said = 'none')
+    # $Said: 'none' (no object: a wrapper before 1.6.0), $true or $false (ServiceAccountRejected)
+    if (-not $script:AfterWrapperBlock) { throw 'the block after the wrapper call was not found in the helper' }
+    $out = [ordered]@{ Lines = [System.Collections.Generic.List[string]]::new(); Result = $null; Audit = '' }
+    $result = [ordered]@{ Status = 'Pending'; Computer = 'CONNECTOR1'; Before = $null; After = $null; InstallerExit = $Exit; PatchExit = $null; Message = ''; DryRun = $DryRun }
+    $job = [pscustomobject]@{ DryRun = $DryRun; ExpectVersionPrefix = $null }
+    $splat = @{}; if ($Live) { $splat.ValidateServiceAccount = $true }
+    $logDir = [IO.Path]::GetTempPath(); $installStarted = Get-Date; $before = $null; $ktCopy = $null; $script:RealRunNote = ''
+    $script:PasswordLogNote = ''; $script:PasswordLogs = @()
+    function Write-Host { param($Object) $out.Lines.Add([string]$Object) }
+    function Say { param([string]$Message, [string]$Level = 'INFO') $out.Lines.Add("[$Level] $Message") }
+    function Write-ErrorEntry { param([string]$Message, [string]$Stage, $Record) }
+    function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Detail) $out.Audit = "$Outcome $Stage $Detail" }
+    function Get-ConnectorState { $null }
+    function Get-ChildItem { param($LiteralPath, $Filter, [switch]$File, $ErrorAction) @() }
+    function Restore-AfterFailedInstall { param($Before, $KeytabCopy, $Since) @() }
+    function Set-Content { param($LiteralPath, $Value, $Encoding) }   # Write-Result's result.json
+    $keep = $global:InstallAccessConnectorResult
+    try {
+        $global:InstallAccessConnectorResult = $(if ($Said -is [bool]) { [pscustomobject]@{ Version = '1.6.0'; ServiceAccountRejected = $Said } } else { $null })
+        try { . $script:AfterWrapperBlock } catch { if ($_.Exception.Message -ne 'EXIT') { throw } }
+    } finally { $global:InstallAccessConnectorResult = $keep }
+    $res = @($out.Lines | Where-Object { $_.StartsWith('RESULT_JSON:') })
+    if ($res.Count) { $out.Result = $res[-1].Substring(12) | ConvertFrom-Json; $out.Line = $res[-1] }
+    [pscustomobject]$out }
+Invoke-TestCase 'service account refused (1.6.0): the wrapper''s Test-ServiceAccount says Rejected only when the domain answers no; its pre-flight block marks the run''s object then; the helper carries it in its result (ServiceAccountRejected), or ServiceAccountUnknown where an earlier wrapper said nothing, never from text' {
+    # the wrapper's function: the domain's answer, made up (Add-Type and New-Object stand in)
+    $ask = { param($Answer, [string]$Password = 'Made1up!', [bool]$Live = $true)
+        & {
+            function Add-Type { if ([string]$Answer -eq 'throw') { throw 'no domain controller (made up)' } }
+            function New-Object { $o = [pscustomobject]@{ A = $Answer }; $o | Add-Member -MemberType ScriptMethod -Name ValidateCredentials -Value { param($u, $p) [bool]$this.A }; $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }; $o }
+            Test-ServiceAccount -Account 'EXAMPLE\svc-access' -Password $Password -Live:$Live
+        } }
+    Assert-Equal (& $ask $false).Rejected $true 'the domain says no'
+    Assert-Equal (& $ask $true).Rejected $false 'the domain says yes'
+    Assert-Equal (& $ask 'throw').Rejected $false 'the check could not run'
+    Assert-Equal (& $ask $false 'Ab1"x9').Rejected $false 'skipped: the offline checks failed first, no sign-in'
+    Assert-Equal (& $ask $false 'Made1up!' $false).Rejected $false 'not asked for'
+    # the wrapper's pre-flight block for the service account, from its syntax tree: it marks the
+    # object when there is one, and changes nothing without one
+    $blk = $wast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses.Count -ge 1 -and $n.Clauses[0].Item1.Extent.Text -eq '$ServiceAccount -and $needServiceAccount' }, $true)
+    $mark = { param($Answer, [bool]$WithObject)
+        $keep = $global:InstallAccessConnectorResult
+        try {
+            $global:InstallAccessConnectorResult = $(if ($WithObject) { [pscustomobject]@{ Version = 'x'; ServiceAccountRejected = $false } } else { $null })
+            & {
+                function Write-Audit { param([string]$Level, [string]$Message) }
+                function Add-Type { }
+                function New-Object { $o = [pscustomobject]@{ A = $Answer }; $o | Add-Member -MemberType ScriptMethod -Name ValidateCredentials -Value { param($u, $p) [bool]$this.A }; $o | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }; $o }
+                $ServiceAccount = 'EXAMPLE\svc-access'; $needServiceAccount = $true; $svcPw = 'Made1up!'; $ValidateServiceAccount = [switch]$true; $preflightOk = $true
+                . ([scriptblock]::Create($blk.Extent.Text))
+            }
+            $global:InstallAccessConnectorResult
+        } finally { $global:InstallAccessConnectorResult = $keep } }
+    Assert-Equal (& $mark $false $true).ServiceAccountRejected $true 'refused: the object marked'
+    Assert-Equal (& $mark $true $true).ServiceAccountRejected $false 'accepted: the object not marked'
+    Assert-True ($null -eq (& $mark $false $false)) 'no object: one made'
+    # the object is made at the start of every run, before anything can fail, and the helper
+    # clears it before it calls the wrapper and reads it afterwards
+    $iMake = $wrapperText.IndexOf('$global:InstallAccessConnectorResult = [pscustomobject]@{ Version = $script:Version; ServiceAccountRejected = $false }')
+    Assert-True ($iMake -gt 0 -and $iMake -lt $wrapperText.IndexOf("`$script:Stage = 'logpath'`nif (`$DryRun)") -and $iMake -lt $wrapperText.IndexOf('# -- PRE-FLIGHT')) 'the wrapper does not make its object at the start of the run'
+    $iClear = $helperText.IndexOf('$global:InstallAccessConnectorResult = $null'); $iCall = $helperText.IndexOf('& $installScript @splat'); $iRead = $helperText.IndexOf('$wrapperSaid = $global:InstallAccessConnectorResult')
+    Assert-True ($iClear -gt 0 -and $iClear -lt $iCall -and $iRead -gt $iCall) 'the helper does not clear the object before the call and read it after'
+    # the helper's result: a dry run
+    $r = Invoke-AfterWrapper -Exit 1 -Said $true
+    Assert-Equal "$($r.Result.Status)|$($r.Result.ServiceAccountRejected)|$($r.Result.Message)" "DryRunFailed|True|pre-flight exit 1; the domain refused the service account's sign-in" 'dry run, refused'
+    Assert-Equal (Get-AccountStopKind $r.Result) 'svc' 'dry run, refused: the orchestrator''s kind'
+    $r = Invoke-AfterWrapper -Exit 1 -Said $false
+    Assert-True ($r.Result.Status -eq 'DryRunFailed' -and -not $r.Result.PSObject.Properties['ServiceAccountRejected'] -and -not $r.Result.PSObject.Properties['ServiceAccountUnknown']) "dry run, failed for another reason: $($r.Line)"
+    Assert-Equal (Get-AccountStopKind $r.Result) '' 'dry run, failed for another reason: no kind'
+    $r = Invoke-AfterWrapper -Exit 0 -Said $false
+    Assert-True ($r.Result.Status -eq 'DryRunPassed' -and -not $r.Line.Contains('ServiceAccount')) "dry run, passed: $($r.Line)"
+    # an earlier wrapper (no object): not known, where the live check was asked for and the dry run failed
+    $r = Invoke-AfterWrapper -Exit 1 -Said 'none'
+    Assert-Equal "$($r.Result.ServiceAccountUnknown)|$(Get-AccountStopKind $r.Result)" 'True|svcunknown' 'no object, live check, failed'
+    Assert-True ($r.Result.Message.EndsWith('; the installer script did not say whether the domain refused the service account')) "no object: the message: $($r.Result.Message)"
+    foreach ($o in @(@{ Exit = 1; Live = $false; Why = 'no live check' }, @{ Exit = 0; Live = $true; Why = 'passed' })) {
+        $r = Invoke-AfterWrapper -Exit $o.Exit -Live $o.Live -Said 'none'
+        Assert-True (-not $r.Line.Contains('ServiceAccount')) "no object, $($o.Why): $($r.Line)"
+    }
+    # a real run: the mark carried for the stop line; an earlier wrapper is not marked (a real run stops anyway)
+    $r = Invoke-AfterWrapper -Exit 1 -DryRun $false -Said $true
+    Assert-Equal "$($r.Result.Status)|$($r.Result.ServiceAccountRejected)|$(Get-AccountStopKind $r.Result)" 'Failed|True|svc' 'real run, refused'
+    $r = Invoke-AfterWrapper -Exit 1 -DryRun $false -Said 'none'
+    Assert-True ($r.Result.Status -eq 'Failed' -and -not $r.Line.Contains('ServiceAccount')) "real run, no object: $($r.Line)"
+    # a password that is a word of the message, or of the field's name, masks the message only
+    try {
+        foreach ($pw in 'domain', 'refused', 'service', 'true', 'ServiceAccountRejected', 'pre-flight') {
+            $script:SecretValues.Clear(); Register-Secret $pw
+            $r = Invoke-AfterWrapper -Exit 1 -Said $true
+            Assert-Equal (Get-AccountStopKind $r.Result) 'svc' "'$pw': the kind read back: $($r.Line)"
+            Assert-True ([string]$r.Result.Message -cnotmatch (& $script:PasswordRx $pw)) "'$pw': the message is not masked: $($r.Line)"
+        }
+    } finally { $script:SecretValues.Clear() }
+}
+Invoke-TestCase 'event-log advice (1.6.0): the helper says in PasswordsInPowerShellLog, from its own list before the result is masked, that the PowerShell event log may keep the passwords, and the relay keeps or sets it; the orchestrator reads it (Test-PasswordsInPowerShellLog), so a password that is part of that log''s name (Shell, event, Power, PowerShell event) no longer leaves the run-as account out of the advice; a result without the field is judged by the names' {
     $ml = 'PowerShell event log (module logging)'; $cl = 'Security event log (event 4688)'
     $tail = ', and the Windows password of the account a scheduled task ran as (-RunAsCredential, its prompt, or the WinRM sign-in), which the PowerShell event log keeps too.'
     $res = { param($Message) [string](Write-Result -Result ([pscustomobject]@{ Status = 'Success'; Message = $Message }) -LogDir $null 6>&1) }
@@ -3563,14 +4435,14 @@ Invoke-TestCase 'event-log advice (1.5.7): the helper says in PasswordsInPowerSh
                 Assert-True ($r.Advice.EndsWith($tail)) "'$pw', ${mode}: the advice leaves out the run-as account: $($r.Advice)"
                 $r = Invoke-RunLoop -LoopMode $mode -DryRun $false -Kept @{ 'connector2.example.local' = @($cl) }
                 Assert-True ($r.Advice.EndsWith('as this run used them.')) "'$pw', ${mode}, the command lines only: $($r.Advice)"
-                # a helper before 1.5.7 (no field): judged by the names, which a password can hide
+                # a helper before 1.6.0 (no field): judged by the names, which a password can hide
                 $r = Invoke-RunLoop -LoopMode $mode -DryRun $false -KeptOld $true -Kept @{ 'connector3.example.local' = @($ml) }
-                Assert-Equal $r.PsLog "connector3.example.local=$(-not $pw)" "'$pw', ${mode}, a helper before 1.5.7"
+                Assert-Equal $r.PsLog "connector3.example.local=$(-not $pw)" "'$pw', ${mode}, a helper before 1.6.0"
             }
         }
         Assert-True (-not (Test-PasswordsInPowerShellLog ([pscustomobject]@{ PasswordsInEventLog = @($ml); PasswordsInPowerShellLog = $false }))) 'the field false: the names do not count'
         Assert-True (Test-PasswordsInPowerShellLog ([pscustomobject]@{ PasswordsInEventLog = @($cl, $ml) })) 'no field: the names'
-        Assert-True (-not (Test-PasswordsInPowerShellLog ([pscustomobject]@{ PasswordsInEventLog = @('Power******** event log (module logging)') }))) 'no field, the name masked (as before 1.5.7)'
+        Assert-True (-not (Test-PasswordsInPowerShellLog ([pscustomobject]@{ PasswordsInEventLog = @('Power******** event log (module logging)') }))) 'no field, the name masked (as before 1.6.0)'
         Assert-True (-not (Test-PasswordsInPowerShellLog ([pscustomobject]@{ Status = 'Success' })) -and -not (Test-PasswordsInPowerShellLog $null)) 'no logs, no result'
         # Get-PasswordChangeAdvice: PowerShellLog decides; an entry without it is judged by its Logs
         $one = { param($Logs, $Ps) $o = [pscustomobject]@{ Host = 'connector3.example.local'; Logs = @($Logs) }; if ($null -ne $Ps) { $o | Add-Member -NotePropertyName PowerShellLog -NotePropertyValue $Ps }; $o }
@@ -3580,7 +4452,7 @@ Invoke-TestCase 'event-log advice (1.5.7): the helper says in PasswordsInPowerSh
         Assert-True ($helperText.Contains("if (Test-PowerShellLogListed `$script:PasswordLogs) { `$Result | Add-Member -NotePropertyName 'PasswordsInPowerShellLog' -NotePropertyValue `$true -Force }") -and $orchText.Contains('PowerShellLog = (Test-PasswordsInPowerShellLog $r)')) 'the helper does not set the field in Write-Result, or the start loop does not read it'
     } finally { $script:SecretValues.Clear(); $script:PasswordLogNote = ''; $script:PasswordLogs = @() }
 }
-Invoke-TestCase 'helper, certificate change (1.5.7): the vendor script''s exit code and its failure line are read from its output before any password is masked in it, so a password that is part of those words (EXIT, VENDOR, Failed, install, Kerberos Auth, Service), registered or as the PFX password, hides neither; what is kept is masked' {
+Invoke-TestCase 'helper, certificate change (1.6.0): the vendor script''s exit code and its failure line are read from its output before any password is masked in it, so a password that is part of those words (EXIT, VENDOR, Failed, install, Kerberos Auth, Service), registered or as the PFX password, hides neither; what is kept is masked' {
     $sec = { param([string]$P) $s = [securestring]::new(); foreach ($ch in $P.ToCharArray()) { $s.AppendChar($ch) }; $s }
     $worked = "Updating the configuration...`r`nthe service already exists`r`n__VENDOR_EXIT__=1`r`n"
     $failed = "Importing the certificate...`r`nFailed to install the Kerberos Auth Service`r`n__VENDOR_EXIT__=0`r`n"
@@ -3631,8 +4503,8 @@ Invoke-TestCase 'helper: the run-as task''s result, relayed, gets the logs and t
         $script:PasswordLogNote = $noteML; $script:PasswordLogs = @($ml)
         Assert-Equal (Add-TaskPasswordLog $task) ('{"Status":"Success","Computer":"C1","Before":{"InstalledVersion":"1"},"Message":"keytab rebuilt; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}') 'keytab repair'
         Assert-Equal (Add-TaskPasswordLog '{"Status":"DryRunPassed","Message":""}') ('{"Status":"DryRunPassed","Message":"' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}') 'an empty message'
-        # the task saw the same policy: as it is, with one note (1.5.7: with PasswordsInPowerShellLog,
-        # which a result of the 1.5.7 helper carries; one without it gets it)
+        # the task saw the same policy: as it is, with one note (1.6.0: with PasswordsInPowerShellLog,
+        # which a result of the 1.6.0 helper carries; one without it gets it)
         foreach ($same in @(('{"Status":"Success","Message":"done; ' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}'), ('{"Status":"Success","Message":"' + $noteML + '","PasswordsInEventLog":["' + $ml + '"],"PasswordsInPowerShellLog":true}'))) {
             Assert-Equal (Add-TaskPasswordLog $same) $same 'already noted'
             $without = $same.Replace(',"PasswordsInPowerShellLog":true', '')
@@ -4590,7 +5462,7 @@ Invoke-TestCase 'a connector listed twice: Verify only reads, so it notes the co
 }
 Remove-Item -LiteralPath $twiceFleet -Force -ErrorAction SilentlyContinue
 
-# ---------------------------------------------------------------- two fleet entries of one Name (1.5.7)
+# ---------------------------------------------------------------- two fleet entries of one Name (1.6.0)
 # TENANT1 (Kerberos Auth, connector1), TENANT2 (connector3) and tenant1 (connector2, with a
 # misspelt setting): two entries of one Name, compared without regard to letter case.
 $dupFleet = Join-Path $fd 'fleet.dupname.psd1'
@@ -4613,7 +5485,7 @@ $plain3b = "Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile 
 $script:NameRule = 'Each fleet entry needs a Name of its own\. Names are compared without regard to letter case and to spaces before or after them\.'
 $script:NameRefusal = $script:NameRule + ' A run keeps the passwords, the accounts, the checks of the settings and files, and the stop after a failure by Name, so two entries of one Name would be mixed\. Nothing was contacted:'
 foreach ($f in 'Installers/Access-Connector-Installer.exe','Configs/tenant2-es-config.json','TrustedCerts/ca.pem','ChildCerts/connector.example.local.pfx') { $p = Join-Path $base $f; if (-not (Test-Path -LiteralPath $p)) { $null = New-Item -ItemType File -Force -Path $p } }
-Invoke-TestCase 'two fleet entries of one Name (1.5.7): a dry run, a real run, Stage, the repair modes and WinRM mode refuse the fleet file before the plan, any prompt or any connection, naming both entries; also when -Tenant selects neither; in both logs' {
+Invoke-TestCase 'two fleet entries of one Name (1.6.0): a dry run, a real run, Stage, the repair modes and WinRM mode refuse the fleet file before the plan, any prompt or any connection, naming both entries; also when -Tenant selects neither; in both logs' {
     $err = Join-Path $base 'dupname-errors.log'; $audit = Join-Path $base 'dupname-audit.log'
     $runs = @(
         @('-DryRun', '-ErrorLog', $err, '-AuditLog', $audit),
@@ -4646,7 +5518,7 @@ Invoke-TestCase 'two fleet entries of one Name (1.5.7): a dry run, a real run, S
     $line = @(Get-Content $audit | Where-Object { $_ -notmatch '^#' })[-1]
     Assert-True ($line -match ' outcome=FAILED ' -and $line -match ' stage=fleet ' -and $line -match "'TENANT1' \(entry 1\), 'tenant1' \(entry 3\)") "audit line: $line"
 }
-Invoke-TestCase 'two fleet entries of one Name (1.5.7): the same case twice, spaces around one Name, and an entry with no Name are refused too' {
+Invoke-TestCase 'two fleet entries of one Name (1.6.0): the same case twice, spaces around one Name, and an entry with no Name are refused too' {
     $one = "Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant2-es-config.json'; Services = 'DirectorySyncService,UserAuthService'"
     $cases = [ordered]@{
         'same' = @{ Body = "@{ Name = 'TENANT1'; $one; Connectors = @( @{ Host = 'connector1.example.local' } ) }`n@{ Name = 'TENANT1'; $one; Connectors = @( @{ Host = 'connector2.example.local' } ) }"; Want = "'TENANT1' \(entry 1\), 'TENANT1' \(entry 2\)" }
@@ -4666,7 +5538,7 @@ Invoke-TestCase 'two fleet entries of one Name (1.5.7): the same case twice, spa
         } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
     }
 }
-Invoke-TestCase 'two fleet entries of one Name (1.5.7): Verify reads each connector with its own entry, so it notes the fleet file and goes on: each line under its own entry, each entry''s unknown settings named; -Tenant selects both' {
+Invoke-TestCase 'two fleet entries of one Name (1.6.0): Verify reads each connector with its own entry, so it notes the fleet file and goes on: each line under its own entry, each entry''s unknown settings named; -Tenant selects both' {
     New-VerifyResult 'connector1.example.local' $four
     New-VerifyResult 'connector2.example.local' $three
     New-VerifyResult 'connector3.example.local' $three
@@ -4680,7 +5552,7 @@ Invoke-TestCase 'two fleet entries of one Name (1.5.7): Verify reads each connec
     $r = Invoke-Tool @('-Fleet', 'dupname', '-Mode', 'Verify', '-Tenant', 'TENANT1')
     Assert-True ($r.Code -eq 0 -and $r.Text -match '\[OK +\] TENANT1 +connector1\.example\.local' -and $r.Text -match '\[OK +\] tenant1 +connector2\.example\.local' -and $r.Text -notmatch 'connector3\.example\.local') "-Tenant TENANT1: $($r.Text)"
 }
-Invoke-TestCase 'two fleet entries of one Name (1.5.7): Discover notes the fleet file and goes on; its draft never gives two groups one Group name (the second entry of the Name, with other settings, gets a name of its own), and its import writes a fleet file whose Names are distinct' {
+Invoke-TestCase 'two fleet entries of one Name (1.6.0): Discover notes the fleet file and goes on; its draft never gives two groups one Group name (the second entry of the Name, with other settings, gets a name of its own), and its import writes a fleet file whose Names are distinct' {
     $out = Join-Path $base 'sheets/dupname-draft.csv'
     Set-FakeSsh @{}; Clear-Calls
     $r = Invoke-Tool @('-Fleet', 'dupname', '-Mode', 'Discover', '-ExportCsv', $out)
@@ -4699,7 +5571,7 @@ Invoke-TestCase 'two fleet entries of one Name (1.5.7): Discover notes the fleet
     Assert-Equal ($names -join ',') 'TENANT1,TENANT2,tenant1-2' 'the Names written'
     Assert-Equal @(Get-FleetNameProblems @((Import-PowerShellDataFile -LiteralPath $new).Tenants)).Count 0 'two Names written are one'
 }
-Invoke-TestCase 'fleet entry names (1.5.7): spaces around a Name are not part of it: -Tenant selects the entry by the Name without them, and the run shows it so' {
+Invoke-TestCase 'fleet entry names (1.6.0): spaces around a Name are not part of it: -Tenant selects the entry by the Name without them, and the run shows it so' {
     $file = Join-Path $fd 'fleet.padded.psd1'
     [IO.File]::WriteAllText($file, "@{`n    InstallScript = 'Silent Install\Install-AccessConnector.ps1'`n    Tenants = @(`n        @{ Name = ' TENANT2 '; $plain3; Connectors = @( @{ Host = 'connector3.example.local' } ) }`n    )`n}`n")
     try {

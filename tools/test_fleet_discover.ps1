@@ -410,7 +410,7 @@ Test-Case 'a connector that differs from its fleet entry takes -2; the one that 
     $rows = @(ConvertTo-DiscoveredRows -Results @((New-Result 'c1.example.local' $bad -Entry $entry), (New-Result 'c2.example.local' $ok -Entry $entry)) -StagingRoot $stage)
     Want-Eq ((@($rows | ForEach-Object { $_['Host'] + '=' + $_['Group'] })) -join ',') 'c1.example.local=TENANT1-2,c2.example.local=TENANT1' 'groups (row order kept)'
 }
-Test-Case 'two fleet entries of one Name (any case, spaces around it; 1.5.7): the draft never gives two groups one Group name: with the same settings they are one group, with other settings the second gets -2' {
+Test-Case 'two fleet entries of one Name (any case, spaces around it; 1.6.0): the draft never gives two groups one Group name: with the same settings they are one group, with other settings the second gets -2' {
     $e1 = @{ Name = 'TENANT1'; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c1.example.local' }) }
     $e2 = @{ Name = 'tenant1'; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c2.example.local' }) }
     $e3 = @{ Name = ' TENANT1 '; Services = $all4; ServiceAccount = $SA; Syslog = 'syslog.example.local:514'; Connectors = @(@{ Host = 'c3.example.local' }) }

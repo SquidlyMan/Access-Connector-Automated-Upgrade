@@ -81,7 +81,7 @@ The installer removes the keytab and runs the vendor `Support\scripts\setupKerbe
 
 A check of "the file exists and is not empty" passes on that 6-byte file. A usable keytab is a few hundred bytes (334 to 346 bytes in testing).
 
-**What the tool does:** treats a keytab under 32 bytes as missing; refuses to upgrade a Kerberos Auth connector from a sign-in that cannot query Active Directory; runs the work as a scheduled task under a domain admin account; keeps a copy of a usable keytab first; offers `-Mode RepairKeytab`.
+**What the tool does:** treats a keytab under 32 bytes as missing; refuses to upgrade a Kerberos Auth connector from a sign-in that cannot query Active Directory; runs the work as a scheduled task under a domain admin account; keeps a copy of a usable keytab before an install or upgrade; offers `-Mode RepairKeytab`, which since 1.6.0 checks the keytab first, as the SSH account, and starts its task under the domain admin account only where the keytab is under 32 bytes or missing (a repair resets the connector's Active Directory account password, so a keytab that holds keys is never repaired).
 
 ### What the vendor Kerberos set-up does in Active Directory
 

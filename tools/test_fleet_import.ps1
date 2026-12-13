@@ -380,7 +380,7 @@ Invoke-TestCase 'groups in order of first appearance, connectors in row order' {
     Assert-Equal (@($r.Conv.Tenants | ForEach-Object { $_.Name + ':' + (@($_.Connectors | ForEach-Object { $_.Host }) -join '+') }) -join ' ') 'TENANT2:connector3.example.local+connector4.example.local TENANT1:connector1.example.local+connector2.example.local' 'order'
     Assert-Has $r.Warnings "^row 5 Group: 'tenant1' is taken as 'TENANT1'" 'warning'
 }
-Invoke-TestCase 'group names (1.5.7): a Group written in another letter case or with spaces around it joins its group, so the fleet file written never holds two groups of one Name (compared as a run compares them)' {
+Invoke-TestCase 'group names (1.6.0): a Group written in another letter case or with spaces around it joins its group, so the fleet file written never holds two groups of one Name (compared as a run compares them)' {
     $r = Import-TestSheet 'one-name.csv' @(
         (New-Row @{ Host = 'connector1.example.local' }), @{ Group = ' tenant1 '; Host = 'connector2.example.local' },
         @{ Group = 'TENANT1  '; Host = 'connector3.example.local' }, (New-Row @{ Group = 'TENANT2'; Host = 'connector4.example.local' }))
@@ -403,7 +403,7 @@ Invoke-TestCase 'group names (1.5.7): a Group written in another letter case or 
     Assert-Equal (@($c.Tenants | ForEach-Object { $_.Name + ':' + (@($_.Connectors | ForEach-Object { $_.Host }) -join '+') }) -join ' ') 'TENANT1:connector1.example.local+connector2.example.local' 'cells with spaces around them, given straight to ConvertFrom-FleetRows'
     Assert-Has $c.Warnings "^row 3 Group: 'tenant1' is taken as 'TENANT1'" 'warning'
 }
-Invoke-TestCase 'group and host names (1.5.7): only ASCII letters pass, so a letter that matches an ASCII letter only when letter case is ignored (the Kelvin sign, a capital I with a dot) is refused in Group and Host, and no two groups the run takes for one Name are written' {
+Invoke-TestCase 'group and host names (1.6.0): only ASCII letters pass, so a letter that matches an ASCII letter only when letter case is ignored (the Kelvin sign, a capital I with a dot) is refused in Group and Host, and no two groups the run takes for one Name are written' {
     $kx = [string][char]0x212A + 'X'; $idot = [string][char]0x0130 + 'X'
     foreach ($g in $kx, $idot) {
         $r = Import-TestSheet 'kelvin-group.csv' @((New-Row @{ Group = $g; Host = 'connector1.example.local' }), (New-Row @{ Group = $g.ToLowerInvariant().Replace([string][char]0x0130, 'i'); Host = 'connector2.example.local' })) -Encoding 'utf8bom'

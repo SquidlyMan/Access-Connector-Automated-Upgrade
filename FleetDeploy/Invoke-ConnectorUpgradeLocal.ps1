@@ -35,7 +35,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.5.7'
+$script:Version  = '1.6.0'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -155,11 +155,11 @@ function Show-Help {
     Write-UiParam '-RunAsUser <acct>' 'Do the work in a one-time scheduled task under this account (a domain admin) and show its output here. Used by the SSH and WinRM modes for Kerberos connectors, because only a full sign-in can rebuild the keytab. With -RunAsPassword, or -RunAsTask to read both from standard input after the four secrets. With -Schedule: the account the scheduled job runs as (its password is asked unless -RunAsPassword is given). Before the task is registered, the staging folder (AccessConnectorUpdate only) is checked and locked again, as when it was staged; a refused folder starts nothing.'
     Write-UiParam '-RunAsPassword <s>' 'SecureString password for -RunAsUser (ignored without it). It is stored by Task Scheduler only while the task exists; the task removes itself when the work ends.'
     Write-UiParam '-RunAsTask' 'With -SecretsFromStdin, which it needs: read the -RunAsUser account and its password as two more base64 lines, after the four secrets. Without -SecretsFromStdin the run stops before anything is asked; by hand, use -RunAsUser.'
-    Write-UiParam '-CheckOnly' 'With -RepairKeytab: test the sign-in and change nothing. With -RepairCertificate: test the PFX and its password and change nothing.'
-    Write-UiParam '-RepairCertificate' 'Do not install anything. Put the certificate from the PFX named by -CertFile on the Kerberos Auth service, using the vendor installKerberosAuthService.bat -updateConfiguration, restart that service and confirm it serves the certificate. The service configuration is copied first and put back if the result is not right. Needs the PFX password (-Prompt, -SecretsFromStdin or -SslCertPassword).'
+    Write-UiParam '-CheckOnly' 'With -RepairKeytab: check the keytab and change nothing; with -RunAsTask or -RunAsUser the sign-in of that account is tested only where the keytab is empty or missing (see -RepairKeytab). With -RepairCertificate: test the PFX and its password and change nothing.'
+    Write-UiParam '-RepairCertificate' 'Do not install anything. Put the certificate from the PFX named by -CertFile on the Kerberos Auth service, using the vendor installKerberosAuthService.bat -updateConfiguration, restart that service and confirm it serves the certificate. A service that already serves that certificate is left as it is (unless -Reapply); only a certificate change cut short there earlier is undone first, which stops that service, puts back its configuration from before that change and starts it again. The service configuration is copied first and put back if the result is not right. Needs the PFX password (-Prompt, -SecretsFromStdin or -SslCertPassword).'
     Write-UiParam '-CertFile <name>' 'With -RepairCertificate: the PFX file, staged in this script folder.'
     Write-UiParam '-Reapply' 'With -RepairCertificate: install the PFX certificate even when the service already serves it, or when the certificate does not name this server.'
-    Write-UiParam '-RepairKeytab' 'Do not install anything. Run the vendor setupKerberos.ps1 to write a new Kerberos keytab (this resets the connector AD account password), then restart the Kerberos service. Needs a domain admin sign-in, so use it with -RunAsUser from a remote session. Add -CheckOnly to test the sign-in and change nothing.'
+    Write-UiParam '-RepairKeytab' 'Do not install anything. Where the keytab is empty or missing, run the vendor setupKerberos.ps1 to write a new Kerberos keytab (this resets the connector AD account password), then restart the Kerberos service. A keytab that holds keys is left as it is. Needs a domain admin sign-in, so use it with -RunAsUser (or -RunAsTask) from a remote session: then the keytab is checked first, as the signed-in account, and the one-time task under that account is started only where the keytab is empty or missing; where it holds keys, or the server lacks what a repair needs (the Kerberos Auth service, the vendor script, ktpass, the ActiveDirectory module), no task is started and that account is not used. Add -CheckOnly to check and change nothing.'
     Write-UiParam '-AuditLog <path>' 'Append-only audit log (see LOGGING). File or folder: a folder gets connector-upgrade-audit.log; missing folders are made. Default: Logs\connector-upgrade-audit.log beside this script.'
     Write-UiParam '-ErrorLog <path>' 'Error log, appended (see LOGGING). File or folder: a folder gets connector-upgrade-errors.log; missing folders are made. Default: Logs\connector-upgrade-errors.log beside this script.'
     Write-UiParam '-Help' 'Show this help.'
@@ -199,14 +199,14 @@ function Show-Help {
     Write-UiCmd "Select-String -Path .\Logs\connector-upgrade-audit.log ' outcome=FAILED ' |"
     Write-UiCmd '    Select-Object -Last 5 -ExpandProperty Line'
     Write-UiSection 'OUTPUT'
-    Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. When the work runs in the run-as task (-RunAsTask or -RunAsUser; not a certificate repair, which runs without it, nor an upgrade with -Schedule, where -RunAsUser is the scheduled job''s account), also a line RUNAS_TASK_STARTED once that task has started, which the orchestrator waits for; when it could not be started, the RESULT_JSON line carries TaskNotStarted (true). Where -AllowPasswordsInEventLog let the run go on, the result names the event logs that may keep the passwords (PasswordsInEventLog), and carries PasswordsInPowerShellLog (true) when the PowerShell event log is one of them. Exit code 0 = success, 1 = failed.'
+    Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. When the work runs in the run-as task (-RunAsTask or -RunAsUser; not a certificate repair, which runs without it, nor an upgrade with -Schedule, where -RunAsUser is the scheduled job''s account), also a line RUNAS_TASK_STARTED once that task has started, which the orchestrator waits for. When the task could not be started, the RESULT_JSON line carries TaskNotStarted: true where Windows refused to register it with the account given (the one step that hands Windows the account''s password), false where it was not started for a reason of this server''s own, which no wrong password causes (an earlier run''s task still running here, the staging folder not locked, and the like). When the domain refused the service account''s sign-in in the live check of Install-AccessConnector.ps1, the result carries ServiceAccountRejected (true), taken from the object that script leaves, not from its text; when that script left none (one before 1.6.0) and its dry run failed with that check asked for, ServiceAccountUnknown (true). Where -AllowPasswordsInEventLog let the run go on, the result names the event logs that may keep the passwords (PasswordsInEventLog), and carries PasswordsInPowerShellLog (true) when the PowerShell event log is one of them. Exit code 0 = success, 1 = failed.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog; default Logs\connector-upgrade-audit.log beside this script): one key=value line per run, appended, never truncated, under a header line written once when the file is made. A run refused for its switches says why in its detail. Error log (-ErrorLog; default Logs\connector-upgrade-errors.log): the detail of each failure, one line each, appended; where an error was caught, also its line, statement and call stack. Passwords are masked in both, as on screen, also where the white space inside one was changed (two spaces made one, a tab, a line break). A password shorter than 4 characters, or of only white space, is masked only in the vendor installer''s logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
     Write-UiText 'With -AllowPasswordsInEventLog, on a server where a policy below is on, the audit line has allowPasswordsInEventLog= with the policies, and the result says where the passwords may be kept. When the work runs in the run-as task (-RunAsTask, -RunAsUser), the result relayed from the task also names the logs this script found before starting it: the task runs under another account, and a keytab repair checks no policy there.'
     Write-UiSection 'NOTES - PASSWORDS AND EVENT LOGS'
     Write-UiText 'The vendor installer takes the configuration file, PFX, service account and proxy passwords only on its command line. Two Windows policies keep them after the run: "Include command line in process creation events", which writes the command line of every new process to the Security event log (event 4688), and PowerShell module logging, which writes the parameters of the commands this script uses to the PowerShell event log. Those logs are kept, are often forwarded to a central log, and nothing removes the passwords from them.'
-    Write-UiText 'So by default this script refuses an install or upgrade, a dry run too, before any password is read, where either policy is on: Blocked, or DryRunFailed in a dry run. Module logging also stops a repair that reads a password (a certificate repair, and a keytab repair started with -RunAsTask or -RunAsUser); the process command lines do not, because a repair gives none of the passwords typed for the run to a command line.'
+    Write-UiText 'So by default this script refuses an install or upgrade, a dry run too, before any password is read, where either policy is on: Blocked, or DryRunFailed in a dry run. Module logging also stops a repair that reads a password (a certificate repair, and a keytab repair started with -RunAsTask or -RunAsUser on a server whose keytab is empty or missing; on any other server that keytab repair ends before a password is read); the process command lines do not, because a repair gives none of the passwords typed for the run to a command line.'
     Write-UiText 'That stops a run on servers hardened to a baseline that turns on command lines in process creation events (for example the CIS Benchmarks and DISA STIGs for Windows Server) or PowerShell module logging; where a domain Group Policy sets it, so turning it off here is undone at the next policy refresh or not allowed by change control; and where the security team is alerted when it changes. There, have the policy lifted for this server during the run, or accept the record with -AllowPasswordsInEventLog and change the passwords afterwards.'
     Write-UiText 'This script cannot see Sysmon or endpoint security software, which can record the same command line whatever this switch says.'
     Write-UiSection 'REQUIREMENTS'
@@ -577,22 +577,38 @@ function Backup-Keytab { param([string]$Root, [string]$Here)
         return $dest
     } catch { return $null }
 }
+function Get-KeytabRepairPlan {
+    # What a keytab repair would do on this server, from what any elevated sign-in can read (no
+    # domain access is needed). State: Get-ConnectorState. Problems: what keeps a repair from
+    # running here at all, the checks that need no domain, in this order: the Kerberos Auth service
+    # installed, the vendor setupKerberos.ps1, ktpass.exe, the ActiveDirectory module. Needed: no
+    # problem and the keytab empty or missing (under 32 bytes, or -1 when there is no file); a
+    # keytab that holds keys is never repaired, because a repair resets the AD account password.
+    # Used before the run-as task is started (1.6.0: the task, and with it the domain admin
+    # account, only where the keytab needs repair) and by Invoke-KeytabRepair, in that task.
+    $st = Get-ConnectorState
+    $vendor = Join-Path $st.InstallRoot 'Support\scripts\setupKerberos.ps1'
+    $problems = @()
+    if (-not @($st.Services | Where-Object { $_.Key -eq 'KerberosAuthService' }).Count) { $problems += 'the Kerberos Auth service is not installed on this server' }
+    if (-not (Test-Path -LiteralPath $vendor)) { $problems += "the vendor script was not found: $vendor" }
+    if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\ktpass.exe'))) { $problems += 'ktpass.exe is not on this server (Windows feature RSAT-ADDS-Tools)' }
+    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) { $problems += 'the ActiveDirectory PowerShell module is not installed (Windows feature RSAT-AD-PowerShell)' }
+    return [pscustomobject]@{ State = $st; Problems = @($problems); Needed = ((@($problems).Count -eq 0) -and ($st.KeytabBytes -lt 32)) }
+}
 function Invoke-KeytabRepair { param([string]$Here, [string]$LogDir, [bool]$Check)
     # Runs in a domain admin sign-in. Writes a new Kerberos keytab with the vendor script
     # (which resets the connector's AD account password) and restarts the Kerberos service.
     # Returns the process exit code.
     $result = [ordered]@{ Status='Pending'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=''; DryRun=$Check }
-    $before = Get-ConnectorState; $result.Before = $before; $result.After = $before
+    $plan = Get-KeytabRepairPlan
+    $before = $plan.State; $result.Before = $before; $result.After = $before
     $root = $before.InstallRoot
     $conf = Join-Path $root 'Kerberos Auth Service\conf'
     $vendor = Join-Path $root 'Support\scripts\setupKerberos.ps1'
     $account = ([string]$env:COMPUTERNAME).ToLower()
-    Say ("Keytab repair on {0}, running as {1}. The keytab is {2} bytes now." -f $env:COMPUTERNAME, $before.WhoAmI, $before.KeytabBytes)
-    $problems = @()
-    if (-not @($before.Services | Where-Object { $_.Key -eq 'KerberosAuthService' }).Count) { $problems += 'the Kerberos Auth service is not installed on this server' }
-    if (-not (Test-Path -LiteralPath $vendor)) { $problems += "the vendor script was not found: $vendor" }
-    if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\ktpass.exe'))) { $problems += 'ktpass.exe is not on this server (Windows feature RSAT-ADDS-Tools)' }
-    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) { $problems += 'the ActiveDirectory PowerShell module is not installed (Windows feature RSAT-AD-PowerShell)' }
+    # a check (-CheckOnly) is said to be one (1.6.0; before, 'Keytab repair on' for a check too)
+    Say ("{0} on {1}, running as {2}. The keytab is {3} bytes now." -f $(if ($Check) { 'Keytab check' } else { 'Keytab repair' }), $env:COMPUTERNAME, $before.WhoAmI, $before.KeytabBytes)
+    $problems = @($plan.Problems)
     if (-not $Check -and $before.WhoAmI -match '(?i)^nt authority\\') { $problems += 'a built-in service account cannot reset the AD account password; use a domain admin account' }
     if (-not $problems.Count) {
         if (Test-DomainReach) {
@@ -605,13 +621,19 @@ function Invoke-KeytabRepair { param([string]$Here, [string]$LogDir, [bool]$Chec
             }
             try {
                 $u = Get-ADUser -Identity $account -Properties PasswordLastSet -ErrorAction Stop
-                Say ("AD account '{0}' exists; its password was last set {1}. The repair resets it." -f $u.SamAccountName, $u.PasswordLastSet)
-            } catch { Say ("AD account '{0}' was not found; the vendor script creates it." -f $account) 'WARN' }
+                # What is true for this server: a keytab that holds keys is left alone below, and
+                # with it the account (before 1.6.0 the line said the repair resets it, either way).
+                if ($before.KeytabBytes -ge 32) { Say ("AD account '{0}' exists; its password was last set {1}. The keytab on this server holds keys, so the account is left as it is." -f $u.SamAccountName, $u.PasswordLastSet) }
+                else { Say ("AD account '{0}' exists; its password was last set {1}. A repair resets it." -f $u.SamAccountName, $u.PasswordLastSet) }
+            } catch {
+                if ($before.KeytabBytes -ge 32) { Say ("AD account '{0}' was not found. The keytab on this server holds keys, so this run leaves it as it is." -f $account) 'WARN' }
+                else { Say ("AD account '{0}' was not found; the vendor script creates it." -f $account) 'WARN' }
+            }
         } else { $problems += "this sign-in ($($before.WhoAmI)) cannot query Active Directory: $($script:DomainReachDetail)" }
     }
     if ($problems.Count) {
         $result.Status = $(if ($Check) { 'DryRunFailed' } else { 'Blocked' }); $result.Message = ($problems -join '; ')
-        Write-ErrorEntry ("Keytab repair not started: " + $result.Message + ". Nothing was changed.") 'keytab'
+        Write-ErrorEntry ($(if ($Check) { 'Keytab check: a real run would not repair this server: ' } else { 'Keytab repair not started: ' }) + $result.Message + ". Nothing was changed.") 'keytab'
         Write-Result -Result ([pscustomobject]$result) -LogDir $null
         Write-AuditEntry 'FAILED' 'keytab' $result.Message
         return 1
@@ -893,7 +915,7 @@ function Read-VendorCertOutput { param([string]$Text, [securestring]$Password)
     # Service', which it does whenever its configuration step (which holds the import) fails. Its
     # exit code is NOT a sign of failure: with -updateConfiguration the last thing it runs is the
     # service wrapper's "install", which reports an error because the service already exists.
-    # Both are read from the output as it came, before any password is masked in it (1.5.7):
+    # Both are read from the output as it came, before any password is masked in it (1.6.0):
     # a password that is part of those words ('EXIT', 'Service') would hide them, and a change that
     # worked would be taken for one that did not run to its end, or a failed one for a success.
     # Text: the output with the PFX password ($Password) masked whatever its length, then every
@@ -1364,7 +1386,7 @@ function Write-Result { param($Result, [string]$LogDir)
     if ($script:PasswordLogNote -and $Result.PSObject.Properties['Message']) {
         $Result.Message = (@([string]$Result.Message, $script:PasswordLogNote) | Where-Object { $_ }) -join '; '
         $Result | Add-Member -NotePropertyName 'PasswordsInEventLog' -NotePropertyValue @($script:PasswordLogs) -Force
-        # PasswordsInPowerShellLog (1.5.7), only when it is so: the PowerShell event log is one of
+        # PasswordsInPowerShellLog (1.6.0), only when it is so: the PowerShell event log is one of
         # them, said apart from its name, which is masked below with the rest of the result, so a
         # password that is part of the name ('Shell', 'event') cannot hide it from the orchestrator,
         # whose advice then names the run-as account's password too.
@@ -1383,7 +1405,7 @@ function Add-TaskPasswordLog { param([string]$Json)
     # task's account. So this process's logs are added to the result's PasswordsInEventLog, and
     # the note in its message names them all, once. A result that names them all already, and
     # anything that is not a result with a message, is relayed as it is. PasswordsInPowerShellLog
-    # (1.5.7): kept as the task gave it, and set where this process's own logs hold the PowerShell
+    # (1.6.0): kept as the task gave it, and set where this process's own logs hold the PowerShell
     # event log (Test-PowerShellLogListed), from its own list: the task's log names are masked.
     if (-not $script:PasswordLogNote) { return $Json }
     try { $r = $Json | ConvertFrom-Json } catch { return $Json }
@@ -1552,6 +1574,48 @@ $needSvc = [bool](@($job.Services) | Where-Object { $_ -in 'KerberosAuthService'
 $needProxy = [bool]($job.ProxyHost -and $job.ProxyUser)
 if ($job.InstallDir) { $script:JobInstallDir = [string]$job.InstallDir }
 
+# ---- keytab repair through the run-as task (-RunAsTask, -RunAsUser): the keytab is checked here
+# first, as this sign-in (1.6.0; before, every connector got the task). The one-time task under
+# the domain admin account is registered only where the keytab is empty or missing. A keytab that
+# holds keys is left as it is and no task is started, so the domain admin account is not used on
+# this server; a server a repair cannot run on (Get-KeytabRepairPlan: no Kerberos Auth service,
+# the vendor script, ktpass or the ActiveDirectory module missing) is refused here, as the task
+# would refuse it. A dry run (-CheckOnly) does the same: it tests the account only where a real
+# run would use it. All before the event-log check and before standard input is read, so on such
+# a server the account's password is not even read. In the task, Invoke-KeytabRepair checks it all
+# again, with the domain checks that this sign-in cannot make.
+if ($RepairKeytab -and ($RunAsTask -or $RunAsUser)) {
+    $kp = Get-KeytabRepairPlan
+    $kst = $kp.State
+    $ktSize = $(if ($kst.KeytabBytes -lt 0) { 'missing' } else { "$($kst.KeytabBytes) bytes" })
+    if (-not $kp.Needed) {
+        $kres = [ordered]@{ Status='Pending'; Computer=$env:COMPUTERNAME; Before=$kst; After=$kst; InstallerExit=$null; PatchExit=$null; Message=''; DryRun=[bool]$CheckOnly }
+        Say ("Keytab check on {0}, running as {1}, before any task is started: the keytab is {2}." -f $env:COMPUTERNAME, $kst.WhoAmI, $ktSize)
+        if (@($kp.Problems).Count) {
+            $kres.Status = $(if ($CheckOnly) { 'DryRunFailed' } else { 'Blocked' }); $kres.Message = (@($kp.Problems) -join '; ')
+            Write-ErrorEntry ($(if ($CheckOnly) { 'Keytab check: a real run would not repair this server: ' } else { 'Keytab repair not started: ' }) + $kres.Message + ". Nothing was changed.") 'keytab'
+            Write-Result -Result ([pscustomobject]$kres) -LogDir $null
+            Write-AuditEntry 'FAILED' 'keytab' $kres.Message
+            exit 1
+        }
+        if ($CheckOnly) {
+            $kres.Status = 'DryRunPassed'
+            Say ("Check only: the keytab already holds keys ({0} bytes), so a real run leaves this server alone and starts no task here. Nothing was changed." -f $kst.KeytabBytes) 'OK'
+            Write-Result -Result ([pscustomobject]$kres) -LogDir $null
+            Write-AuditEntry 'SUCCESS' 'keytab' ("check only: keytab holds keys ($($kst.KeytabBytes) bytes); no task started")
+        } else {
+            $kres.Status = 'Success'; $kres.Message = "keytab already usable ($($kst.KeytabBytes) bytes); not changed, no task started"
+            Say ("The keytab on this server already holds keys ({0} bytes), so it is left as it is: no task was started and the domain admin account was not used here. Nothing was changed." -f $kst.KeytabBytes) 'OK'
+            Write-Result -Result ([pscustomobject]$kres) -LogDir $null
+            Write-AuditEntry 'SUCCESS' 'keytab' $kres.Message
+        }
+        exit 0
+    }
+    # (the event-log check and the staging folder lock, before the task, can still refuse it)
+    if ($CheckOnly) { Say ("Keytab check on {0}: the keytab is {1}, so the check goes on in a one-time task under the domain admin account, which it tests, unless a check before that task refuses it." -f $env:COMPUTERNAME, $ktSize) }
+    else { Say ("Keytab check on {0}: the keytab is {1}, so the repair goes on, in a one-time task under the domain admin account, unless a check before that task refuses it." -f $env:COMPUTERNAME, $ktSize) }
+}
+
 # ---- a server that records command parameters, or the command lines of new processes, would
 # keep the passwords. Refused (Get-PasswordLogCheck), unless -AllowPasswordsInEventLog, here or in
 # the job, accepts that. Only an install gives them to the vendor installer on its command line
@@ -1653,6 +1717,15 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
     $asSystem = ([string]$RunAsUser -match '(?i)^(nt authority\\)?(system|localsystem|local service|network service)$')
     $runPlain = $null; $madeSecrets = $false; $madeTask = $false
     $startError = $null
+    # Set only while Register-ScheduledTask is given the account and its password, the one step
+    # here that hands them to Windows, which checks them (1.6.0): a failure there is what
+    # TaskNotStarted (true) says, and what the orchestrator stops on, in a dry run too, so that the
+    # password is not tried on each connector. Any other failure here (no account or password given,
+    # an earlier run's task still running on this server, the old task not removed, the staging
+    # folder not locked, the secrets file not written) tried no account, and Start-ScheduledTask
+    # comes after Windows accepted it: no wrong password causes either, so each is this server's own
+    # (TaskNotStarted false), which a dry run goes on after. A real run stops on both, as before.
+    $accountTried = $false
     try {
         if (-not $RunAsUser) { throw 'no account was given for the task' }
         if ($asSystem -and -not ($job.DryRun -or ($RepairKeytab -and $CheckOnly))) { throw 'a built-in service account is allowed for a dry run only' }
@@ -1699,7 +1772,9 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
             $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
             Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force -ErrorAction Stop | Out-Null
         } else {
+            $accountTried = $true
             Register-ScheduledTask -TaskName $taskName -Action $action -User $RunAsUser -Password $runPlain -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+            $accountTried = $false
         }
         $madeTask = $true
         $runPlain = $null
@@ -1714,16 +1789,21 @@ if (($RunAsTask -or $RunAsUser) -and -not $RepairCertificate -and -not $schedule
         $startWhy = ((Protect-Text ([string]$startError.Exception.Message)) -replace '\s+', ' ').Trim()
         $msg = Protect-Text ("Could not start the task as $RunAsUser" + ': ' + $startWhy)
         Write-ErrorEntry $msg 'runas' -Record $startError
-        # TaskNotStarted, apart from the message, is what the orchestrator stops on (1.5.7): the
+        # TaskNotStarted, apart from the message, is what the orchestrator stops on (1.6.0): the
         # message is masked, so a password that is one of its words ('task', 'start') would hide it.
-        Write-Result -Result ([pscustomobject]@{ Status='Error'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$msg; TaskNotStarted=$true }) -LogDir $null
+        # True only where Windows was given the account and refused the task ($accountTried, above);
+        # false, not left out, for any other failure: the field itself, true or false, tells the
+        # orchestrator that the task was not started, which stops a real run as before (with
+        # -Parallel the connectors not yet started are left alone), while it judges a result
+        # without the field (a helper before 1.6.0) by its message, which starts the same way.
+        Write-Result -Result ([pscustomobject]@{ Status='Error'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=$msg; TaskNotStarted=[bool]$accountTried }) -LogDir $null
         Write-AuditEntry 'FAILED' 'runas' $msg
         exit 1
     }
 
     # The line the orchestrator waits for (Wait-RunAsTaskStart), written as it is: the message
     # below is masked, so a password that is one of its words ('task', 'server') would hide it.
-    # It holds these fixed words only. (1.5.7; before, the orchestrator read the message.)
+    # It holds these fixed words only. (1.6.0; before, the orchestrator read the message.)
     Write-Host 'RUNAS_TASK_STARTED'
     Say "The work is running on this server as a scheduled task under $RunAsUser. Its output follows."
     $script:RunAsSawResult = $false; $script:RunAsStatus = ''
@@ -2031,6 +2111,10 @@ if ($domainOk -and $needSvc -and $job.ServiceAccount -and -not $asLocalSystem) {
 Say ("Running Install-AccessConnector.ps1 (installer {0}{1})..." -f $job.Installer, $(if ($job.DryRun) { ', DRY RUN' } else { '' }))
 $global:LASTEXITCODE = $null
 $script:RealRunNote = ''
+# What the wrapper tells this script apart from its text (1.6.0): an object it makes anew at the
+# start of each of its runs, so it is cleared here first; still missing afterwards when the
+# wrapper did not say (one before 1.6.0).
+$global:InstallAccessConnectorResult = $null
 try {
     & $installScript @splat 2>&1 | ForEach-Object {
         $relayStyle = $script:ui.Text; if ($_ -is [System.Management.Automation.ErrorRecord]) { $relayStyle = $script:ui.Warn }
@@ -2047,6 +2131,18 @@ try {
 Protect-LogFolder $logDir
 $okCodes = 0, 3010, 1641
 $installOk = ($result.InstallerExit -in $okCodes)
+# The service account refused by the domain in the wrapper's live check (-ValidateServiceAccount),
+# from the object the wrapper leaves (1.6.0), never from its text, which is masked: a password that
+# is a word of that text would hide it. Carried in the result as ServiceAccountRejected (a JSON
+# true, which masking leaves whole). A dry run stops the group's other connectors on it (the
+# orchestrator), so that the password is not tried on each; trying it again could lock the account.
+# A wrapper that left no object (one before 1.6.0) does not say. Where its live check was asked for
+# and its dry run failed, the result carries ServiceAccountUnknown instead, and the orchestrator
+# stops as for a refusal: the safe side, as a dry run whose pre-flight failed (DryRunFailed) stopped
+# its group before 1.6.0.
+$wrapperSaid = $global:InstallAccessConnectorResult
+$svcRejected = [bool]($null -ne $wrapperSaid -and $wrapperSaid.ServiceAccountRejected -eq $true)
+$svcUnknown = [bool]($null -eq $wrapperSaid -and $splat.ValidateServiceAccount -and $job.DryRun -and -not $installOk)
 # Install-AccessConnector.ps1 also returns non-zero when the installer itself succeeded but one of
 # its checks afterwards did not (a service slow to start, the keytab step). The connector is then
 # already upgraded, so the patch and the health check below must still run.
@@ -2073,6 +2169,9 @@ if ($job.DryRun) {
         }
     } catch { }
     if ($installOk) { $result.Status = 'DryRunPassed'; if ($script:RealRunNote) { $result.Message = $script:RealRunNote } } else { $result.Status = 'DryRunFailed'; $result.Message = "pre-flight exit $($result.InstallerExit)" + $(if ($script:RealRunNote) { '; ' + $script:RealRunNote } else { '' }) }
+    # the two marks (above), apart from the message, which only shows them
+    if ($svcRejected -and -not $installOk) { $result['ServiceAccountRejected'] = $true; $result.Message += "; the domain refused the service account's sign-in" }
+    if ($svcUnknown) { $result['ServiceAccountUnknown'] = $true; $result.Message += '; the installer script did not say whether the domain refused the service account' }
     $result.After = Get-ConnectorState
     Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
     if ($installOk) { Write-AuditEntry 'SUCCESS' 'dryrun' } else { Write-AuditEntry 'FAILED' 'dryrun' $result.Message }
@@ -2081,6 +2180,8 @@ if ($job.DryRun) {
 
 if (-not $installOk) {
     $result.Status = 'Failed'; $result.Message = "installer exit $($result.InstallerExit)"
+    # a real run stops at any failure anyway; the mark lets the orchestrator say why (1.6.0)
+    if ($svcRejected) { $result['ServiceAccountRejected'] = $true; $result.Message += "; the domain refused the service account's sign-in" }
     Write-ErrorEntry ("Installer failed with exit code " + $result.InstallerExit + ". See the audit and MSI logs in $logDir.") 'install'
     $put = @(Restore-AfterFailedInstall -Before $before -KeytabCopy $ktCopy -Since $installStarted)
     foreach ($note in $put) { Say ("After the failed install: " + $note) 'WARN' }
