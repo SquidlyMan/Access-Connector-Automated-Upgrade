@@ -212,6 +212,33 @@ Invoke-TestCase 'top-level settings of an existing file are carried; only the fi
     Assert-Equal (@($back.StagingFolders) -join '|') 'Deploy/AccessConnector|\\fileserver.example.local\Deploy\AccessConnector' 'StagingFolders'
     Assert-Equal $back.CentralLogRoot 'Logs\Fleet' 'CentralLogRoot'
 }
+Invoke-TestCase '1.7.0 (build contract 2.2.5, section 7 case 77): StepInstallers of an existing file is carried (text and table items), written after JavaPatchDir with its comment block, and reads back equal; a new file gets the commented example; the top-level keys an import carries include it' {
+    Assert-Equal ((Get-FleetImportTopKeys) -join ',') 'StagingRoot,StagingFolders,CentralLogRoot,InstallScript,JavaPatchDir,StepInstallers' 'Get-FleetImportTopKeys'
+    $steps = @('Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe', [ordered]@{ Installer = 'Installers\step2.exe'; InstallerVersion = '24.12.1.0' })
+    $old = [ordered]@{ InstallScript = 'Silent Install\Install-AccessConnector.ps1'; JavaPatchDir = 'Installers\Java4shellPatch'; StepInstallers = $steps; Tenants = @() }
+    $text = ConvertTo-FleetFileText -Tenants $rtConv.Tenants -TopLevel $old -Source 'roundtrip.csv' -Generator $gen -Stamp $stamp
+    $iJ = $text.IndexOf("    JavaPatchDir   = 'Installers\Java4shellPatch'"); $iC = $text.IndexOf('    # StepInstallers (optional): installers of in-between versions, for connectors whose'); $iS = $text.IndexOf('    StepInstallers = @('); $iT = $text.IndexOf('    Tenants = @(')
+    Assert-True ($iJ -gt 0 -and $iC -gt $iJ -and $iS -gt $iC -and $iT -gt $iS) "the order JavaPatchDir, the comment block, StepInstallers, Tenants: $iJ $iC $iS $iT"
+    $back = Import-PowerShellDataFile -LiteralPath (Write-FleetText 'steps-carried.psd1' $text)
+    Assert-None @(Compare-FleetData -Tenants $rtConv.Tenants -TopLevel $old -Actual $back) 'differences'
+    Assert-Equal (@($back.StepInstallers)[0]) 'Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe' 'the text item'
+    Assert-Equal "$(@($back.StepInstallers)[1].Installer)|$(@($back.StepInstallers)[1].InstallerVersion)" 'Installers\step2.exe|24.12.1.0' 'the table item'
+    # a single text is carried as written
+    $one = [ordered]@{ InstallScript = 'Silent Install\Install-AccessConnector.ps1'; StepInstallers = 'Installers\Access-Connector-Installer-24.12.1.0.exe' }
+    $back = Import-PowerShellDataFile -LiteralPath (Write-FleetText 'steps-one.psd1' (ConvertTo-FleetFileText -Tenants $rtConv.Tenants -TopLevel $one -Source 'roundtrip.csv' -Generator $gen -Stamp $stamp))
+    Assert-Equal (@($back.StepInstallers) -join '|') 'Installers\Access-Connector-Installer-24.12.1.0.exe' 'a single text'
+    Assert-None @(Compare-FleetData -Tenants $rtConv.Tenants -TopLevel $one -Actual $back) 'differences (a single text)'
+    # a new file: the comment block and the commented example, the same lines as fleet.example.psd1
+    $text = ConvertTo-FleetFileText -Tenants $rtConv.Tenants -TopLevel $null -Source 'roundtrip.csv' -Generator $gen -Stamp $stamp
+    $want = @('    # StepInstallers (optional): installers of in-between versions, for connectors whose', "    # version has no listed direct upgrade to their group's installer (the supported paths",
+        '    # are in upgrade-paths.psd1 beside the scripts). Each run takes one step per connector', '    # and ends with RUN AGAIN; run the same command again. Paths are relative to the staging',
+        '    # root; a file whose name carries no version is given as a table. Not used with', '    # -Mode Stage, and no step is taken with -Parallel.', '    # StepInstallers = @(',
+        "    #     'Installers\<installer of an in-between version>.exe'", "    #     @{ Installer = 'Installers\<installer>.exe'; InstallerVersion = '<its version>' }", '    # )')
+    Assert-True ($text.Contains(($want -join "`r`n"))) 'a new file: the comment block and the commented example'
+    $ex = [IO.File]::ReadAllText($example) -replace "`r`n", "`n"
+    Assert-True ($ex.Contains(($want -join "`n"))) 'fleet.example.psd1 has the same block'
+    Assert-True (-not (Import-PowerShellDataFile -LiteralPath (Write-FleetText 'steps-new.psd1' $text)).ContainsKey('StepInstallers')) 'a new file has no StepInstallers setting'
+}
 Invoke-TestCase 'Compare-FleetData finds a changed value, a changed type and a missing connector' {
     $text = ConvertTo-FleetFileText -Tenants $rtConv.Tenants -TopLevel $exTop -Source 'x' -Generator $gen -Stamp $stamp
     $t1 = $text.Replace("Name                = 'TENANT2'", "Name                = 'TENANT3'")

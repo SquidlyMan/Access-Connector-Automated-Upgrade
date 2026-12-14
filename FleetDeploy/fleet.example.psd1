@@ -29,6 +29,17 @@
     # for connector 26.05 and 26.10). Leave it out for versions that do not need it.
     JavaPatchDir   = 'Installers\Java4shellPatch'
 
+    # StepInstallers (optional): installers of in-between versions, for connectors whose
+    # version has no listed direct upgrade to their group's installer (the supported paths
+    # are in upgrade-paths.psd1 beside the scripts). Each run takes one step per connector
+    # and ends with RUN AGAIN; run the same command again. Paths are relative to the staging
+    # root; a file whose name carries no version is given as a table. Not used with
+    # -Mode Stage, and no step is taken with -Parallel.
+    # StepInstallers = @(
+    #     'Installers\<installer of an in-between version>.exe'
+    #     @{ Installer = 'Installers\<installer>.exe'; InstallerVersion = '<its version>' }
+    # )
+
     # Each entry below is a CONNECTOR GROUP: connectors that get the same installer,
     # configuration file, services and certificate. Usually that is every connector of
     # a tenant. To give one connector, or a few, different services, put them in an

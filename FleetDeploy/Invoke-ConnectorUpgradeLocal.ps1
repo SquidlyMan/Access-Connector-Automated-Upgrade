@@ -35,7 +35,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.6.0'
+$script:Version  = '1.7.0'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -139,8 +139,9 @@ function Show-Help {
     Write-UiText 'Runs on an Access Connector server: upgrades the connector to the staged installer version, applies the Java4Shell patch (HW-283446) when the job asks for it, and checks health.'
     Write-UiText 'After an upgrade of a connector with the Kerberos Auth service and a PFX, it also puts the PFX certificate back: the vendor installer does not carry it through an upgrade and makes a certificate of its own instead. (Proven inside one real upgrade; -RepairCertificate uses the same routine.)'
     Write-UiSection 'DESCRIPTION'
-    Write-UiText 'Reads a job file written by Invoke-AccessConnectorUpgrade.ps1, runs Install-AccessConnector.ps1 from the same folder against locally staged files, then runs the vendor Java4shellPatch.bat and confirms the connector services are running with -XX:-UseBASE64Intrinsics active.'
+    Write-UiText 'Reads a job file written by Invoke-AccessConnectorUpgrade.ps1 and runs Install-AccessConnector.ps1 from the same folder against locally staged files. When the job asks for it, it then applies the hotfix in JavaPatchDir (the vendor Java4shellPatch.bat) after the install. It confirms the connector services are running and, where it applied the hotfix, that -XX:-UseBASE64Intrinsics is active.'
     Write-UiText 'The job file can also carry installer settings from the fleet file (install folder, FIPS mode, service ports, outbound proxy); they are passed to Install-AccessConnector.ps1 unchanged. A connector already installed with a different FIPS setting is refused: FIPS mode cannot be changed after install.'
+    Write-UiText 'The job file can also carry the supported upgrade paths (UpgradePaths), the step a run takes toward the group''s installer (StepVersion, NextStep), and -ForceUninstallAndReinstall and -RemoveJava. They are passed to Install-AccessConnector.ps1, which decides again with what it reads on this server. With the path data the hotfix runs only on a current-generation connector whose version the data lists for it; without the path data, after every install of the current generation.'
     Write-UiText 'Secrets arrive on standard input (SSH mode), as SecureString parameters (WinRM mode), from hidden prompts (-Prompt) or from a secrets file for a scheduled task, encrypted for this server (machine-scope data protection), readable by Administrators and SYSTEM only and deleted when the task reads it.'
     Write-UiSection 'PARAMETERS'
     Write-UiParam '-JobFile <path>' 'Job JSON staged beside this script. Default: job.json in this script folder.'
@@ -200,6 +201,7 @@ function Show-Help {
     Write-UiCmd '    Select-Object -Last 5 -ExpandProperty Line'
     Write-UiSection 'OUTPUT'
     Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. When the work runs in the run-as task (-RunAsTask or -RunAsUser; not a certificate repair, which runs without it, nor an upgrade with -Schedule, where -RunAsUser is the scheduled job''s account), also a line RUNAS_TASK_STARTED once that task has started, which the orchestrator waits for. When the task could not be started, the RESULT_JSON line carries TaskNotStarted: true where Windows refused to register it with the account given (the one step that hands Windows the account''s password), false where it was not started for a reason of this server''s own, which no wrong password causes (an earlier run''s task still running here, the staging folder not locked, and the like). When the domain refused the service account''s sign-in in the live check of Install-AccessConnector.ps1, the result carries ServiceAccountRejected (true), taken from the object that script leaves, not from its text; when that script left none (one before 1.6.0) and its dry run failed with that check asked for, ServiceAccountUnknown (true). Where -AllowPasswordsInEventLog let the run go on, the result names the event logs that may keep the passwords (PasswordsInEventLog), and carries PasswordsInPowerShellLog (true) when the PowerShell event log is one of them. Exit code 0 = success, 1 = failed.'
+    Write-UiText 'The result also carries Action (what the installer script decided), Refusal (why a connector was refused, nothing touched: Blocked), Generation, NextStep and the message RUN AGAIN after an in-between step, RestartNeeded (status RestartNeeded: the uninstall needs a restart, nothing installed), PatchDue and PatchApplied, JavaRemoved, JavaLeft and Warnings.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog; default Logs\connector-upgrade-audit.log beside this script): one key=value line per run, appended, never truncated, under a header line written once when the file is made. A run refused for its switches says why in its detail. Error log (-ErrorLog; default Logs\connector-upgrade-errors.log): the detail of each failure, one line each, appended; where an error was caught, also its line, statement and call stack. Passwords are masked in both, as on screen, also where the white space inside one was changed (two spaces made one, a tab, a line break). A password shorter than 4 characters, or of only white space, is masked only in the vendor installer''s logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
@@ -315,36 +317,161 @@ function Write-AuditEntry { param([string]$Outcome, [string]$Stage, [string]$Det
     $script:AuditWritten = $true }
 
 # ------------------------------------------------------------- state checks
-function Get-ConnectorState {
-    $svcMap = @{ DirectorySyncService='AccessDirectorySyncService'; UserAuthService='AccessUserAuthService'
-                 KerberosAuthService='AccessKerberosAuthService'; VirtualAppService='AccessVirtualAppService' }
-    $folderMap = @{ DirectorySyncService='Directory Sync Service'; UserAuthService='User Auth Service'
-                    KerberosAuthService='Kerberos Auth Service'; VirtualAppService='Virtual App Service' }
-    $pkg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-           Where-Object { $_.DisplayName -eq 'Access Connector' } | Select-Object -First 1
-    # Where the connector is installed: the installer's record, the folder the job names, the
-    # folder a connector service runs from, then the default.
-    $root = 'C:\Program Files\Access Connector'
-    $cands = @()
-    if ($pkg -and $pkg.InstallLocation) { $cands += (Join-Path $pkg.InstallLocation 'Access Connector'); $cands += ([string]$pkg.InstallLocation).TrimEnd('\') }
-    if ($script:JobInstallDir) { $cands += (Join-Path $script:JobInstallDir 'Access Connector') }
-    foreach ($sv in @(Get-CimInstance Win32_Service -Filter "Name LIKE 'Access%Service'" -ErrorAction SilentlyContinue)) {
-        if ($sv.Name -in $svcMap.Values -and [string]$sv.PathName -match '^"?(.*?\\Access Connector)\\') { $cands += $Matches[1] }
+# Version texts (1.7.0): the same three functions in the orchestrator, this script and the wrapper.
+function ConvertTo-VersionParts { param([string]$Text)
+    # '22.09.1.25' -> 22,9,1,25; '24.07' -> 24,7. $null for anything that is not two or more
+    # whole numbers separated by dots (white space around it is ignored).
+    $t = ([string]$Text).Trim()
+    if ($t -notmatch '^\d+(\.\d+)+$') { return $null }
+    $parts = @()
+    foreach ($p in $t.Split('.')) { $parts += [int]$p }
+    return ,([int[]]$parts)
+}
+function Compare-VersionText { param([string]$A, [string]$B)
+    # -1, 0 or 1. Every number is compared; the shorter version is padded with zeros. Throws for a
+    # text that is not a version. (The parts are $pa and $pb: PowerShell names ignore case, so $a
+    # would be the [string] parameter $A, and the numbers would become one text.)
+    $pa = ConvertTo-VersionParts $A; $pb = ConvertTo-VersionParts $B
+    if ($null -eq $pa -or $null -eq $pb) { throw ("not a version: '" + $A + "' or '" + $B + "'") }
+    $n = [Math]::Max($pa.Count, $pb.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        $x = 0; if ($i -lt $pa.Count) { $x = $pa[$i] }
+        $y = 0; if ($i -lt $pb.Count) { $y = $pb[$i] }
+        if ($x -lt $y) { return -1 }
+        if ($x -gt $y) { return 1 }
     }
-    foreach ($c in $cands) { if ($c -and ($c -match '\\Access Connector$') -and (Test-Path -LiteralPath (Join-Path $c 'Support'))) { $root = $c; break } }
-    $services = @(); $xml = @()
-    foreach ($k in $svcMap.Keys) {
-        $s = Get-Service -Name $svcMap[$k] -ErrorAction SilentlyContinue
-        if ($s) { $services += [pscustomobject]@{ Key=$k; Name=$s.Name; Status=[string]$s.Status } }
-        $f = Join-Path (Join-Path $root $folderMap[$k]) ($k + '.xml')
+    return 0
+}
+function Test-VersionCovers { param([string]$A, [string]$B)
+    # True when the first min(count A, count B, 3) numbers of the two versions are equal.
+    # ($pa and $pb, not $a and $b: see Compare-VersionText.)
+    $pa = ConvertTo-VersionParts $A; $pb = ConvertTo-VersionParts $B
+    if ($null -eq $pa -or $null -eq $pb) { return $false }
+    $n = [Math]::Min([Math]::Min($pa.Count, $pb.Count), 3)
+    for ($i = 0; $i -lt $n; $i++) { if ($pa[$i] -ne $pb[$i]) { return $false } }
+    return $true
+}
+function Get-UninstallEntries {
+    # The uninstall entries of both registry views (64-bit and WOW6432Node), 1.7.0: the key name,
+    # DisplayName, DisplayVersion, InstallLocation and Publisher of each, nothing else (the
+    # uninstall string is never read). Get-ConnectorState sorts them by the table below.
+    $list = @()
+    foreach ($view in 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+        $top = $null
+        try { $top = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($view) } catch { $top = $null }
+        if ($null -eq $top) { continue }
+        try {
+            foreach ($name in @($top.GetSubKeyNames())) {
+                $k = $null
+                try {
+                    $k = $top.OpenSubKey($name)
+                    if ($null -ne $k) { $list += [pscustomobject]@{ Key = [string]$name; DisplayName = [string]$k.GetValue('DisplayName'); DisplayVersion = [string]$k.GetValue('DisplayVersion'); InstallLocation = [string]$k.GetValue('InstallLocation'); Publisher = [string]$k.GetValue('Publisher') } }
+                } catch { } finally { if ($null -ne $k) { $k.Close() } }
+            }
+        } finally { $top.Close() }
+    }
+    return $list
+}
+function Get-GenerationRow { param([string]$Generation)
+    # The row of the generation table below for a generation key ('current' when none is given).
+    $key = 'current'; if ($Generation) { $key = $Generation }
+    foreach ($g in $ConnectorGenerations) { if ($g.Key -eq $key) { return $g } }
+    return $null
+}
+function Get-GenerationServiceName { param([string]$Generation, [string]$Key)
+    # The name of the service $Key (DirectorySyncService ...) in a generation ('current' when none
+    # is given); '' for a key the table does not have.
+    $row = Get-GenerationRow $Generation
+    if ($row -and $Key) { return [string]$row.Services[$Key] }
+    return ''
+}
+# >>> connector generations (the same text in the wrapper, the helper, the orchestrator and its Discover script)
+$ConnectorGenerations = @(
+    [pscustomobject]@{ Key = 'current'; Product = 'Access Connector'; Folder = 'Access Connector'; RegistryKey = 'SOFTWARE\Omnissa\Access Connector'; Services = [ordered]@{ DirectorySyncService = 'AccessDirectorySyncService'; UserAuthService = 'AccessUserAuthService'; KerberosAuthService = 'AccessKerberosAuthService'; VirtualAppService = 'AccessVirtualAppService' } }
+    [pscustomobject]@{ Key = 'earlier'; Product = 'Workspace ONE Access Connector'; Folder = 'Workspace ONE Access'; RegistryKey = 'SOFTWARE\VMware\Workspace ONE Access'; Services = [ordered]@{ DirectorySyncService = 'DirectorySyncService'; UserAuthService = 'UserAuthService'; KerberosAuthService = 'KerberosAuthService'; VirtualAppService = 'VirtualAppService' } }
+)
+$ConnectorLegacyProducts = @('VMware Identity Manager Connector')
+$ConnectorServiceFolders = [ordered]@{ DirectorySyncService = 'Directory Sync Service'; UserAuthService = 'User Auth Service'; KerberosAuthService = 'Kerberos Auth Service'; VirtualAppService = 'Virtual App Service' }
+# <<< connector generations
+function Get-ConnectorState {
+    # What is installed, for both generations of the table above (1.7.0; before, the current one
+    # only). The connector is the table product with the highest version (one whose version cannot
+    # be read counts lowest); its row is the connector's generation, which decides the folder, the
+    # services the certificate is read from and the version. Products, Legacy and Unknown list the
+    # uninstall entries found: every table product, the legacy family (another product), and a
+    # connector-like entry of a vendor this table does not know. Services: the services of every
+    # generation, by their table names; OtherServices: any other service run from a connector folder.
+    $products = @(); $legacy = @(); $unknown = @()
+    foreach ($e in @(Get-UninstallEntries)) {
+        $dn = [string]$e.DisplayName
+        if (-not $dn) { continue }
+        $row = $null
+        foreach ($g in $ConnectorGenerations) { if ($dn -eq $g.Product) { $row = $g; break } }
+        if ($row) { $products += [pscustomobject]@{ Name = $dn; Version = [string]$e.DisplayVersion; Generation = $row.Key; Key = [string]$e.Key; InstallLocation = [string]$e.InstallLocation } }
+        elseif ($ConnectorLegacyProducts -contains $dn) { $legacy += [pscustomobject]@{ Name = $dn; Version = [string]$e.DisplayVersion } }
+        elseif ($dn -match '(?i)connector' -and [string]$e.Publisher -match '^(?i)\s*(VMware|Omnissa)\b') { $unknown += [pscustomobject]@{ Name = $dn; Version = [string]$e.DisplayVersion; Publisher = [string]$e.Publisher } }
+    }
+    $top = $null
+    foreach ($p in $products) {
+        if ($null -eq $top) { $top = $p; continue }
+        if ($null -eq (ConvertTo-VersionParts $p.Version)) { continue }
+        if ($null -eq (ConvertTo-VersionParts $top.Version) -or (Compare-VersionText $p.Version $top.Version) -gt 0) { $top = $p }
+    }
+    $gen = ''; $genRow = $null
+    if ($top) { $gen = [string]$top.Generation; $genRow = Get-GenerationRow $gen }
+    $cim = @(Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue)
+    $tableNames = @(); foreach ($g in $ConnectorGenerations) { foreach ($k in @($g.Services.Keys)) { $tableNames += [string]$g.Services[$k] } }
+    $services = @()
+    foreach ($g in $ConnectorGenerations) {
+        foreach ($k in @($g.Services.Keys)) {
+            $s = Get-Service -Name $g.Services[$k] -ErrorAction SilentlyContinue
+            if ($s) {
+                $c = @($cim | Where-Object { [string]$_.Name -eq [string]$s.Name }) | Select-Object -First 1
+                $services += [pscustomobject]@{ Key=$k; Name=$s.Name; Status=[string]$s.Status; Generation=$g.Key; StartName=$(if ($c) { [string]$c.StartName } else { '' }) }
+            }
+        }
+    }
+    $other = @()
+    foreach ($c in $cim) {
+        if ($tableNames -contains [string]$c.Name) { continue }
+        if ([string]$c.PathName -match '(?i)^"?(.*?\\(Workspace ONE Access|Access Connector))\\') { $other += [pscustomobject]@{ Name = [string]$c.Name; Status = [string]$c.State; Folder = $Matches[1] } }
+    }
+    # Where the connector is installed: the folder a service of its generation runs from (when that
+    # folder exists), then the installer's record, then the folder the job names (each only where it
+    # holds Support), then the default folder of its generation. No connector: the default.
+    $root = 'C:\Program Files\Access Connector'
+    if ($genRow) {
+        $folder = [string]$genRow.Folder; $found = $null
+        foreach ($k in @($genRow.Services.Keys)) {
+            $c = @($cim | Where-Object { [string]$_.Name -eq [string]$genRow.Services[$k] }) | Select-Object -First 1
+            if ($c -and [string]$c.PathName -match ('^"?(.*?\\' + [regex]::Escape($folder) + ')\\')) {
+                $sf = $Matches[1]
+                if (Test-Path -LiteralPath $sf) { $found = $sf; break }
+            }
+        }
+        if (-not $found) {
+            $cands = @()
+            $loc = ([string]$top.InstallLocation).Trim().TrimEnd('\')
+            if ($loc) { $cands += ($loc + '\' + $folder); if ($loc -match ('\\' + [regex]::Escape($folder) + '$')) { $cands += $loc } }
+            if ($script:JobInstallDir) { $cands += (([string]$script:JobInstallDir).TrimEnd('\') + '\' + $folder) }
+            foreach ($cd in $cands) { if (Test-Path -LiteralPath ($cd + '\Support')) { $found = $cd; break } }
+        }
+        if (-not $found) { $found = 'C:\Program Files\' + $folder }
+        $root = $found
+    }
+    $xml = @()
+    foreach ($k in @($ConnectorServiceFolders.Keys)) {
+        $f = $root + '\' + $ConnectorServiceFolders[$k] + '\' + $k + '.xml'
         if (Test-Path -LiteralPath $f) { $xml += [pscustomobject]@{ Key=$k; Flag=[bool](Select-String -LiteralPath $f -Pattern 'UseBASE64Intrinsics' -Quiet) } }
     }
-    $java = @(Get-CimInstance Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'Access Connector' })
-    $ver = ''; if ($pkg) { $ver = [string]$pkg.DisplayVersion }
-    $keytab = Join-Path $root 'Kerberos Auth Service\conf\krb5.keytab'
-    # the certificate the Kerberos service serves right now (only when that service is running)
+    $java = @(Get-CimInstance Win32_Process -Filter "Name='java.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'Access Connector|Workspace ONE Access' })
+    $ver = ''; $pname = ''; $pcode = ''
+    if ($top) { $ver = [string]$top.Version; $pname = [string]$top.Name; $pcode = [string]$top.Key }
+    $keytab = $root + '\Kerberos Auth Service\conf\krb5.keytab'
+    # the certificate the Kerberos service of the connector's generation serves right now (only
+    # when that service is running)
     $cert = $null
-    if (@($services | Where-Object { $_.Key -eq 'KerberosAuthService' -and $_.Status -eq 'Running' }).Count) {
+    if (@($services | Where-Object { $_.Key -eq 'KerberosAuthService' -and $_.Generation -eq $gen -and $_.Status -eq 'Running' }).Count) {
         $sc = Get-ServedCertificate -Port (Get-EksPort $root) -TimeoutMs 5000
         $cert = [pscustomobject]@{ Ok=$sc.Ok; Thumbprint=$sc.Thumbprint; Subject=$sc.Subject; Issuer=$sc.Issuer; NotAfter=$sc.NotAfter
             Installer=$sc.Installer; NamesServer=(Test-NameCoversServer -Names $sc.Names -Fqdn (Get-ServerFqdn)); Message=$sc.Message }
@@ -359,6 +486,9 @@ function Get-ConnectorState {
         FreeGB = [math]::Round((Get-PSDrive C).Free / 1GB, 1)
         RebootPending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
         WhoAmI = (whoami)
+        Generation = $gen; ProductName = $pname; ProductCode = $pcode
+        Products = @($products | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Version = $_.Version; Generation = $_.Generation } })
+        Legacy = $legacy; Unknown = $unknown; OtherServices = $other
     }
 }
 function Test-DomainReach {
@@ -586,10 +716,17 @@ function Get-KeytabRepairPlan {
     # keytab that holds keys is never repaired, because a repair resets the AD account password.
     # Used before the run-as task is started (1.6.0: the task, and with it the domain admin
     # account, only where the keytab needs repair) and by Invoke-KeytabRepair, in that task.
+    # A connector of the earlier generation is a problem of its own, first (1.7.0): the repair
+    # restarts the Kerberos service by its current-generation name. The Kerberos Auth service counts
+    # only as the one of the connector's own generation (the current one where no connector is
+    # registered): a service left over from the other generation does not. (A service that names
+    # no generation, as in a state read before 1.7.0, counts as before.)
     $st = Get-ConnectorState
     $vendor = Join-Path $st.InstallRoot 'Support\scripts\setupKerberos.ps1'
     $problems = @()
-    if (-not @($st.Services | Where-Object { $_.Key -eq 'KerberosAuthService' }).Count) { $problems += 'the Kerberos Auth service is not installed on this server' }
+    if ($st.Generation -eq 'earlier') { $problems += "this connector is of the earlier generation ($($st.ProductName)); this tool repairs the keytab of the current generation only" }
+    $ownGen = [string]$st.Generation; if (-not $ownGen) { $ownGen = 'current' }
+    if (-not @($st.Services | Where-Object { $_.Key -eq 'KerberosAuthService' -and (-not [string]$_.Generation -or [string]$_.Generation -eq $ownGen) }).Count) { $problems += 'the Kerberos Auth service is not installed on this server' }
     if (-not (Test-Path -LiteralPath $vendor)) { $problems += "the vendor script was not found: $vendor" }
     if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\ktpass.exe'))) { $problems += 'ktpass.exe is not on this server (Windows feature RSAT-ADDS-Tools)' }
     if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) { $problems += 'the ActiveDirectory PowerShell module is not installed (Windows feature RSAT-AD-PowerShell)' }
@@ -823,12 +960,15 @@ function Read-PfxInfo { param([string]$Path, [securestring]$Password)
     } catch { $r.Message = ((Protect-Text ([string]$_.Exception.Message)) -replace '\s+', ' ').Trim() }
     finally { if ($col) { foreach ($c in $col) { try { $c.Reset() } catch { } } } }
     return $r }
-function Test-CertificatePlan { param([string]$Root, [string]$PfxPath, [securestring]$Password, [bool]$Reapply, [int]$WaitSeconds = 60)
+function Test-CertificatePlan { param([string]$Root, [string]$PfxPath, [securestring]$Password, [bool]$Reapply, [int]$WaitSeconds = 60, [string]$ServiceName = 'AccessKerberosAuthService')
     # Everything that can be checked before the certificate is changed. Changes nothing.
+    # $ServiceName (1.7.0): the Kerberos Auth service of the generation Get-ConnectorState reports,
+    # so that on the earlier generation the check of the vendor scripts below says why not.
     $o = [pscustomobject]@{ Problems=@(); Warnings=@(); Pfx=$null; Served=$null; Current=$false; NamesServer=$true; HealthBefore=''; Fqdn=(Get-ServerFqdn) }
     $bat = Join-Path $Root 'Support\installKerberosAuthService.bat'
     $common = Join-Path $Root 'Support\install-common.bat'
-    if (-not (Get-Service -Name AccessKerberosAuthService -ErrorAction SilentlyContinue)) { $o.Problems += 'the Kerberos Auth service is not installed on this server'; return $o }
+    if (-not $ServiceName) { $ServiceName = 'AccessKerberosAuthService' }
+    if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { $o.Problems += 'the Kerberos Auth service is not installed on this server'; return $o }
     if (-not (Test-Path -LiteralPath $PfxPath -PathType Leaf)) { $o.Problems += "the PFX file was not found: $PfxPath"; return $o }
     if (-not $Password -or $Password.Length -eq 0) { $o.Problems += 'no PFX password was given'; return $o }
     $pfx = Read-PfxInfo -Path $PfxPath -Password $Password
@@ -1117,8 +1257,18 @@ function Invoke-CertificateRepair { param([string]$Here, [string]$LogDir, [bool]
     $before = Get-ConnectorState; $result.Before = $before; $result.After = $before
     $root = $before.InstallRoot
     Say ("Kerberos certificate on {0}, running as {1}." -f $env:COMPUTERNAME, $before.WhoAmI)
+    # (1.7.0) A connector of the earlier generation is refused first, as the keytab repair refuses it
+    # (Get-KeytabRepairPlan), before any PFX is read, any wait, or an earlier change is undone: the
+    # change stops and starts the Kerberos service by its current-generation name.
+    if ($before.Generation -eq 'earlier') {
+        $result.Status = $(if ($Check) { 'DryRunFailed' } else { 'Blocked' }); $result.Message = "this connector is of the earlier generation ($($before.ProductName)); this tool repairs the certificate of the current generation only"
+        Write-ErrorEntry ("Certificate not changed: " + $result.Message + ". Nothing was changed.") 'certificate'
+        Write-Result -Result ([pscustomobject]$result) -LogDir $null
+        Write-AuditEntry 'FAILED' 'certificate' $result.Message
+        return 1
+    }
     Resume-InterruptedCertChange -Here $Here -Root $root -Fix (-not $Check)
-    $plan = Test-CertificatePlan -Root $root -PfxPath $PfxPath -Password $Password -Reapply $Reapply
+    $plan = Test-CertificatePlan -Root $root -PfxPath $PfxPath -Password $Password -Reapply $Reapply -ServiceName (Get-GenerationServiceName -Generation $before.Generation -Key 'KerberosAuthService')
     if ($plan.Served -and $plan.Served.Ok) { Say ("Serving now: '{0}' issued by '{1}', valid to {2}{3}." -f $plan.Served.Subject, $plan.Served.Issuer, $plan.Served.NotAfter, $(if ($plan.Served.Installer) { ' (the installer''s own certificate)' } else { '' })) }
     if ($plan.Pfx -and $plan.Pfx.Ok) { Say ("PFX: '{0}' issued by '{1}', valid to {2}; names: {3}." -f $plan.Pfx.Subject, $plan.Pfx.Issuer, $plan.Pfx.NotAfter.ToString('yyyy-MM-dd'), (@($plan.Pfx.Names) -join ', ')) }
     foreach ($w in $plan.Warnings) { Say ('Note: ' + $w) 'WARN' }
@@ -1341,6 +1491,223 @@ function Restore-AfterFailedInstall { param($Before, [string]$KeytabCopy, [datet
         }
     } catch { $notes += ('could not put the services back: ' + $_.Exception.Message) }
     return $notes
+}
+# ------------------------------------------------- older connectors (1.7.0)
+# The job may carry the supported upgrade paths (UpgradePaths, the data of the orchestrator's
+# upgrade-paths.psd1), an in-between step toward the group's installer (StepVersion, NextStep,
+# StepCount, TargetVersion) and the route switches (ForceUninstallAndReinstall, RemoveJava).
+# Install-AccessConnector.ps1 decides again with what it reads on this server; these functions are
+# what this script decides and says around it.
+function Get-JobInstallerVersion { param($Job, [string]$InstallerPath)
+    # The version of the job's installer as text, '' when unknown: InstallerVersion when it is a
+    # version, else the last version in the installer's file name, else (with $InstallerPath, the
+    # staged file) the version in the file's details, as Install-AccessConnector.ps1 reads it.
+    $v = ([string]$Job.InstallerVersion).Trim()
+    if ($null -ne (ConvertTo-VersionParts $v)) { return $v }
+    $mm = [regex]::Matches([IO.Path]::GetFileNameWithoutExtension([string]$Job.Installer), '\d+\.\d+(\.\d+){0,2}')
+    if ($mm.Count) { return $mm[$mm.Count - 1].Value }
+    if ($InstallerPath) {
+        try {
+            $vi = (Get-Item -LiteralPath $InstallerPath -ErrorAction Stop).VersionInfo
+            foreach ($c in @($vi.ProductVersion, $vi.FileVersion)) {
+                $m = [regex]::Match([string]$c, '\d+(\.\d+){0,3}')
+                if (-not $m.Success) { continue }
+                $p = @($m.Value.Split('.') | ForEach-Object { [int]$_ })
+                while ($p.Count -lt 4) { $p += 0 }
+                if ($p[0] -gt 0) { return ($p -join '.') }
+            }
+        } catch { }
+    }
+    return ''
+}
+function Test-RouteBApplies { param($Job, $State, [string]$InstallerVersion)
+    # True when this run uninstalls the connector and installs the group's installer fresh: the job
+    # has ForceUninstallAndReinstall, a connector is installed, and the installer's version
+    # (Get-JobInstallerVersion) is known and higher. Unknown versions: false (the installer script
+    # then refuses the run itself).
+    if ($Job.ForceUninstallAndReinstall -ne $true) { return $false }
+    $i = [string]$State.InstalledVersion
+    if ($null -eq (ConvertTo-VersionParts $i) -or $null -eq (ConvertTo-VersionParts $InstallerVersion)) { return $false }
+    return ((Compare-VersionText $InstallerVersion $i) -gt 0)
+}
+function Get-FipsRefusal { param($State, $Job, $PropertiesText)
+    # B9: why a connector is not uninstalled and installed fresh for its FIPS setting, or '' when it
+    # may be. $PropertiesText: the connector's Support\scripts\install.properties as read, $null
+    # when it is missing or could not be read. A fresh install takes FIPS mode from the fleet entry:
+    # one that states EnableFips (job FipsStated) is the operator's choice; one that does not must
+    # match the server, whose setting must then be readable.
+    if ($Job.FipsStated -eq $true) { return '' }
+    $file = ([string]$State.InstallRoot).TrimEnd('\') + '\Support\scripts\install.properties'
+    $text = [string]$PropertiesText
+    if ($null -eq $PropertiesText -or $text -notmatch '(?mi)^[ \t]*FIPS_ENABLED[ \t]*=') {
+        return ('the FIPS setting of the installed connector could not be read (' + $file + '), and the fleet entry does not state EnableFips. A fresh install sets FIPS mode from the fleet entry, so state it: EnableFips = $true or $false.')
+    }
+    $on = [bool]($text -match '(?mi)^[ \t]*FIPS_ENABLED[ \t]*=[ \t]*true')
+    if ($on -ne [bool]$Job.EnableFips) {
+        $now = 'off'; if ($on) { $now = 'on' }
+        return ('the server''s FIPS setting (' + $now + ') differs from the fleet entry, which does not state EnableFips: a fresh install would change it. State it in the fleet entry: EnableFips = $true or $false.')
+    }
+    return ''
+}
+function Complete-Refusal { param($Result, $Before, [string]$Code, [string]$Text, [bool]$DryRun, [string]$LogDir)
+    # Ends a run this script refuses before Install-AccessConnector.ps1 is called: the job's
+    # RemoveJava without ForceUninstallAndReinstall (args), B13 (skipdomaincheck), B9 (fips), an
+    # installer script of an earlier release (wrapper). Nothing was touched: Blocked, or in a dry
+    # run DryRunFailed with what a real run would do. Returns the exit code.
+    if ($DryRun) { $Result.Status = 'DryRunFailed'; $Result.Message = 'A real run would STOP here: ' + $Text }
+    else { $Result.Status = 'Blocked'; $Result.Message = $Text }
+    $Result.Refusal = $Code; $Result.After = $Before
+    Write-ErrorEntry ('Not upgraded: ' + $Text + ' Nothing was changed.') 'gate'
+    Write-Result -Result ([pscustomobject]$Result) -LogDir $LogDir
+    Write-AuditEntry 'FAILED' 'gate' ($Code + ': ' + $Text)
+    return 1
+}
+function Get-RunAgainText { param([string]$StepVersion, [string]$NextStep)
+    # The message of a run that took an in-between step and ended well.
+    return ('RUN AGAIN: this connector is on ' + $StepVersion + '. Next step: ' + $NextStep + '. Check it (section "Verify after each upgrade" of your procedure), then run the same command again.')
+}
+function Get-StepDryRunNote { param([string]$StepVersion, [string]$TargetVersion, $StepCount)
+    # What the dry run of an in-between step says a real run would do (it is always step 1).
+    return ('A real run would install ' + $StepVersion + ', a step toward ' + $TargetVersion + ' (step 1 of ' + $StepCount + ').')
+}
+function Get-WrapperOutcome { param($Wrapper, $ExitCode, $Job, [bool]$InstallOk, [string]$RealRunNote, [string]$InstalledBefore)
+    # How the run ends, from the object Install-AccessConnector.ps1 leaves ($Wrapper:
+    # $global:InstallAccessConnectorResult, $null from one before 1.6.0) and its exit code, read
+    # before the exit code is judged. Kind:
+    #   refused    it refused the connector (its Refusal): nothing was touched, nothing is put back
+    #   dryrun     any other dry run
+    #   restart    a real run whose uninstall needs a restart: nothing installed, nothing put back
+    #   failed     a real run whose install failed: the caller puts back what it can first, and
+    #              its notes go after Message, then Tail
+    #   installed  a real run whose install ended well: the checks after the install follow
+    # $InstallOk: exit 0, 3010 or 1641, or the installer finished (the caller's check).
+    # $RealRunNote: the wrapper's DRY RUN note. $InstalledBefore: the version before this run.
+    $o = [pscustomobject]@{ Kind = ''; Status = ''; Message = ''; Tail = ''; Refusal = ''; RestartNeeded = $false }
+    $dry = [bool]$Job.DryRun
+    $refusal = ''; $action = ''
+    if ($null -ne $Wrapper) { $refusal = [string]$Wrapper.Refusal; $action = [string]$Wrapper.Action }
+    if ($refusal) {
+        $o.Kind = 'refused'; $o.Refusal = $refusal
+        if (-not $dry) { $o.Status = 'Blocked'; $o.Message = [string]$Wrapper.RefusalText; return $o }
+        $note = $RealRunNote; if (-not $note) { $note = 'A real run would STOP here: ' + [string]$Wrapper.RefusalText }
+        $o.Status = 'DryRunFailed'
+        if ($Wrapper.PreflightOk -eq $true) { $o.Message = $note } else { $o.Message = "pre-flight exit $ExitCode; " + $note }
+        return $o
+    }
+    if ($dry) {
+        $o.Kind = 'dryrun'
+        if ($InstallOk) {
+            $o.Status = 'DryRunPassed'; $o.Message = $RealRunNote
+            if ($action -eq 'step' -and [string]$Job.StepVersion) { $o.Message = Get-StepDryRunNote -StepVersion ([string]$Job.StepVersion) -TargetVersion ([string]$Job.TargetVersion) -StepCount $Job.StepCount }
+        } else { $o.Status = 'DryRunFailed'; $o.Message = "pre-flight exit $ExitCode" + $(if ($RealRunNote) { '; ' + $RealRunNote } else { '' }) }
+        return $o
+    }
+    if ($null -ne $Wrapper -and $Wrapper.RestartNeeded -eq $true) {
+        $o.Kind = 'restart'; $o.Status = 'RestartNeeded'; $o.Message = [string]$Wrapper.RestartText; $o.RestartNeeded = $true
+        return $o
+    }
+    if ($InstallOk) { $o.Kind = 'installed'; return $o }
+    $o.Kind = 'failed'; $o.Status = 'Failed'; $o.Message = "installer exit $ExitCode"
+    if ($null -eq $Wrapper) { return $o }
+    if ($action -eq 'uninstallreinstall' -and $Wrapper.Uninstalled -ne $true -and $null -ne $Wrapper.UninstallExit) {
+        # F8: the uninstall itself failed (a failure before it, the pre-flight say, keeps the text above)
+        $o.Message = "the uninstall failed (exit $($Wrapper.UninstallExit))"
+        $o.Tail = '; read the log before you run again: ' + [string]$Wrapper.UninstallLog
+    } elseif ($Wrapper.Uninstalled -eq $true -and -not (@(0, 3010, 1641) -contains $Wrapper.InstallExit)) {
+        # F12: uninstalled, and the install after it failed: the vendor installer's own exit code
+        # (InstallExit) is not 0, 3010 or 1641, or it did not run. One that ended well, with a check
+        # of the wrapper's after it failing, is not F12: the check after the install takes it as
+        # installed where the job's version is registered, else the text above stays.
+        $o.Message = "installer exit $ExitCode; the connector was uninstalled and the install failed: no connector is installed. Fix the cause, then run the same command again: it installs fresh. If the installer log shows the configuration file was rejected, generate a new file in the Access console, put it where the fleet entry names it, and run again. This tool cannot generate it."
+    } elseif ($Wrapper.UpgradeRemoved -eq $true) {
+        # F14: the in-place install removed the connector and failed
+        $removed = [string]$Wrapper.RemovedVersion; if (-not $removed) { $removed = $InstalledBefore }
+        $o.Message = "installer exit $ExitCode; the upgrade removed $removed and failed: no connector is installed. A rerun is a fresh install from the fleet entry; nothing of the old installation is kept. Read the installer log first."
+    }
+    return $o
+}
+function Get-HotfixDecision { param($State, $Job)
+    # Whether the hotfix (the job's ApplyJavaPatch: JavaPatchDir named, no -SkipJavaPatch) is run
+    # after this install, from the state after it. With the path data (job UpgradePaths): due only
+    # on a connector of the current generation whose version a Patch.AppliesTo item covers; never
+    # on the earlier generation, whose services the vendor script cannot restart. Without it: due
+    # after every install, as before, but never on the earlier generation either (design 6.3 rule
+    # 3: the vendor script works on the current generation's folder and service names), and
+    # PatchDue false (nothing says it is due). Asked: due and the job applies it; only then the
+    # vendor script runs and the health check asks for its flag. Line: what is said about it (''
+    # for nothing), at Level; it also goes into the result's Warnings.
+    $o = [pscustomobject]@{ Due = ([string]$State.Generation -ne 'earlier'); Asked = $false; PatchDue = $false; Line = ''; Level = 'INFO' }
+    $paths = $Job.UpgradePaths
+    if ($null -eq $paths) {
+        if ($Job.ApplyJavaPatch -and -not $o.Due) { $o.Line = 'Hotfix not applied: this connector is of the earlier generation (' + [string]$State.ProductName + '), and the vendor script works on the current generation''s folder and service names.' }
+    } else {
+        $applies = @(); if ($null -ne $paths.Patch) { $applies = @(@($paths.Patch.AppliesTo) | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+        $ver = [string]$State.InstalledVersion
+        $listed = $false
+        foreach ($a in $applies) { if (Test-VersionCovers $a $ver) { $listed = $true } }
+        $o.Due = ($listed -and $State.Generation -eq 'current')
+        $o.PatchDue = $o.Due
+        if ($Job.ApplyJavaPatch -and -not $o.Due) {
+            if ($listed -and $State.Generation -eq 'earlier') { $o.Line = 'Hotfix not applied: this connector is of the earlier generation (' + [string]$State.ProductName + '); the vendor script would change its files but could not restart its services.' }
+            else {
+                $list = 'no version'; if ($applies.Count) { $list = $applies -join ', ' }
+                $o.Line = 'Hotfix not applied: the path data lists it for ' + $list + '; this connector is on ' + $ver + '.'
+            }
+        } elseif ($o.Due -and -not $Job.ApplyJavaPatch) {
+            $why = 'the fleet file names no JavaPatchDir'; if ($Job.SkipJavaPatch) { $why = '-SkipJavaPatch was given' }
+            $o.Line = 'the path data lists a hotfix for ' + $ver + '; this run will not apply it: ' + $why; $o.Level = 'WARN'
+        }
+    }
+    $o.Asked = ([bool]$Job.ApplyJavaPatch -and $o.Due)
+    return $o
+}
+function Test-CertCapability { param([string]$Root)
+    # True when the vendor scripts under $Root\Support take a certificate the way this tool puts one
+    # on (Set-KerberosCertificate): the test Test-CertificatePlan makes before a change.
+    $bat = Join-Path $Root 'Support\installKerberosAuthService.bat'
+    $common = Join-Path $Root 'Support\install-common.bat'
+    if (-not (Test-Path -LiteralPath $bat) -or -not (Test-Path -LiteralPath $common)) { return $false }
+    try { $t1 = [string](Get-Content -Raw -LiteralPath $bat -ErrorAction Stop); $t2 = [string](Get-Content -Raw -LiteralPath $common -ErrorAction Stop) } catch { return $false }
+    return ($t1 -match '-updateConfiguration' -and $t2 -match '-sslCertPass' -and $t2 -match 'ImportCertCmd')
+}
+function Get-JavaHomeInfo { param([string[]]$Accounts = @())
+    # JAVA_HOME as the connector services see it, read only, nothing changed: the machine value,
+    # and for each account in $Accounts (the StartName of a connector service; LocalSystem and the
+    # NT AUTHORITY and NT SERVICE accounts are left out) its own value, which wins over the
+    # machine's and can be read only while its profile is loaded (Readable). Exists:
+    # <value>\bin\java.exe is there. A path is printed, never a secret.
+    $mv = ''
+    try { $mv = [string](Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name JAVA_HOME -ErrorAction Stop).JAVA_HOME } catch { $mv = '' }
+    $machine = [pscustomobject]@{ Value = $mv; Exists = ([bool]$mv -and (Test-Path -LiteralPath ($mv.TrimEnd('\') + '\bin\java.exe'))) }
+    $list = @()
+    foreach ($a in @($Accounts | Where-Object { $_ -and [string]$_ -notmatch '^(?i)(localsystem|nt authority\\.*|nt service\\.*)$' })) {
+        $name = [string]$a
+        if ($name.StartsWith('.\')) { $name = $env:COMPUTERNAME + $name.Substring(1) }
+        $sid = ''; $readable = $false; $v = ''
+        try { $sid = [string](New-Object Security.Principal.NTAccount($name)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = '' }
+        if ($sid) {
+            $readable = [bool](Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $sid))
+            if ($readable) { try { $v = [string](Get-ItemProperty -LiteralPath ('Registry::HKEY_USERS\' + $sid + '\Environment') -Name JAVA_HOME -ErrorAction Stop).JAVA_HOME } catch { $v = '' } }
+        }
+        $list += [pscustomobject]@{ Account = [string]$a; Sid = $sid; Readable = $readable; Value = $v; Exists = ([bool]$v -and (Test-Path -LiteralPath ($v.TrimEnd('\') + '\bin\java.exe'))) }
+    }
+    return [pscustomobject]@{ Machine = $machine; Accounts = @($list) }
+}
+function Get-JavaHomeAfterWarnings { param($Info)
+    # What is said when a connector service is not running after the install (Get-JavaHomeInfo):
+    # each account whose JAVA_HOME points at a folder without bin\java.exe or could not be read,
+    # and a machine value without it. Each: Text (a WARN line), Commands (written under it, four
+    # spaces in) and Short (its one-line form for the result's Warnings).
+    $out = @()
+    foreach ($a in @($Info.Accounts)) {
+        if (-not $a) { continue }
+        $cmds = @(('runas /user:' + $a.Account + ' cmd.exe'), 'reg query HKCU\Environment /v JAVA_HOME', 'reg delete HKCU\Environment /v JAVA_HOME /f', 'then restart the server.')
+        if (-not $a.Readable) { $out += [pscustomobject]@{ Text = 'JAVA_HOME of the service account ' + $a.Account + ' could not be read (its profile is not loaded). If a service does not start after this change, check it:'; Commands = $cmds; Short = 'JAVA_HOME of ' + $a.Account + ' could not be read' } }
+        elseif ($a.Value -and -not $a.Exists) { $out += [pscustomobject]@{ Text = 'JAVA_HOME of the service account ' + $a.Account + ' is ' + $a.Value + '. No bin\java.exe is there, and a service that runs as this account does not start.'; Commands = $cmds; Short = 'JAVA_HOME of ' + $a.Account + ' is ' + $a.Value + ': check it (see the run log)' } }
+    }
+    $m = $Info.Machine
+    if ($m -and $m.Value -and -not $m.Exists) { $out += [pscustomobject]@{ Text = 'The machine JAVA_HOME is ' + $m.Value + '. No bin\java.exe is there, so the connector services cannot start Java. Check it with:'; Commands = @('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v JAVA_HOME'); Short = 'JAVA_HOME of the machine is ' + $m.Value + ': check it (see the run log)' } }
+    return $out
 }
 function Protect-MachineText { param([string]$Plain)
     # Machine-scope protection: only code running on this server can read it back.
@@ -2011,10 +2378,16 @@ if ($Schedule) {
 }
 
 # ---- run
-$result = [ordered]@{ Status='Pending'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=''; DryRun=[bool]$job.DryRun }
+# (1.7.0: Action to Warnings are in every result of this run; the orchestrator takes a missing one
+# as its default)
+$result = [ordered]@{ Status='Pending'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=''; DryRun=[bool]$job.DryRun
+    Action=''; Refusal=''; Generation=''; NextStep=''; RestartNeeded=$false; PatchDue=$false; PatchApplied=$false; JavaRemoved=@(); JavaLeft=@(); Warnings=@() }
 $before = Get-ConnectorState
 $result.Before = $before
-Say ("Before: version {0}, running as {1}, free C: {2} GB" -f $before.InstalledVersion, $before.WhoAmI, $before.FreeGB)
+$result.Generation = [string]$before.Generation
+# the product's name after the version for the earlier generation (1.7.0)
+$beforeVer = [string]$before.InstalledVersion; if ($before.Generation -eq 'earlier') { $beforeVer += ' (' + [string]$before.ProductName + ')' }
+Say ("Before: version {0}, running as {1}, free C: {2} GB" -f $beforeVer, $before.WhoAmI, $before.FreeGB)
 # Services that are already stopped (for example after a cancelled manual install) are not an
 # error: note them and continue. The upgrade stops the rest and starts them all afterwards.
 $stoppedBefore = @($before.Services | Where-Object { $_.Status -ne 'Running' })
@@ -2022,6 +2395,20 @@ if ($before.Services.Count -eq 0) { Say 'No connector services are registered on
 foreach ($sv in $stoppedBefore) { Say ("Service {0} is already {1} - continuing." -f $sv.Name, $sv.Status.ToLower()) 'WARN' }
 if ($before.FreeGB -lt 3) { Say 'Less than 3 GB free on C:. The installer may fail.' 'WARN' }
 if ($before.RebootPending) { Say 'A Windows reboot is pending on this server.' 'WARN' }
+
+# ---- 1.7.0: refusals of this script's own, each before anything is touched (Complete-Refusal).
+# A job that asks for -RemoveJava without -ForceUninstallAndReinstall (the orchestrator stops such
+# a run; a job written by hand can still hold it).
+if ($job.RemoveJava -and -not $job.ForceUninstallAndReinstall) { exit (Complete-Refusal -Result $result -Before $before -Code 'args' -Text 'the job asks for -RemoveJava without -ForceUninstallAndReinstall.' -DryRun ([bool]$job.DryRun) -LogDir $logDir) }
+# Route B: this run uninstalls the connector and installs the group's installer fresh (the job's
+# ForceUninstallAndReinstall, on a connector older than the installer). B13: not for a Kerberos
+# Auth connector without the domain sign-in that rebuilds its keytab.
+$routeB = $false
+if ($job.ForceUninstallAndReinstall) { $routeB = Test-RouteBApplies -Job $job -State $before -InstallerVersion (Get-JobInstallerVersion -Job $job -InstallerPath (Join-Path $here ([string]$job.Installer))) }
+if ($routeB -and ($SkipDomainCheck -or $job.SkipDomainCheck)) {
+    $kerberosHere = ('KerberosAuthService' -in @($job.Services)) -or [bool]@($before.Services | Where-Object { $_.Key -eq 'KerberosAuthService' -and $_.Generation -eq $before.Generation }).Count
+    if ($kerberosHere) { exit (Complete-Refusal -Result $result -Before $before -Code 'skipdomaincheck' -Text '-SkipDomainCheck: a Kerberos Auth connector is not uninstalled and reinstalled without the domain sign-in; its keytab could not be rebuilt.' -DryRun ([bool]$job.DryRun) -LogDir $logDir) }
+}
 
 # ---- Kerberos: refuse to upgrade from a sign-in that cannot rebuild the keytab
 $domainOk = $false
@@ -2051,7 +2438,15 @@ if ('KerberosAuthService' -in @($job.Services)) {
 
 # ---- FIPS mode cannot be changed on an installed connector. Refuse a job that asks for the other
 # setting, unless the connector is uninstalled first (-ForceReinstall), or none is installed yet.
-if ($before.InstalledVersion -and -not $job.ForceReinstall) {
+# On route B (1.7.0, B9) the fresh install takes the setting of the fleet entry: refused only where
+# the entry does not state EnableFips and the server's setting differs or cannot be read.
+if ($routeB) {
+    $props = Join-Path $before.InstallRoot 'Support\scripts\install.properties'
+    $propsText = $null
+    if (Test-Path -LiteralPath $props) { try { $propsText = [string](Get-Content -Raw -LiteralPath $props -ErrorAction Stop) } catch { $propsText = $null } }
+    $fipsWhy = Get-FipsRefusal -State $before -Job $job -PropertiesText $propsText
+    if ($fipsWhy) { exit (Complete-Refusal -Result $result -Before $before -Code 'fips' -Text $fipsWhy -DryRun ([bool]$job.DryRun) -LogDir $logDir) }
+} elseif ($before.InstalledVersion -and -not $job.ForceReinstall) {
     $props = Join-Path $before.InstallRoot 'Support\scripts\install.properties'
     if (Test-Path -LiteralPath $props) {
         $fipsNow = [bool]([string](Get-Content -Raw -LiteralPath $props) -match '(?mi)^[ \t]*FIPS_ENABLED[ \t]*=[ \t]*true')
@@ -2067,20 +2462,39 @@ if ($before.InstalledVersion -and -not $job.ForceReinstall) {
     }
 }
 if ($before.InstalledVersion -and $job.InstallDir) {
-    $wantRoot = Join-Path ([string]$job.InstallDir) 'Access Connector'
+    # (1.7.0: the folder of the installed connector's generation)
+    $wantRoot = Join-Path ([string]$job.InstallDir) ([string](Get-GenerationRow $before.Generation).Folder)
     if ($wantRoot.TrimEnd('\') -ne ([string]$before.InstallRoot).TrimEnd('\')) { Say ("The fleet entry names the install folder {0}, but this connector is installed in {1}. An upgrade normally stays where it is; use -ForceReinstall to move it." -f $wantRoot, $before.InstallRoot) 'WARN' }
-}
-
-# The installer removes the keytab. Keep a copy of a usable one first.
-$ktCopy = $null
-if (('KerberosAuthService' -in @($job.Services)) -and -not $job.DryRun) {
-    $ktCopy = Backup-Keytab -Root $before.InstallRoot -Here $here
-    if ($ktCopy) { Say "The current Kerberos keytab ($($before.KeytabBytes) bytes) was copied to $ktCopy" }
 }
 
 $installScript = Join-Path $here 'Install-AccessConnector.ps1'
 $installStarted = Get-Date
 if (-not (Test-Path -LiteralPath $installScript)) { Write-ErrorEntry "Install-AccessConnector.ps1 not found in $here" 'precheck'; Write-AuditEntry 'FAILED' 'precheck'; exit 1 }
+# 1.7.0: an installer script of an earlier release lacks the parameters this job needs; refused
+# here, untouched, instead of failing on them inside the call. (Its parameters not readable: the
+# call goes ahead as before.)
+$needParams = @()
+if ($null -ne $job.UpgradePaths)     { $needParams += 'UpgradePaths' }
+if ([string]$job.StepVersion)        { $needParams += 'TargetVersion' }
+if ($job.ForceUninstallAndReinstall) { $needParams += 'ForceUninstallAndReinstall' }
+if ($job.RemoveJava)                 { $needParams += 'RemoveJava' }
+if ($needParams.Count) {
+    $takes = $null
+    try { $takes = (Get-Command -Name $installScript -ErrorAction Stop).Parameters } catch { $takes = $null }
+    if ($null -ne $takes) {
+        $lacks = @($needParams | Where-Object { -not $takes.ContainsKey($_) })
+        if ($lacks.Count) { exit (Complete-Refusal -Result $result -Before $before -Code 'wrapper' -Text "Install-AccessConnector.ps1 in $here is from an earlier release: it does not take -$($lacks[0]). Stage the 'Silent Install' folder of the same release as the FleetDeploy scripts." -DryRun ([bool]$job.DryRun) -LogDir $logDir) }
+    }
+}
+
+# The installer removes the keytab. Keep a copy of a usable one first. (1.7.0: after this script's
+# own refusals, so that a run it refuses writes no copy; still before the call, as the wrapper's
+# refusals cannot be known here.)
+$ktCopy = $null
+if (('KerberosAuthService' -in @($job.Services)) -and -not $job.DryRun) {
+    $ktCopy = Backup-Keytab -Root $before.InstallRoot -Here $here
+    if ($ktCopy) { Say "The current Kerberos keytab ($($before.KeytabBytes) bytes) was copied to $ktCopy" }
+}
 
 $splat = @{
     InstallerPath      = Join-Path $here $job.Installer
@@ -2102,6 +2516,11 @@ foreach ($k in 'DirectorySyncPort','UserAuthPort','KerberosAuthPort','VirtualApp
 foreach ($k in 'ProxyHost','ProxyUser','NonProxyHosts') { if ($job.$k) { $splat[$k] = [string]$job.$k } }
 if ($needProxy)            { $splat.ProxyPassword = $ProxyPassword }
 if ($job.DryRun)           { $splat.DryRun = $true }
+# 1.7.0: the path data, the version an in-between step leads toward, and the route switches
+if ($null -ne $job.UpgradePaths)     { $splat.UpgradePaths = (ConvertTo-Json -InputObject $job.UpgradePaths -Depth 8 -Compress) }
+if ([string]$job.StepVersion)        { $splat.TargetVersion = [string]$job.TargetVersion }
+if ($job.ForceUninstallAndReinstall) { $splat.ForceUninstallAndReinstall = $true }
+if ($job.RemoveJava)                 { $splat.RemoveJava = $true }
 # A silent install may otherwise restart the server by itself when Windows Installer wants a reboot.
 $splat.ExtraMsiProperties = 'REBOOT=ReallySuppress'
 # With a domain sign-in, have the pre-flight really test the service account password (one sign-in
@@ -2143,14 +2562,37 @@ $installOk = ($result.InstallerExit -in $okCodes)
 $wrapperSaid = $global:InstallAccessConnectorResult
 $svcRejected = [bool]($null -ne $wrapperSaid -and $wrapperSaid.ServiceAccountRejected -eq $true)
 $svcUnknown = [bool]($null -eq $wrapperSaid -and $splat.ValidateServiceAccount -and $job.DryRun -and -not $installOk)
+# 1.7.0: what the wrapper decided and did, from the same object, read before the exit code is
+# judged (a wrapper before 1.7.0 leaves none of it): its action, a refusal (nothing touched), a
+# stop for a restart after its uninstall (Get-WrapperOutcome below), the Java entries it removed or
+# left, and its warnings (what an uninstall left, JAVA_HOME before the change), which go into this
+# result's Warnings and its message.
+$wRefused = $false; $wRestart = $false; $warnings = @()
+if ($null -ne $wrapperSaid) {
+    $result.Action = [string]$wrapperSaid.Action
+    $wRefused = [bool][string]$wrapperSaid.Refusal
+    $wRestart = ($wrapperSaid.RestartNeeded -eq $true)
+    $result.JavaRemoved = @(@($wrapperSaid.JavaRemoved) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    $result.JavaLeft = @(@($wrapperSaid.JavaLeft) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    foreach ($t in @(@($wrapperSaid.Leftovers) + @($wrapperSaid.JavaHomeWarnings))) { if ($t) { $warnings += [string]$t } }
+    foreach ($t in @($result.JavaLeft)) { $warnings += ('Java entry left installed: ' + $t) }
+}
 # Install-AccessConnector.ps1 also returns non-zero when the installer itself succeeded but one of
 # its checks afterwards did not (a service slow to start, the keytab step). The connector is then
-# already upgraded, so the patch and the health check below must still run.
+# already upgraded, so the patch and the health check below must still run. (1.7.0: on an
+# in-between step the version is compared by its numbers with the step's; not after a refusal or
+# a stop for a restart, which installed nothing. After the wrapper uninstalled the connector
+# (-ForceUninstallAndReinstall) and its installer itself ended 0, 3010 or 1641 (InstallExit), the
+# connector counts as installed when the version registered now is the job's installer version by
+# its numbers: the uninstall was confirmed gone before the install, so it is this run's install.)
 $postInstallProblem = $null
-if (-not $installOk -and -not $job.DryRun -and $job.ExpectVersionPrefix) {
+$freshInstalled = [bool]($null -ne $wrapperSaid -and $wrapperSaid.Uninstalled -eq $true -and (@(0, 3010, 1641) -contains $wrapperSaid.InstallExit))
+if (-not $installOk -and -not $job.DryRun -and -not $wRefused -and -not $wRestart -and ([string]$job.StepVersion -or $job.ExpectVersionPrefix -or $freshInstalled)) {
     $mid = Get-ConnectorState
-    $want = [string]$job.ExpectVersionPrefix
-    if (([string]$mid.InstalledVersion).StartsWith($want) -and -not ([string]$before.InstalledVersion).StartsWith($want)) {
+    if ($freshInstalled) { $jobVer = Get-JobInstallerVersion -Job $job -InstallerPath (Join-Path $here ([string]$job.Installer)); $nowOn = [bool]($jobVer -and (Test-VersionCovers $jobVer ([string]$mid.InstalledVersion))) }
+    elseif ([string]$job.StepVersion) { $nowOn = ((Test-VersionCovers ([string]$job.StepVersion) ([string]$mid.InstalledVersion)) -and -not (Test-VersionCovers ([string]$job.StepVersion) ([string]$before.InstalledVersion))) }
+    else { $want = [string]$job.ExpectVersionPrefix; $nowOn = (([string]$mid.InstalledVersion).StartsWith($want) -and -not ([string]$before.InstalledVersion).StartsWith($want)) }
+    if ($nowOn) {
         $postInstallProblem = "the installer finished, but Install-AccessConnector.ps1 reported a problem afterwards (exit $($result.InstallerExit)); see its AccessConnector_Audit log"
         Say ("The connector is now on {0}, but Install-AccessConnector.ps1 exited {1}. Continuing with the patch and the health check." -f $mid.InstalledVersion, $result.InstallerExit) 'WARN'
         $installOk = $true
@@ -2168,24 +2610,55 @@ if ($job.DryRun) {
             if ($hit) { $script:RealRunNote = $hit.Matches[0].Groups[1].Value.Trim() }
         }
     } catch { }
-    if ($installOk) { $result.Status = 'DryRunPassed'; if ($script:RealRunNote) { $result.Message = $script:RealRunNote } } else { $result.Status = 'DryRunFailed'; $result.Message = "pre-flight exit $($result.InstallerExit)" + $(if ($script:RealRunNote) { '; ' + $script:RealRunNote } else { '' }) }
+    # (1.7.0: a refusal by the wrapper, and the note of an in-between step, by Get-WrapperOutcome)
+    $outcome = Get-WrapperOutcome -Wrapper $wrapperSaid -ExitCode $result.InstallerExit -Job $job -InstallOk $installOk -RealRunNote $script:RealRunNote -InstalledBefore ([string]$before.InstalledVersion)
+    $result.Status = $outcome.Status; $result.Message = $outcome.Message; $result.Refusal = $outcome.Refusal
     # the two marks (above), apart from the message, which only shows them
     if ($svcRejected -and -not $installOk) { $result['ServiceAccountRejected'] = $true; $result.Message += "; the domain refused the service account's sign-in" }
     if ($svcUnknown) { $result['ServiceAccountUnknown'] = $true; $result.Message += '; the installer script did not say whether the domain refused the service account' }
+    if ($outcome.Kind -ne 'refused' -and $warnings.Count) { $result.Warnings = @($warnings); $result.Message = (@($result.Message) + @($warnings) | Where-Object { $_ }) -join '; ' }
     $result.After = Get-ConnectorState
     Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
+    if ($outcome.Kind -eq 'refused') { Write-AuditEntry 'FAILED' 'gate' ($outcome.Refusal + ': ' + [string]$wrapperSaid.RefusalText); exit 1 }
     if ($installOk) { Write-AuditEntry 'SUCCESS' 'dryrun' } else { Write-AuditEntry 'FAILED' 'dryrun' $result.Message }
     exit ([int](-not $installOk))
 }
 
-if (-not $installOk) {
-    $result.Status = 'Failed'; $result.Message = "installer exit $($result.InstallerExit)"
+$outcome = Get-WrapperOutcome -Wrapper $wrapperSaid -ExitCode $result.InstallerExit -Job $job -InstallOk $installOk -RealRunNote '' -InstalledBefore ([string]$before.InstalledVersion)
+if ($outcome.Kind -eq 'refused') {
+    # 1.7.0: the wrapper refused this connector before it touched anything: nothing to put back
+    $result.Status = $outcome.Status; $result.Message = $outcome.Message; $result.Refusal = $outcome.Refusal
+    if ($svcRejected) { $result['ServiceAccountRejected'] = $true; $result.Message += "; the domain refused the service account's sign-in" }
+    Write-ErrorEntry ('Not upgraded: ' + $outcome.Message + ' Nothing was changed.') 'gate'
+    $result.After = Get-ConnectorState
+    Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
+    Write-AuditEntry 'FAILED' 'gate' ($outcome.Refusal + ': ' + $outcome.Message)
+    exit 1
+}
+if ($outcome.Kind -eq 'restart') {
+    # 1.7.0: the wrapper uninstalled the connector and stopped before the install, for a restart.
+    # Nothing was installed, so nothing is put back or checked; the rerun after the restart installs
+    # fresh.
+    $result.Status = $outcome.Status; $result.Message = $outcome.Message; $result.RestartNeeded = $true
+    Write-ErrorEntry ('Restart needed: ' + $outcome.Message) 'restart'
+    $result.After = Get-ConnectorState
+    Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
+    Write-AuditEntry 'FAILED' 'restart' $result.Message
+    exit 1
+}
+if ($outcome.Kind -eq 'failed') {
+    # (1.7.0: the message says when the uninstall failed, when the connector was uninstalled and the
+    # install failed, or when an upgrade removed it: Get-WrapperOutcome)
+    $result.Status = 'Failed'; $result.Message = $outcome.Message
     # a real run stops at any failure anyway; the mark lets the orchestrator say why (1.6.0)
     if ($svcRejected) { $result['ServiceAccountRejected'] = $true; $result.Message += "; the domain refused the service account's sign-in" }
-    Write-ErrorEntry ("Installer failed with exit code " + $result.InstallerExit + ". See the audit and MSI logs in $logDir.") 'install'
+    if ($outcome.Tail) { Write-ErrorEntry ("The uninstall failed with exit code " + $wrapperSaid.UninstallExit + ". See its log " + $wrapperSaid.UninstallLog + ".") 'install' }
+    else { Write-ErrorEntry ("Installer failed with exit code " + $result.InstallerExit + ". See the audit and MSI logs in $logDir.") 'install' }
     $put = @(Restore-AfterFailedInstall -Before $before -KeytabCopy $ktCopy -Since $installStarted)
     foreach ($note in $put) { Say ("After the failed install: " + $note) 'WARN' }
     if ($put.Count) { $result.Message += '; ' + ($put -join '; ') }
+    $result.Message += $outcome.Tail
+    if ($warnings.Count) { $result.Warnings = @($warnings); $result.Message = (@($result.Message) + @($warnings) | Where-Object { $_ }) -join '; ' }
     $result.After = Get-ConnectorState
     Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
     Write-AuditEntry 'FAILED' 'install' $result.Message
@@ -2198,32 +2671,52 @@ Say "Installer finished (exit $($result.InstallerExit))." 'OK'
 # makes a certificate of its own. Put the PFX certificate back with the vendor's maintenance script.
 $certProblem = $null; $pfxThumb = $null
 if (('KerberosAuthService' -in @($job.Services)) -and $job.Pfx -and $SslCertPassword) {
-    $certRoot = (Get-ConnectorState).InstallRoot
-    $certPath = Join-Path $here $job.Pfx
-    Resume-InterruptedCertChange -Here $here -Root $certRoot -Fix $false
-    # the service may still be starting after the install: give it three minutes to answer
-    $plan = Test-CertificatePlan -Root $certRoot -PfxPath $certPath -Password $SslCertPassword -Reapply $false -WaitSeconds 180
-    if ($plan.Pfx -and $plan.Pfx.Ok) { $pfxThumb = $plan.Pfx.Thumbprint }
-    foreach ($w in $plan.Warnings) { Say ('Kerberos certificate: ' + $w) 'WARN' }
-    if ($plan.Problems.Count) { $certProblem = 'Kerberos certificate: ' + ($plan.Problems -join '; '); Say $certProblem 'WARN' }
-    elseif ($plan.Current) { Say ("The Kerberos service serves the PFX certificate ('{0}', valid to {1})." -f $plan.Served.Subject, $plan.Served.NotAfter) 'OK' }
-    elseif (-not ($plan.Served -and $plan.Served.Ok)) {
-        # no answer, so there is no telling what it serves: change nothing and say so
-        $certProblem = "Kerberos certificate: the service did not answer on its port within 3 minutes after the install, so its certificate was not checked or changed; run -Mode RepairCertificate when it is up"
-        Say $certProblem 'WARN'
-    }
-    else {
-        Say ("After the install the Kerberos service serves '{0}' issued by '{1}', not the PFX certificate. Installing the PFX certificate..." -f $plan.Served.Subject, $plan.Served.Issuer) 'WARN'
-        $set = Set-KerberosCertificate -Root $certRoot -PfxPath $certPath -Password $SslCertPassword -Here $here -Plan $plan
-        if ($set.Ok) { Say ('Kerberos certificate installed: ' + $set.Message + '.') 'OK' }
-        else { $certProblem = 'Kerberos certificate: ' + $set.Message; Say $certProblem 'WARN' }
+    $certState = Get-ConnectorState
+    $certRoot = $certState.InstallRoot
+    if ([string]$job.StepVersion -and ($certState.Generation -ne 'current' -or -not (Test-CertCapability -Root $certRoot))) {
+        # 1.7.0: an in-between step whose vendor scripts do not take a certificate the way this tool
+        # puts one on (or of the earlier generation): skipped, a warning and no problem; the step that
+        # installs the group's installer puts the PFX certificate on, as on any other run.
+        $certSkip = "Kerberos certificate: the PFX certificate was not put on: the vendor scripts of $($job.StepVersion) do not take one the way this tool expects; the last step does it."
+        Say $certSkip 'WARN'; $warnings += $certSkip
+    } else {
+        $certPath = Join-Path $here $job.Pfx
+        Resume-InterruptedCertChange -Here $here -Root $certRoot -Fix $false
+        # the service may still be starting after the install: give it three minutes to answer
+        # (1.7.0: the Kerberos Auth service of the generation installed now)
+        $plan = Test-CertificatePlan -Root $certRoot -PfxPath $certPath -Password $SslCertPassword -Reapply $false -WaitSeconds 180 -ServiceName (Get-GenerationServiceName -Generation $certState.Generation -Key 'KerberosAuthService')
+        if ($plan.Pfx -and $plan.Pfx.Ok) { $pfxThumb = $plan.Pfx.Thumbprint }
+        foreach ($w in $plan.Warnings) { Say ('Kerberos certificate: ' + $w) 'WARN' }
+        if ($plan.Problems.Count) { $certProblem = 'Kerberos certificate: ' + ($plan.Problems -join '; '); Say $certProblem 'WARN' }
+        elseif ($plan.Current) { Say ("The Kerberos service serves the PFX certificate ('{0}', valid to {1})." -f $plan.Served.Subject, $plan.Served.NotAfter) 'OK' }
+        elseif (-not ($plan.Served -and $plan.Served.Ok)) {
+            # no answer, so there is no telling what it serves: change nothing and say so
+            $certProblem = "Kerberos certificate: the service did not answer on its port within 3 minutes after the install, so its certificate was not checked or changed; run -Mode RepairCertificate when it is up"
+            Say $certProblem 'WARN'
+        }
+        else {
+            Say ("After the install the Kerberos service serves '{0}' issued by '{1}', not the PFX certificate. Installing the PFX certificate..." -f $plan.Served.Subject, $plan.Served.Issuer) 'WARN'
+            $set = Set-KerberosCertificate -Root $certRoot -PfxPath $certPath -Password $SslCertPassword -Here $here -Plan $plan
+            if ($set.Ok) { Say ('Kerberos certificate installed: ' + $set.Message + '.') 'OK' }
+            else { $certProblem = 'Kerberos certificate: ' + $set.Message; Say $certProblem 'WARN' }
+        }
     }
 }
 
 # ---- Java4Shell patch
-if ($job.ApplyJavaPatch) {
-    $bat = Join-Path $here 'Java4shellPatch\Java4shellPatch.bat'
+# 1.7.0: with the path data, only on a connector of the current generation whose version the data
+# lists for it (Get-HotfixDecision), and the health check asks for its flag only then; without it,
+# after every install of the current generation, as before. What is not applied, and why, goes
+# into the result's Warnings.
+$hotAsked = [bool]$job.ApplyJavaPatch
+if ($job.ApplyJavaPatch -or $null -ne $job.UpgradePaths) {
     $state = Get-ConnectorState
+    $hot = Get-HotfixDecision -State $state -Job $job
+    $hotAsked = [bool]$hot.Asked; $result.PatchDue = [bool]$hot.PatchDue
+    if ($hot.Line) { Say $hot.Line $hot.Level; $warnings += $hot.Line }
+}
+if ($hotAsked) {
+    $bat = Join-Path $here 'Java4shellPatch\Java4shellPatch.bat'
     if (-not (Test-Path -LiteralPath $bat)) {
         Say 'Java4shellPatch.bat is not staged; patch skipped.' 'WARN'; $result.PatchExit = -2
     } else {
@@ -2233,24 +2726,43 @@ if ($job.ApplyJavaPatch) {
         if ($p.ExitCode -eq 0) { Say 'Patch script finished (exit 0).' 'OK' } else { Write-ErrorEntry "Java4shellPatch.bat exit code $($p.ExitCode)." 'patch' }
     }
 }
+$result.PatchApplied = [bool]($hotAsked -and $result.PatchExit -ne -2)
 
-# ---- health: wait up to 4 minutes for the expected services
-$svcMap = @{ DirectorySyncService='AccessDirectorySyncService'; UserAuthService='AccessUserAuthService'; KerberosAuthService='AccessKerberosAuthService'; VirtualAppService='AccessVirtualAppService' }
-$expected = @($job.Services | ForEach-Object { $svcMap[$_] })
-$deadline = (Get-Date).AddMinutes(4); $after = $null
+# ---- health: wait up to 4 minutes for the expected services (1.7.0: by the names of the
+# generation installed now)
+$deadline = (Get-Date).AddMinutes(4); $after = $null; $expected = @()
 do {
     Start-Sleep -Seconds 10
     $after = Get-ConnectorState
+    $expected = @($job.Services | ForEach-Object { Get-GenerationServiceName -Generation $after.Generation -Key ([string]$_) })
     $running = @($after.Services | Where-Object { $_.Status -eq 'Running' -and $_.Name -in $expected }).Count
-    $flagsOk = (-not $job.ApplyJavaPatch) -or ($after.JavaCount -ge $expected.Count -and $after.JavaWithFlag -eq $after.JavaCount)
+    $flagsOk = (-not $hotAsked) -or ($after.JavaCount -ge $expected.Count -and $after.JavaWithFlag -eq $after.JavaCount)
 } while (($running -lt $expected.Count -or -not $flagsOk) -and (Get-Date) -lt $deadline)
 $result.After = $after
 
 $problems = @()
 if ($postInstallProblem) { $problems += $postInstallProblem }
-if ($running -lt $expected.Count) { $problems += "only $running of $($expected.Count) services running" }
-if ($job.ApplyJavaPatch -and -not $flagsOk) { $problems += "java processes with flag $($after.JavaWithFlag)/$($after.JavaCount)" }
-if ($job.ExpectVersionPrefix -and -not ([string]$after.InstalledVersion).StartsWith([string]$job.ExpectVersionPrefix)) { $problems += "installed version is $($after.InstalledVersion), expected $($job.ExpectVersionPrefix)*" }
+if ($running -lt $expected.Count) {
+    $problems += "only $running of $($expected.Count) services running"
+    # 1.7.0 (read only): JAVA_HOME of the machine and of the accounts the stopped services run as,
+    # which wins over the machine's; a value without bin\java.exe stops a service from starting.
+    $accts = @()
+    foreach ($s in @($after.Services | Where-Object { $_.Name -in $expected -and $_.Status -ne 'Running' })) {
+        $a = ([string]$s.StartName).Trim()
+        if ($a -and $accts -notcontains $a) { $accts += $a }
+    }
+    foreach ($jw in @(Get-JavaHomeAfterWarnings -Info (Get-JavaHomeInfo -Accounts $accts))) {
+        Say $jw.Text 'WARN'
+        foreach ($c in @($jw.Commands)) { Write-Host (Protect-Text ('    ' + $c)) }
+        $warnings += $jw.Short
+    }
+}
+if ($hotAsked -and -not $flagsOk) { $problems += "java processes with flag $($after.JavaWithFlag)/$($after.JavaCount)" }
+if ([string]$job.StepVersion) {
+    # an in-between step (1.7.0): its version by numbers (a step version of two numbers covers the
+    # four the installer registers, leading zeros aside)
+    if (-not (Test-VersionCovers ([string]$job.StepVersion) ([string]$after.InstalledVersion))) { $problems += "installed version is $($after.InstalledVersion), expected $($job.StepVersion)" }
+} elseif ($job.ExpectVersionPrefix -and -not ([string]$after.InstalledVersion).StartsWith([string]$job.ExpectVersionPrefix)) { $problems += "installed version is $($after.InstalledVersion), expected $($job.ExpectVersionPrefix)*" }
 # A keytab with no keys in it is a few bytes long; a usable one is a few hundred.
 if (('KerberosAuthService' -in @($job.Services)) -and $after.KeytabBytes -lt 32) { $problems += "Kerberos keytab missing or empty ($($after.KeytabBytes) bytes): run setupKerberos.ps1 on this server signed in as a domain admin" }
 # The patch above restarted the services: check what the Kerberos service serves at the very end.
@@ -2267,15 +2779,24 @@ if ($result.InstallerExit -in 3010, 1641) {
     $problems += 'the installer needs this server restarted: restart it, then run -Mode Verify (and -Mode RepairKeytab if the keytab is empty)'
 }
 
+# 1.7.0: every warning of this run (the wrapper's, the hotfix, the certificate on an in-between
+# step, JAVA_HOME) is in Warnings and also at the end of the message, so the summary carries it.
+$result.Warnings = @($warnings)
 if ($problems.Count) {
     $result.Status = 'Unhealthy'; $result.Message = ($problems -join '; ')
     Write-ErrorEntry ("Post-upgrade check failed: " + $result.Message) 'health'
+    if ($warnings.Count) { $result.Message = (@($result.Message) + @($warnings) | Where-Object { $_ }) -join '; ' }
     Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
     Write-AuditEntry 'FAILED' 'health' $result.Message
     exit 1
 }
 $result.Status = 'Success'
+# An in-between step (1.7.0): the connector is on the step's version; the same command takes the next.
+$runAgain = ''
+if ([string]$job.StepVersion) { $result.NextStep = [string]$job.NextStep; $runAgain = Get-RunAgainText -StepVersion ([string]$job.StepVersion) -NextStep ([string]$job.NextStep) }
+$result.Message = (@($runAgain) + @($warnings) | Where-Object { $_ }) -join '; '
 Say ("After: version {0}; {1} services running; java with flag {2}/{3}" -f $after.InstalledVersion, $running, $after.JavaWithFlag, $after.JavaCount) 'OK'
+if ($runAgain) { Say $runAgain 'OK' }
 Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
-Write-AuditEntry 'SUCCESS' 'upgrade' ("from=" + $before.InstalledVersion + " to=" + $after.InstalledVersion)
+Write-AuditEntry 'SUCCESS' 'upgrade' ("from=" + $before.InstalledVersion + " to=" + $after.InstalledVersion + $(if ($result.Action) { ' action=' + $result.Action } else { '' }) + $(if ($result.NextStep) { ' next=' + $result.NextStep } else { '' }))
 exit 0

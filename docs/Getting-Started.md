@@ -1,8 +1,8 @@
 # Getting Started
 
-Access Connector Automated Upgrade installs, upgrades and repairs Omnissa Access Connectors from one command. It is not tied to one connector version: the version installed is whichever installer file you name in the fleet file. So far it has been run with connector versions 24.12.0.0, 26.05.0.0 and 26.10.0.0 (`docs/Validation-Record.md`).
+Access Connector Automated Upgrade installs, upgrades and repairs Omnissa Access Connectors from one command. It is not tied to one connector version: the version installed is whichever installer file you name in the fleet file. So far it has been run with connector versions 24.12.0.0, 26.05.0.0 and 26.10.0.0 (`docs/Validation-Record.md`). Since 1.7.0 it also knows connectors of the earlier generation, named `Workspace ONE Access Connector`, and checks each upgrade against the supported upgrade paths, which it keeps as data in a file of their own, `FleetDeploy/upgrade-paths.psd1` (section 7.3). Release 1.7.0 is built and tested offline only: none of it has yet run on a connector.
 
-This guide takes you from nothing to a first upgrade. It starts with a quick start: what to have ready and the steps in order, each with the section that explains it in full. Sections 1 to 13 then cover the two ways the tool can reach a connector (SSH and WinRM), how to stand up SSH on a Windows server, the fleet file, the first run, clean installs on new servers, and how to choose which connector services are installed. Section 14 gives worked examples for different networks, directory layouts and kinds of deployment, and section 15 lists what the tool does not do, with what to do instead. Section 17 is a checklist of everything to get ready before an upgrade, to print and tick.
+This guide takes you from nothing to a first upgrade. It starts with a quick start: what to have ready and the steps in order, each with the section that explains it in full. Sections 1 to 13 then cover the two ways the tool can reach a connector (SSH and WinRM), how to stand up SSH on a Windows server, the fleet file and the upgrade-path data file, the first run and what it shows before you confirm it, older connectors, clean installs on new servers, and how to choose which connector services are installed. Section 14 gives worked examples for different networks, directory layouts and kinds of deployment, older connectors among them, and section 15 lists what the tool does not do, with what to do instead. Section 17 is a checklist of everything to get ready before an upgrade, to print and tick.
 
 <!-- disclaimer -->
 > [!CAUTION]
@@ -32,7 +32,8 @@ This is the whole job in nine steps. Each step says how you can tell it worked, 
 | A computer to run the tool from, called the **admin machine** | Your own Mac, Linux or Windows computer, or a management server. It needs PowerShell 7 (step 1). | Always |
 | A list of your connector servers, and the tenant each one belongs to | Your own records, or the Access console | Always |
 | The connector installer `.exe` for the version you want | Omnissa's download site | Always |
-| Omnissa's release notes for that version | Omnissa's documentation site | Always: they list the versions it can be upgraded from, whether it needs a new configuration file, and the Windows Server and .NET Framework versions it needs. The tool checks none of this. |
+| Omnissa's release notes for that version | Omnissa's documentation site | Always: they list the versions it can be upgraded from, whether it needs a new configuration file, and the Windows Server and .NET Framework versions it needs. The tool checks the upgrade path against its own copy of the paths, `upgrade-paths.psd1`, which is only as current as its last edit (section 7.3). It checks none of the rest. |
+| The installers of the versions in between | Omnissa's download site | Only for a connector whose installed version has no supported direct upgrade to the new one, if you take it there one version at a time (section 8.5) |
 | Each tenant's configuration file (`es-config.json`) and its password | The Access console, under Integrations > Connectors (below the table) | Always |
 | A snapshot or backup of each connector's virtual machine | Your virtualisation or backup team | Before every real run: the tool does not take one |
 | An account that is an administrator on each connector server | Your server team | Always |
@@ -64,9 +65,9 @@ bash Prerequisites/install-powershell7-macos.sh
 
 Each one installs Microsoft's own package after checking it against the SHA-256 published with the release (on Windows, when that list cannot be read, against the digest GitHub records for the file) and checking that Microsoft signed it, and changes nothing when PowerShell 7 is already current. Run the Windows one at the console or by Remote Desktop: it refuses to run over SSH (section 13). **It worked when** `pwsh --version` shows 7 or later. The connector servers need nothing extra: they already have the Windows PowerShell 5.1 that the tool uses there. (Section 2)
 
-2. **Put the tool in a folder.** Download the latest release (recommended) from the Releases page, https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/releases, and unzip its ZIP file, `Access-Connector-Automated-Upgrade-<version>.zip`, into a folder on the admin machine or on a file share it can reach. Or clone the repository, https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade, into such a folder. This folder is the **staging folder**. On Windows, unblock a downloaded ZIP before you unzip it (section 6), or PowerShell refuses to run the scripts. **It worked when** the folder holds `FleetDeploy`, `Silent Install`, `Prerequisites`, `Installers`, `Configs`, `ChildCerts` and `TrustedCerts`. (Section 6)
+2. **Put the tool in a folder.** Download the latest release (recommended) from the Releases page, https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade/releases, and unzip its ZIP file, `Access-Connector-Automated-Upgrade-<version>.zip`, into a folder on the admin machine or on a file share it can reach. Or clone the repository, https://github.com/SquidlyMan/Access-Connector-Automated-Upgrade, into such a folder. This folder is the **staging folder**. On Windows, unblock a downloaded ZIP before you unzip it (section 6), or PowerShell refuses to run the scripts. **It worked when** the folder holds `FleetDeploy` (with the two scripts and `upgrade-paths.psd1`), `Silent Install`, `Prerequisites`, `Installers`, `Configs`, `ChildCerts` and `TrustedCerts`. (Section 6)
 
-3. **Add your files to it.** The installer goes in `Installers`, each tenant's `es-config.json` in `Configs`, the Kerberos `.pfx` in `ChildCerts`, and any CA certificates the connectors must trust in `TrustedCerts`. If your connector version needs Omnissa's Java4Shell patch, unzip it into `Installers\Java4shellPatch` (section 6, step 5). **It worked when** every file is in its folder. (Section 6)
+3. **Add your files to it.** The installer goes in `Installers` (with the installers of any versions in between, section 8.5), each tenant's `es-config.json` in `Configs`, the Kerberos `.pfx` in `ChildCerts`, and any CA certificates the connectors must trust in `TrustedCerts`. If your connector version needs Omnissa's Java4Shell patch, unzip it into `Installers\Java4shellPatch` (section 6, step 5). **It worked when** every file is in its folder. (Section 6)
 
 4. **Open a way in to each connector.** Choose one route (section 3 compares them). Proven so far: SSH from a Mac admin machine, and WinRM from a Windows admin machine to connectors without Kerberos Auth. **For connectors with Kerberos Auth, SSH works;** WinRM works for dry runs with Microsoft's `spn_prefix` value set on the admin machine, and a real upgrade over WinRM to such a connector is not yet proven (section 5.2). Not yet proven: SSH from a Windows or Linux admin machine (`docs/Validation-Record.md`).
 - **SSH** (recommended): every part of the tool works over it. It is built for a Mac, Linux or Windows admin machine. Make one SSH key on the admin machine (section 4.3), then turn on OpenSSH Server on each connector and let that key in. `Prerequisites\Install-OpenSSHServer.ps1` does the connector's part in one step: run it elevated on each connector with your public key, or on several connectors at once from a Windows admin machine (built, not yet run that way; section 4, "The quick way"). For every connector in one organizational unit (OU), `Deploy-OpenSSH-GPO.ps1` does it through Group Policy (Implementation Guide, section 4). **It worked when** `ssh administrator@connector1.example.local hostname` prints the server's name without asking for a password (section 4.6).
@@ -92,7 +93,7 @@ Then let the tool check the spreadsheet and write the fleet file from it. The fi
 
 **It worked when** the first command lists every group and connector with no problems, and the second one says it wrote the fleet file. (Sections 7, 7.1, 7.2)
 
-Then make the fleet file's `JavaPatchDir` line match step 3: on (no `#` in front of it) when your version needs the Java4Shell patch, commented out (a `#` in front) when it does not. A fleet file written by the import has the line commented out; `fleet.example.psd1` has it on. A run stops before it contacts anything when the line is on and the patch is not in its folder.
+Then make the fleet file's `JavaPatchDir` line match step 3: on (no `#` in front of it) when your version needs the Java4Shell patch, commented out (a `#` in front) when it does not. A fleet file written by the import has the line commented out; `fleet.example.psd1` has it on. A run stops before it contacts anything when the line is on and the patch is not in its folder. With `upgrade-paths.psd1` beside the scripts, the patch is applied only on the versions that file lists for it (section 8.6).
 
 6. **Look before you change anything** (SSH only; over WinRM, skip this step). This shows each connector's version and services:
 
@@ -108,7 +109,7 @@ Then make the fleet file's `JavaPatchDir` line match step 3: on (no `#` in front
 ./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 -DryRun
 ```
 
-**It worked when** every connector shows `DryRunPassed`. The checks: the PFX opens with its password, the domain admin account can start the work on the connector, the configuration file is valid and, for Kerberos Auth connectors, the service account password works. Some passwords can be checked only for the right form: the configuration file's always, and the service account's on connectors without Kerberos Auth. Whether they are correct shows in the real run. (Section 8.2)
+**It worked when** every connector shows `DryRunPassed`. The checks: the PFX opens with its password, the domain admin account can start the work on the connector, the configuration file is valid and, for Kerberos Auth connectors, the service account password works. Some passwords can be checked only for the right form: the configuration file's always, and the service account's on connectors without Kerberos Auth. Whether they are correct shows in the real run. Over SSH the dry run first reads what is installed on each connector and shows it under `ROUTE`: the version there, the path to the installer and what a real run does. A connector marked `A real run STOPS at this connector` has no supported direct upgrade to the installer, or is refused for another reason given there; section 8.5 gives the two ways on for an older connector. (Sections 8.2 and 8.4)
 
 8. **Do the real run on that tenant, one connector first.** Take a snapshot or backup of each connector's virtual machine before you start: the tool does not. Then upgrade one connector on its own. A wrong configuration file password shows only on the first connector of a real run (step 7), so doing that one alone keeps the rest of the tenant online. While it is down, sign in through Access to check that the tenant works on its other connectors. When it is back and healthy, do the rest of the tenant (14.16):
 
@@ -119,7 +120,7 @@ Then make the fleet file's `JavaPatchDir` line match step 3: on (no `#` in front
     -Connector connector2.example.local
 ```
 
-The tool shows its plan, checks the sign-in to each connector (over SSH, as in step 7), asks you to type `YES`, then asks for the passwords. It does the connectors one at a time, about ten minutes each, so a tenant with two or more healthy connectors stays online. If a connector is not healthy afterwards, the tool stops before the next one. **It worked when** the summary shows `Success` for every connector. (Sections 8.3 and 12)
+The tool shows its plan, checks the sign-in to each connector and shows `ROUTE` (over SSH, as in step 7), then lists under `RECOMMENDED` the Access console steps of the upgrade procedure, which it does not do itself (section 8.6). It asks you to type `YES`, then asks for the passwords. It does the connectors one at a time, about ten minutes each, so a tenant with two or more healthy connectors stays online. If a connector is not healthy afterwards, the tool stops before the next one. **It worked when** the summary shows `Success` for every connector. (Sections 8.3 and 12)
 
 9. **Check, then do the rest.** Run step 6 again to see the new versions. On a Kerberos Auth connector, check that the certificate shows `ok`: putting your PFX certificate back at the end of an upgrade has run in one real upgrade so far (tool 1.5.5, 2026-12-09), so if it shows `SELF-SIGNED by the installer`, run `-Mode RepairCertificate` (section 9). The summary and the logs are in `FleetDeploy/FleetLogs`. Then repeat steps 7 and 8 for each other tenant, or leave out `-Tenant` to do every tenant in the fleet file, top to bottom. (Section 12)
 
@@ -140,6 +141,9 @@ If a step stops with a message you do not understand, see section 13. Section 14
 | PFX | A certificate file with its private key. The Kerberos Auth service uses it for its secure (HTTPS) connections. |
 | Keytab | The Kerberos key store that the Kerberos Auth service needs. It is rebuilt during a Kerberos Auth upgrade (section 9). |
 | Dry run | A rehearsal: everything is copied and checked, and nothing is installed (`-DryRun`). |
+| Generation | Which product a connector is: `Access Connector`, or the earlier `Workspace ONE Access Connector`, with other service names and another install folder. Since 1.7.0 the tool knows both (section 7.3). |
+| Upgrade path | The installed versions from which an installer can upgrade a connector in place, as Omnissa publishes them. The tool keeps them in `upgrade-paths.psd1` (section 7.3). |
+| ROUTE | What a run shows before `YES`, over SSH: for each connector, what is installed and what the run will do there (section 8.4). Over WinRM it shows each group's plan, and each connector's route when its session opens; with `-ForceUninstallAndReinstall`, each connector's before `YES` (section 8.3). |
 
 ## 1. What the tool does
 
@@ -152,16 +156,20 @@ You run one script, `Invoke-AccessConnectorUpgrade.ps1`, on an admin machine. It
 
 Connectors inside a tenant are done one at a time. A tenant with two or more connectors keeps one online throughout.
 
+With `upgrade-paths.psd1` beside the scripts (section 7.3), an SSH run reads what is installed on each connector before it asks you to confirm, changing nothing there, and shows what it will do on each, under `ROUTE` (section 8.4). A connector whose version has no supported direct upgrade to its group's installer is refused, with nothing touched, and `ROUTE` names the two ways on (section 8.5).
+
 | What you want | How |
 |---|---|
 | Upgrade existing connectors | Point the fleet file at the new installer and run the tool |
+| Upgrade an older connector that has no supported direct upgrade, one version at a time | Name the installers of the versions in between under `StepInstallers` in the fleet file; each run takes one step (section 8.5, 14.34) |
+| Uninstall an older connector and install the new version fresh | Add `-ForceUninstallAndReinstall`, one connector of a tenant per run (section 8.5, 14.35) |
 | Clean install on a new server | Same command; a server with no connector gets a fresh install |
 | Same-version clean reinstall | Add `-ForceReinstall` (uninstalls, then installs fresh) |
 | Choose the services | `Services` in the fleet file, per connector or group of connectors |
 | See the state, change no connector setting | `-Mode Verify` |
 | Write the fleet file from a spreadsheet | `-ImportFleet <file>` (section 7.1) |
 | Read installed connectors into a spreadsheet | `-Mode Discover` (section 7.2) |
-| Rehearse without installing | `-DryRun` |
+| Rehearse without installing | `-DryRun` (over SSH its `ROUTE` shows what a real run does on each connector: 14.33) |
 | Fix an empty Kerberos keytab | `-Mode RepairKeytab` |
 | Fix the Kerberos certificate | `-Mode RepairCertificate` |
 
@@ -171,7 +179,8 @@ Connectors inside a tenant are done one at a time. A tenant with two or more con
 |---|---|
 | Admin machine | macOS, Linux or Windows with PowerShell 7 or later (`pwsh`). The tool will not start under Windows PowerShell 5.1. WinRM mode needs a Windows admin machine. The connector servers themselves need only the Windows PowerShell 5.1 that Windows Server includes, over WinRM or SSH. If you use a connector server as the admin machine, install PowerShell 7 on it as well. The `Prerequisites` folder has scripts that install or update PowerShell 7 on Windows and on macOS (quick start, step 1). |
 | Reach to the connectors | SSH with key sign-in (port 22), or PowerShell remoting (WinRM, port 5985; the tool does not use WinRM over HTTPS). With WinRM, SSH is not needed for upgrades and clean installs. `-Mode Verify`, `-Mode Discover`, `-Mode Stage` and the two repair modes always use SSH. `Prerequisites\Install-OpenSSHServer.ps1` sets up SSH on a connector in one step (section 4). |
-| Connector installer | The Omnissa Access Connector installer `.exe` for the version you want |
+| Connector installer | The Omnissa Access Connector installer `.exe` for the version you want, and, for an older connector you take there one version at a time, the installers of the versions in between (section 8.5) |
+| Upgrade-path data file | `FleetDeploy/upgrade-paths.psd1`, part of the tool: keep it beside the two scripts (section 7.3) |
 | Tenant configuration file | The `es-config.json` from the Access console (Integrations > Connectors), and its password. Read the release notes of the version you install: some versions need a newly made file (26.05's and 26.10's say so). Where to make one: quick start, "What to have ready". |
 | Service account | Needed when a connector runs Kerberos Auth or Virtual App: the account name and its password |
 | Kerberos PFX | Needed for Kerberos Auth: a PFX whose certificate names every connector it is used on, and its password |
@@ -189,6 +198,7 @@ The connectors themselves need only what the Omnissa installer needs, plus Windo
 | Upgrade and clean install | Yes | Yes | Yes, by hand or scheduled on the connector |
 | Verify, Discover, RepairKeytab, RepairCertificate | Yes | No, these use SSH | No |
 | Connectors with Kerberos Auth | Yes | Dry runs proven, with Microsoft's `spn_prefix` value on the admin machine; a real upgrade not yet (5.2) | Yes, run as a domain admin on the connector |
+| What is installed read before `YES` (`ROUTE`, section 8.4) | Yes | Only with `-ForceUninstallAndReinstall`; otherwise each connector is read when its session opens | No |
 | Logs copied back to one folder | Yes | No, they stay on the connector | No |
 | Set-up work | Enable OpenSSH Server on each connector (one script, section 4) | Usually none on domain-joined servers | Same as SSH |
 
@@ -450,7 +460,7 @@ When the connectors have no SSH, these parts of the tool are **not available**:
 
 The "instead" routes need a sign-in on the connector itself, which this tool exists to avoid, and they have not been tested from a remoting session. If you need the report and repair modes, open SSH on at least the connectors that run Kerberos Auth; the two routes can be mixed.
 
-Everything else works over WinRM: building the fleet file from a spreadsheet (`-ImportFleet` contacts no connector), upgrades, clean installs, `-ForceReinstall` (including changing the services), `-DryRun`, one connector at a time with the health gate, `-ParallelTenants` and `-Parallel`, the summary on screen and in the CSV, the keytab check and the certificate step at the end of a Kerberos Auth upgrade, and the cleaning of the installer's log on the connector.
+Everything else works over WinRM: building the fleet file from a spreadsheet (`-ImportFleet` contacts no connector), upgrades, clean installs, `-ForceReinstall` (including changing the services), `-DryRun`, one connector at a time with the health gate, `-ParallelTenants` and `-Parallel`, the summary on screen and in the CSV, the keytab check and the certificate step at the end of a Kerberos Auth upgrade, and the cleaning of the installer's log on the connector. The parts added in 1.7.0 are built for WinRM too: the upgrade-path checks, `StepInstallers` (not with `-Parallel`) and `-ForceUninstallAndReinstall`, with each connector's route shown when its session opens, or before `YES` with that switch (8.3). None of them has yet run on a connector.
 
 ### 5.2 Kerberos Auth connectors over WinRM
 
@@ -479,7 +489,8 @@ The folder already has the layout:
 
 ```
 <staging folder>/
-    FleetDeploy/        the tool, your fleet file, and the FleetLogs folder
+    FleetDeploy/        the two scripts, upgrade-paths.psd1, your fleet file,
+                        and the FleetLogs folder
     Silent Install/     Install-AccessConnector.ps1 (runs the vendor installer)
     Prerequisites/      set-up scripts: PowerShell 7, OpenSSH Server (section 4)
     Installers/         the connector installer .exe (you add this)
@@ -487,6 +498,8 @@ The folder already has the layout:
     ChildCerts/         the Kerberos PFX (Kerberos connectors only)
     TrustedCerts/       CA certificates to trust (optional)
 ```
+
+`FleetDeploy` holds the two scripts and, since 1.7.0, the upgrade-path data file `upgrade-paths.psd1`, which holds the supported upgrade paths (section 7.3). Keep the three files together. When you copy the tool to another folder or share, or update a copy of it, copy `upgrade-paths.psd1` with the two scripts, and `Silent Install` of the same release. Without the data file the tool still runs, but it says so in a `[note]`, checks no upgrade path, and stops a run with `-ForceUninstallAndReinstall` or `StepInstallers` before it contacts anything.
 
 **A downloaded ZIP on Windows.** Windows marks a ZIP file that came from the internet or from an e-mail, and every file you unzip from it. PowerShell then refuses to run the scripts, with "... is not digitally signed. You cannot run this script on the current system". Before you unzip it, unblock the ZIP: right-click it, choose Properties, tick Unblock and click OK, or in PowerShell, in the folder you downloaded it to (with the version in its name):
 
@@ -504,11 +517,11 @@ Starting PowerShell as `pwsh -ExecutionPolicy Bypass` also works, for that windo
 
 Add your own files:
 
-1. Put the connector installer in `Installers`.
+1. Put the connector installer in `Installers`, and the installers of any versions in between that an older connector needs (section 8.5).
 2. Put each tenant's `es-config.json` in `Configs`, each with its own file name. Where to make one, and why the version you install may need a new one: quick start, "What to have ready".
 3. For Kerberos connectors, put the PFX in `ChildCerts`.
 4. Put any CA certificates the connector must trust in `TrustedCerts`.
-5. If your connector version needs the Java4Shell patch (Omnissa HW-283446, for 26.05 and 26.10), unzip it into `Installers\Java4shellPatch`.
+5. If your connector version needs the Java4Shell patch (Omnissa HW-283446), unzip it into `Installers\Java4shellPatch`. The versions it is for are listed in `upgrade-paths.psd1`, under `Patch` (26.05 and 26.10 in the file that ships with 1.7.0; section 7.3).
 
 No passwords go in any file. They are asked for at hidden prompts when you run the tool.
 
@@ -522,6 +535,7 @@ To write it by hand: in `FleetDeploy`, copy `fleet.example.psd1` to `fleet.psd1`
 @{
   Name                = 'TENANT1'
   Installer           = 'Installers\Access-Connector-Installer.exe'
+  InstallerVersion    = '26.10.0.0'
   ExpectVersionPrefix = '26.10'
   ConfigFile          = 'Configs\tenant1-es-config.json'
   TrustStore          = 'TrustedCerts'
@@ -540,6 +554,7 @@ To write it by hand: in `FleetDeploy`, copy `fleet.example.psd1` to `fleet.psd1`
 |---|---|
 | `Name` | Your label for this connector group. Used with `-Tenant`. Each entry needs a `Name` of its own: letter case and spaces around it do not count, so `TENANT1` and `tenant1` are one `Name`. |
 | `Installer` | The installer to run. This is what sets the version. |
+| `InstallerVersion` | The installer's version, in quotes. Optional when the installer's file name carries its version. Set it otherwise: `ROUTE` needs it before `YES`, `-ForceUninstallAndReinstall` refuses a connector without it, and with `upgrade-paths.psd1` in force a connector is refused when its install script cannot read the installer's version either. |
 | `ExpectVersionPrefix` | Optional. The run fails its health check unless the installed version starts with this. |
 | `ConfigFile` | The tenant's `es-config.json`. |
 | `Services` | The connector services to install. See section 11. |
@@ -549,7 +564,7 @@ To write it by hand: in `FleetDeploy`, copy `fleet.example.psd1` to `fleet.psd1`
 | `InstallDir`, `EnableFips`, the four `...Port` settings, `ProxyHost`, `ProxyPort`, `ProxyUser`, `NonProxyHosts` | Optional installer settings: install folder, FIPS mode, service ports, outbound proxy. Leave them out for the installer defaults. With `ProxyUser` the proxy password is asked at run time. See `docs/Fleet-File-Reference.md`. |
 | `Connectors` | The servers, in the order they are done. |
 
-To move to a different connector version later, put the new installer in `Installers` and change `Installer` (and `ExpectVersionPrefix`). Nothing else in the tool is tied to a version. The full list of settings is in `docs/Fleet-File-Reference.md`.
+To move to a different connector version later, put the new installer in `Installers` and change `Installer` (and `InstallerVersion` and `ExpectVersionPrefix`). The tool's code holds no connector version: the supported upgrade paths, the versions the Java4Shell patch is for and the on-premises limit are data, in `upgrade-paths.psd1` (7.3). At the top of the fleet file, outside the entries, `StepInstallers` names the installers of versions in between, for older connectors (section 8.5). The full list of settings is in `docs/Fleet-File-Reference.md`.
 
 ### 7.1 Or fill in a spreadsheet
 
@@ -587,7 +602,7 @@ Things to know:
 - **The first sheet is read.** The import reads the first sheet that is not hidden, so keep `Fleet` first. The check names the sheet it read.
 - **No passwords.** A column that looks as if it holds passwords is refused. Passwords are asked at run time, as always.
 - **Versions in Excel.** Excel turns `26.10` typed into an ordinary cell into `26.1`. The template's `Fleet` sheet is formatted as Text, so this does not happen there. Keep working in the `.xlsx` file: a CSV file loses that format when Excel opens it. The import warns when a version looks damaged.
-- **Where the fleet file goes.** It is written as `fleet.psd1` beside the script, as `fleet.<name>.psd1` with `-Fleet <name>`, or to the file `-FleetConfig <path>` names. If that file is there already and holds groups, you are asked to type `YES`. Either way, the old file is kept beside it as `fleet.psd1.bak-<date>_<time>` (a copy is never overwritten), and its top-level settings (`StagingRoot`, `StagingFolders`, `CentralLogRoot`, `InstallScript`, `JavaPatchDir`) are carried over. The groups all come from the spreadsheet. A note, also in the dry run, names any group of the old file that the spreadsheet does not hold, and any setting the old file sets for a group that the spreadsheet leaves blank, because the new file will not have them.
+- **Where the fleet file goes.** It is written as `fleet.psd1` beside the script, as `fleet.<name>.psd1` with `-Fleet <name>`, or to the file `-FleetConfig <path>` names. If that file is there already and holds groups, you are asked to type `YES`. Either way, the old file is kept beside it as `fleet.psd1.bak-<date>_<time>` (a copy is never overwritten), and its top-level settings (`StagingRoot`, `StagingFolders`, `CentralLogRoot`, `InstallScript`, `JavaPatchDir` and, since 1.7.0, `StepInstallers`) are carried over. The groups all come from the spreadsheet. A note, also in the dry run, names any group of the old file that the spreadsheet does not hold, and any setting the old file sets for a group that the spreadsheet leaves blank, because the new file will not have them.
 - **Java4Shell patch.** A new fleet file has the `JavaPatchDir` line commented out. If your connector version needs the patch (section 6, step 5), open `fleet.psd1` and remove the `#` in front of that line.
 - The import ends by giving the next commands: `-Mode Verify`, then a dry run (section 8). They name the file written whenever a run would not pick it by itself. When that is because a `fleet.<this computer name>.psd1` or `fleet.<this computer domain>.psd1` is also there, a note says so.
 
@@ -626,6 +641,39 @@ Which fleet file those commands write:
 
 Discover sends back only the settings it needs. It never keeps or sends back the passwords and secrets the connector holds, even where they sit in the same file as a setting it reads. What it reads, and how each column is filled, is in `docs/Fleet-File-Reference.md`, under "Discovering existing connectors".
 
+Since 1.7.0 Discover also reads a connector of the earlier generation, and shows its product name after its version. It names in `Notes` a product of the legacy family, a connector-like product it does not know, and connector services left without a product: a run refuses such a server (section 7.3).
+
+### 7.3 The upgrade paths: upgrade-paths.psd1
+
+Omnissa publishes, for each connector release, the installed versions it can be upgraded from. Since 1.7.0 the tool keeps those upgrade paths as data, in `FleetDeploy/upgrade-paths.psd1`, beside the two scripts. The file is part of the tool and ships with it. The tool's code holds no connector version: the versions are in this file, and you edit it when Omnissa publishes a release.
+
+What the file holds. The versions in the last column are examples of the data, from the file that ships with 1.7.0; they are not properties of the tool, and your copy may differ:
+
+| Part | What it says | In the file that ships with 1.7.0 |
+|---|---|---|
+| `Paths` | For each installer version: the installed versions it upgrades in place (`From`), the product name it registers, what it demands of the server (`Requires`, Windows builds) and notes printed for a run that installs it | 26.10 upgrades 24.12.0.0, 24.12.1.0 and 26.05 in place; 24.07 upgrades 22.05, 22.09.0.0, 22.09.1.0 and 23.09.0.0, and registers `Workspace ONE Access Connector` |
+| `Patch` | The versions the Java4Shell patch in `JavaPatchDir` is for | 26.05 and 26.10 |
+| `OnPremises` | The last connector version that an on-premises Access release supports | 26.05, for on-premises Access 24.12.x |
+| `Unproven` | Starting versions no installer of which was read: handled by the same rules, and marked "not proven" | 21.08, 22.05 and 22.09.0.0 |
+| `ReinstallFrom` | The starting versions the uninstall-and-reinstall procedure names (section 8.5) | 22.05, 22.09, 23.09 and 24.12 |
+
+Each entry says where it came from (`Source`) and when it was read (`Read`). The entries of the file as shipped were taken from an upgrade guide of December 2026, as their `Source` lines say; nobody on this project has opened the vendor pages that guide names. So check the entries for your versions against Omnissa's release notes (quick start, "What to have ready"). A version with two numbers, such as `26.10`, covers every release that starts with those two numbers.
+
+When Omnissa publishes a release, add an entry for it, with the versions its release notes say it can be upgraded from, and write in `Source` who confirmed it and in `Read` the date. Change `Patch` and `OnPremises` when Omnissa's advisories or interoperability information change. Upgrades, dry runs, `-Mode Stage` and `-Mode Verify` read the file before they contact anything: a file that cannot be read, or one with a fault, stops the run with the fault named, and nothing is contacted. The audit line names the data in force (`paths=<newest Read date>/<first 12 characters of its SHA-256>`).
+
+With the file beside the scripts:
+
+- **A connector whose version has no listed direct upgrade to its group's installer is refused**, with nothing touched. Before 1.7.0 the tool ran the installer across any gap. `ROUTE` says why and names the two ways on: step by step, or uninstall and install fresh (sections 8.4 and 8.5). A path to an installer the file has no entry for, or from a later update of a listed release, is not checked: the run goes on with a warning.
+- **An installer whose version cannot be read is refused** on a server where a connector is installed: set `InstallerVersion` in the fleet entry (section 7).
+- **The Java4Shell patch is applied only where `Patch` lists the version** the connector ends the run on, on the current generation (section 8.6).
+- **A run that installs a version above the on-premises limit gets a warning** (section 8.6).
+
+Without the file the tool still runs, as releases before 1.7.0 did: a `[note]` says so, no upgrade path is checked, the Java4Shell patch is applied after every install of the current generation (never on the earlier generation), `-Mode Verify` shows no upgrade line, and a run with `-ForceUninstallAndReinstall` or `StepInstallers` stops before it contacts anything. The audit line says `paths=none`. So copy the file with the scripts (section 6).
+
+**Both generations.** Since 1.7.0 the tool also knows the earlier generation of the connector, `Workspace ONE Access Connector`, whose services are named without the `Access` prefix (`DirectorySyncService`, `UserAuthService`, `KerberosAuthService`, `VirtualAppService`) and whose folder is `Workspace ONE Access`. Up to 1.6.0 the tool did not see such a connector (14.18). On it the install script stops the services before the installer runs, applies the FIPS check and the keytab copy, and checks that generation's services after the install. Verify and Discover show the product name after its version. The repair modes refuse it: they repair the current generation only. A server with a product of the legacy family (`VMware Identity Manager Connector`), which no connector installer upgrades, a connector-like product of VMware or Omnissa that the tool does not know, or connector services left without a product, is refused with nothing touched (before 1.7.0 the last two got a fresh install planned over them). These hold with or without the data file. Products are matched by their exact names.
+
+**Tested:** built and tested offline only. Nothing in 1.7.0 has run on a connector or under Windows PowerShell 5.1. The earlier generation's product, service and folder names come from reading the installer packages, and on a lab server they were seen for one version only.
+
 ## 8. Your first run
 
 Open a terminal on the admin machine, go to the `FleetDeploy` folder and start PowerShell 7 by typing `pwsh`. On Windows, start it as `pwsh -ExecutionPolicy Bypass` if your policy blocks scripts run from a share. Type the commands below at its prompt, in order. A backtick at the end of a line means the command continues on the next line.
@@ -648,6 +696,8 @@ This copies the files and runs every pre-flight check: the PFX opens with the pa
 
 The checks run on every connector, also one that is already on the installer's version. A real run would skip such a connector, and the dry run says so in a note: "A real run would SKIP this connector". Add `-ForceReinstall` if you want it reinstalled.
 
+Over SSH, with `upgrade-paths.psd1` beside the scripts, the dry run first reads what is installed on each connector and shows `ROUTE (DRY RUN)`, its notes and `RECOMMENDED`, before any password is asked (8.4). A connector a real run would stop at, one with no listed direct upgrade to its group's installer for example, ends `DryRunFailed` with `A real run would STOP here: ...` and the reason; nothing is changed, and the dry run goes on to the others.
+
 When a connector fails its dry run, the dry run goes on to every other connector you selected, so that each gets its own result in the summary (since 1.6.0; before, a connector that ended `DryRunFailed` left the rest of its group untried). It says so once for the group: "The dry run failed on <host>, but no account was refused there, so it goes on". The one exception is an account or password that was refused: a domain admin account that Windows refuses when the task is registered, a WinRM sign-in that a connector refuses, or a service account that the domain refuses (with an `Install-AccessConnector.ps1` older than 1.6.0 on the connector, which cannot say whether the account was refused, a failed pre-flight that checked it against the domain counts as refused). Each try of those is a sign-in against the domain, and enough failed sign-ins lock the account out, so the dry run then does not try the group's connectors not yet started ("Stopping: ..."), and the line says how many it left untried. With `-Parallel` every connector starts at once, so each of them tries the service account. A connector that SSH cannot sign in to still stops the run at the sign-in check, before any question. A real run still stops at the first connector that does not succeed.
 
 ### 8.3 The real run
@@ -656,7 +706,7 @@ When a connector fails its dry run, the dry run goes on to every other connector
 ./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1
 ```
 
-The tool shows the plan, checks that it can sign in to each connector over SSH, asks you to type `YES`, then asks for the passwords once per tenant. Allow roughly ten minutes per connector, during which that connector's services are down. The run ends with a summary and writes a CSV and the connectors' logs to `FleetDeploy\FleetLogs`.
+The tool shows the plan, checks that it can sign in to each connector over SSH, reads each connector and shows `ROUTE` and `RECOMMENDED` (8.4 to 8.6), asks you to type `YES`, then asks for the passwords once per tenant. Allow roughly ten minutes per connector, during which that connector's services are down. The run ends with a summary and writes a CSV and the connectors' logs to `FleetDeploy\FleetLogs`.
 
 If you are using WinRM, add `-Mode WinRM` to the dry run and the real run:
 
@@ -664,6 +714,8 @@ If you are using WinRM, add `-Mode WinRM` to the dry run and the real run:
 ./Invoke-AccessConnectorUpgrade.ps1 -Mode WinRM -Tenant TENANT1 -DryRun
 ./Invoke-AccessConnectorUpgrade.ps1 -Mode WinRM -Tenant TENANT1
 ```
+
+Over WinRM nothing is read before `YES`: `ROUTE` shows each group's installer, and each connector's own route is shown when its session opens, before anything is copied there. A dry run shows them all without changing anything. With `-ForceUninstallAndReinstall` the WinRM sign-in is asked before `YES` instead, so that each connector is read first.
 
 To start a run in one line from another shell or a scheduler, put `pwsh` in front (on Windows, `pwsh -ExecutionPolicy Bypass -File`; from a scheduler, add `-NonInteractive` so that a run stops at a prompt instead of waiting):
 
@@ -691,6 +743,78 @@ Typing is hidden. Passwords are never written to the fleet file, a command line 
 - Over SSH, a wrong domain admin password stops the run at the first Kerberos Auth connector, with nothing changed there: it is tried once, not once per connector (with `-ContinueOtherTenants`, the other groups go on, and a `-RunAsCredential` they share is tried once in each of them). Since 1.5.3 this holds with `-Parallel` and `-ParallelTenants` too, and it is the one thing they do differently: the first Kerberos Auth connector under each domain admin account starts on its own, a few seconds before the others, which start only once its task has started there. Why: the task is registered with that password, a real sign-in against the domain, and a mistyped password tried on many connectors at once would count as many failed sign-ins and could lock the account out before the tool saw the first failure. Tried once first, it costs one failed sign-in. Connectors already started that do not use that account (a group without Kerberos Auth, say) finish. Over WinRM, where that account is also the sign-in to the connectors, a sign-in that a connector refuses stops the run at that connector too, in a dry run as well, so a wrong password is not tried on every connector. Rehearse on one connector first, with `-Connector`.
 - For a Kerberos Auth group, the dry run's service account check is a real sign-in attempt against the domain. A wrong password counts towards that account's lockout, so retype it with care rather than running again and again. Since 1.6.0, when the domain refuses it, the dry run does not try it on the group's connectors not yet started ("Stopping: the domain refused the service account's sign-in on <host> ..."). With `-Parallel` there are none: every connector starts at once, so each tries it.
 
+### 8.4 ROUTE: what the run will do on each connector
+
+Since 1.7.0, with `upgrade-paths.psd1` beside the scripts, an upgrade or dry run over SSH reads what is installed on every selected connector before `YES`, after the sign-in check: "Reading what is installed on <n> connector(s), read-only...". It is the read of `-Mode Discover`: nothing is copied to or changed on the connectors. Then a section `ROUTE` (`ROUTE (DRY RUN)` in a dry run) shows an entry for each connector, in the order of the plan. Its lines:
+
+| Line | What it says |
+|---|---|
+| `has` | What is installed: version and product, or `nothing installed`, or what was found instead. With `-ForceUninstallAndReinstall` also the services, FIPS mode, folder and Windows build |
+| `target` | The version of the group's installer |
+| `path` | The listed upgrades from the installed version to the target, and how many runs that takes, with the date the data was read; a mark where the path passes the on-premises limit (8.6) |
+| `hotfix` | Whether the Java4Shell patch is listed for the version this run installs, and whether this run applies it (8.6) |
+| `files` | For a path in several steps, the installer for each step: named under `StepInstallers`, or `NOT NAMED` (8.5) |
+| `server` | A step whose installer does not support the server's Windows build |
+| `note` | Not proven from this version; for `-ForceUninstallAndReinstall`, whether the starting version is one the procedure names for that route; a state file that was ignored (8.5) |
+| `route` | What a real run does there: `FRESH INSTALL`, `already on ...: nothing is installed`, `UPGRADE IN PLACE`, `THIS RUN REACHES <step>, NOT <target>`, `UNINSTALL, THEN FRESH INSTALL`, or why it does not: `NOT DONE AS THE RUN STANDS`, `REFUSED: ...`, `STOPPED: ... is newer` |
+
+For a connector that a real run stops at, the `route` lines are shown in the warning colour and end with "A real run STOPS at this connector. Connectors after it in this run are not attempted (as after any failure). Leave it out with -Connector, or settle it first." A real run does the connectors before it; then that connector is refused, with nothing touched, and the run stops there, as after any failure. Where the connector has no listed direct upgrade, the entry gives the two ways on, `A.` step by step and `B.` uninstall and install fresh (8.5). Section 14.33 shows a whole `ROUTE` of a dry run.
+
+After the entries come notes said once per run, the on-premises warning and `RECOMMENDED` (8.6). Two stops are known only after the read: `-ForceUninstallAndReinstall` on two connectors of one Access tenant, and a step with `-Parallel` over SSH (8.5). A real run stops there, before `YES`, with nothing changed; a dry run says "[note] A real run would stop here: ..." and goes on.
+
+- A connector that could not be read gets `<host>: not read: <reason>` and `has : NOT READ`. Its route is decided on the connector by the same rules when the run reaches it, and a refusal there changes nothing. With `-ForceUninstallAndReinstall` such a connector is not contacted at all.
+- `ROUTE` is a forecast. The install script on the connector decides again with what it reads when the run reaches it.
+- Over WinRM, see 8.3. `-Mode Stage` shows no `ROUTE`; the staged job checks the path on the connector when it runs.
+- `-Mode Verify` adds one line to each connector with what an upgrade to its group's installer takes, such as `upgrade: 22.09.1.0 -> 26.10 needs 3 steps (24.07, 24.12.1.0, 26.10) (on-premises Access: stop at 26.05; see upgrade-paths.psd1)` with the data file as shipped (the last part marks the on-premises limit, 8.6). It does not change the line's colour.
+- Without `upgrade-paths.psd1` there is no `ROUTE` (7.3).
+
+### 8.5 Older connectors: two ways on
+
+When a connector's version has no listed direct upgrade to its group's installer (7.3), a run refuses it, with nothing touched. `ROUTE` names two ways on. Both need `upgrade-paths.psd1` beside the scripts.
+
+**A. Step by step.** Upgrade the connector in place, one listed version at a time. Put the installers of the versions in between in `Installers`, and name them under `StepInstallers` at the top of the fleet file, outside the entries. Paths are relative to the staging folder. An installer whose file name carries no version is given with its version:
+
+```
+StepInstallers = @(
+    'Installers\Access-Connector-Installer-24.12.1.0.exe'
+    @{ Installer = 'Installers\setup.exe'; InstallerVersion = '24.07.0.0' }
+)
+```
+
+Then run the group's usual command. Each run takes one step on each connector that needs one: it installs the next version of the path, and that connector ends `Success` with `RUN AGAIN: this connector is on <step>. Next step: <next>. ...` in its message, and `next <version>` after its line in the summary. The exit code stays 0 when nothing else failed. Check the connector, then run the same command again, until `ROUTE` says `UPGRADE IN PLACE` to the group's installer. Section 14.34 is a worked example.
+
+- An installer under `StepInstallers` is used only when `upgrade-paths.psd1` lists its version (a note says so otherwise). The check after a step expects the step's version, not `ExpectVersionPrefix`.
+- No step is taken with `-Parallel` (over SSH such a run stops before `YES`), and `StepInstallers` is not used with `-Mode Stage`.
+- `-ImportFleet` and Discover's draft keep `StepInstallers` from the fleet file they replace; the spreadsheet has no column for it.
+- An in-place upgrade applies the settings of the fleet entry, so a custom setting that is not in it may be reset. Between runs the connector stays on the step's version; whether that version works against your Access service in the meantime was not tested by this tool.
+- Kerberos Auth: on a step that ends below the group's installer, the tool may not be able to put the PFX certificate back (on the earlier generation, or when the vendor scripts lack what it needs). It then says so and goes on; the run that installs the group's installer puts it back. `RECOMMENDED` advises taking such a connector out of the Kerberos method's service hosts and the load balancer pool first.
+
+**B. Uninstall and install fresh (`-ForceUninstallAndReinstall`).** For a connector older than its group's installer: the tool uninstalls it (`msiexec /x` with its product code), then installs the group's installer fresh, with the settings of the fleet entry and the same configuration file. It is not an upgrade.
+
+- **What is lost.** Nothing else of the old installation is kept: edited service `.xml` files (Java memory, JVM arguments), Citrix options and any other setting made by hand that the fleet entry does not hold. `ROUTE` lists them under `LOST`. Record them first; the tool does not restore them. If the installer rejects the configuration file after the uninstall, no connector is installed until you make a new file in the Access console.
+- **Refused, with nothing touched:** a Kerberos Auth connector without a `Pfx` in its fleet entry, or with `-SkipDomainCheck`; an installed service missing from the entry's `Services`; two connector products registered; an uninstall entry that is not a product code; a Windows build that the installer does not support (`Requires` in the data file); a FIPS setting that would change while the entry does not state `EnableFips`. A connector whose state could not be read before `YES`, or whose group's installer version cannot be read from the fleet entry or the file name, is refused and not contacted at all (set `InstallerVersion`).
+- **One connector of an Access tenant per real run.** Fleet entries that name the same configuration file, or whose connectors report the same tenant URL, count as one tenant; a real run with two such connectors stops before `YES`, with nothing changed. Name one with `-Connector`, and add it back and verify it before the next. Not with `-Parallel`, `-ParallelTenants` or `-Mode Stage`.
+- **The tool never restarts a server.** When the uninstall of the connector, or of a Java program with `-RemoveJava`, asks for a restart (exit code 3010 or 1641), Windows reports a restart pending that was not pending before the uninstall, or the connector is still registered 60 seconds later, the run stops before the install with status `RestartNeeded`. The connector then stays uninstalled until you restart the server and run the same command again with `-Connector`, which installs fresh. Until that restart, a rerun is refused when the uninstall asked for it. A restart already pending before the uninstall, and file renames already pending in the connector's folder, bring a warning only.
+- **No rollback.** Take a snapshot of the server's virtual machine before the run. The only ways back are the install, or reverting that snapshot, and a snapshot does not restore services deleted in the Access console. Before `YES` a warning says how many connectors will be uninstalled.
+- What the uninstall leaves (the folder, its OpenJDK folder, a stale `JAVA_HOME`, `Path` entries) is reported, never deleted.
+- A connector already on the installer's version is left alone: that is `-ForceReinstall`. Both switches may be given; each acts on its own case. Over WinRM the sign-in is asked before `YES`, so that each connector is read first.
+
+**`-RemoveJava`** works only with `-ForceUninstallAndReinstall`; alone, it stops the run before anything is contacted. After the connector is uninstalled, it also uninstalls a Java, JRE or OpenJDK program installed inside the connector's own folder, by its product code. A Java installed anywhere else, such as a separate JRE that an earlier version used, is listed and left. When no such program is found, nothing is removed and the connector's OpenJDK folder is checked after the uninstall. If the Java uninstall fails, the run warns and installs anyway. `ROUTE` shows what it found on its `java` line. Section 14.35 is a worked example.
+
+**The state file.** On each connector the install script keeps `%ProgramData%\AccessConnectorUpgradeState\last-change.json`. It records each stage of `-ForceUninstallAndReinstall`, and an upgrade that failed and left no connector installed. A later run reads it to say what the last one left, in `ROUTE` too ("no connector: the last run uninstalled <version> and stopped for a restart ..."), and to refuse an install until the server has restarted when the uninstall asked for one. It holds no secret, account name or host name. It is used only when its folder is locked to Administrators and SYSTEM; otherwise it is ignored, with a warning. The tool does not delete it.
+
+### 8.6 Before YES: recommendations and warnings
+
+**RECOMMENDED.** When a run upgrades, steps or uninstalls a connector, a section `RECOMMENDED - not done by this tool (Access console and server)` follows `ROUTE`. It lists the steps of the upgrade procedure that the tool does not do: move the connector out of the services it runs in the Access console (directory sync hosts, the authentication methods' service hosts, virtual app collections), or suspend its services; take a snapshot before each step; check that another connector serves each service; take a Kerberos Auth connector out of a load balancer pool; write down the order of each list to put it back afterwards. For `-ForceUninstallAndReinstall` it adds the procedure's steps for that route, among them the vendor's step that deletes the connector's services in the console before an uninstall, which the procedure says cannot be undone. These are recommendations only. The tool does no console work and cannot check whether you did them, and none of them has been tested with this tool: it marks them as needing further testing. Decide with your own procedure which to follow.
+
+**On-premises Access.** When a run installs a version above the on-premises limit in `upgrade-paths.psd1` (26.05, for on-premises Access 24.12.x, in the file that ships with 1.7.0), a warning says so: "On-premises Access: this run installs <version>. ... If these connectors serve an on-premises Access appliance, stop at <limit>. This tool cannot tell whether a tenant is on-premises. Connectors of the cloud service are not concerned." It never stops a run. For connectors of an on-premises Access appliance, point the group at an installer no higher than the limit. `ROUTE`'s `path` line and Verify's upgrade line mark the limit too.
+
+**The hotfix.** With the data file, the Java4Shell patch in `JavaPatchDir` is applied only to a connector of the current generation that ends the run on a version `Patch` lists, and the health check asks for its flag only then. `-Mode Verify` turns a line yellow for a missing flag only on such a version. On a step, the run that installs the listed version applies it. A run that will not apply a listed patch (no `JavaPatchDir`, or `-SkipJavaPatch`) says so in `ROUTE`, before `YES` ("The path data lists a hotfix for <version>, and this run will not apply it: ...") and in the summary. It is never run on the earlier generation: the vendor script works on the current generation's folder and service names. Without the data file it is applied after every install of the current generation, as before 1.7.0.
+
+**JAVA_HOME.** Before an uninstall or an upgrade, while the services still run, and after an install where a service does not start, the tool's scripts on the connector warn when the machine's `JAVA_HOME`, or a service account's own, may stop a service or make it use another Java: a value that points at a folder with no `bin\java.exe`, or into the connector folder that the change removes or moves, and, before an uninstall, any value a service account has of its own. A service account's own value wins over the machine's, and can be read only while that account's profile is loaded; otherwise the warning says it could not be read. Each warning prints the commands to check and fix it on the connector. These warnings only read: the tool never changes `JAVA_HOME`. They are in the connector's run log and in the connector's message in the summary.
+
+**Tested:** built and tested offline only. Nothing in 1.7.0 has run on a connector: not `ROUTE`, the steps, the uninstall, the restart stops, `-RemoveJava`, the state file, the `JAVA_HOME` warnings or the recommendations.
+
 ## 9. Kerberos Auth connectors
 
 Three things are different when a connector runs the Kerberos Auth service. The tool handles all three; this section explains what you will see.
@@ -711,9 +835,11 @@ It checks each connector's keytab first and repairs only those whose keytab is e
 ./Invoke-AccessConnectorUpgrade.ps1 -Mode RepairCertificate -Tenant TENANT1
 ```
 
+**Older connectors** (since 1.7.0). Both repair modes refuse a connector of the earlier generation, `Workspace ONE Access Connector`, and say why: they repair the current generation only. `-ForceUninstallAndReinstall` refuses a Kerberos Auth connector whose fleet entry has no `Pfx`, and on a step below the group's installer the tool may not be able to put the PFX certificate back until the last step (section 8.5).
+
 ## 10. Clean install on a new server
 
-A clean install uses the same command as an upgrade. When the tool finds no connector on a server it reports "No connector services are registered on this server yet" and carries on with a fresh installation.
+A clean install uses the same command as an upgrade. When the tool finds no connector on a server it reports "No connector services are registered on this server yet" and carries on with a fresh installation. Since 1.7.0 a server where it finds connector services but no connector product, or a connector-like product it does not know, is refused instead, with nothing touched (section 7.3).
 
 1. Build the server to Omnissa's requirements for the connector version, and join it to the domain if it will run Kerberos Auth or Virtual App.
 2. Stand up SSH on it (section 4), or confirm WinRM answers (section 5).
@@ -728,7 +854,7 @@ A clean install uses the same command as an upgrade. When the tool finds no conn
     -Connector connector3.example.local
 ```
 
-To wipe and reinstall a connector that is already on the version you want, add `-ForceReinstall` to the same commands. The tool uninstalls the connector, then installs it fresh with the settings in the fleet file. This is also how you remove a service from a connector (section 11).
+To wipe and reinstall a connector that is already on the version you want, add `-ForceReinstall` to the same commands. The tool uninstalls the connector, then installs it fresh with the settings in the fleet file. This is also how you remove a service from a connector (section 11). For a connector on an older version, `-ForceUninstallAndReinstall` uninstalls it and installs the group's installer fresh (section 8.5).
 
 ## 11. Choose which services are installed
 
@@ -832,6 +958,7 @@ The tool uninstalls the connector and installs it fresh with the new set. The ve
 | `FleetDeploy\FleetLogs\ConnectorUpgrade_<date>_<time>.csv` | Tenant, connector, status, version before and after, exit codes |
 | `FleetDeploy\FleetLogs\<tenant>_<connector>_<date>_<time>\` | That connector's logs (SSH mode) |
 | `C:\ProgramData\AccessConnectorUpdate\Logs` on the connector | The same logs at the source |
+| `%ProgramData%\AccessConnectorUpgradeState\last-change.json` on the connector | Since 1.7.0: what the last `-ForceUninstallAndReinstall`, or an upgrade that left no connector installed, did there (section 8.5) |
 | `-AuditLog <path>` | One appended line per run: who ran what, with which accounts, and the outcome |
 | `-ErrorLog <path>` | The detail of each failure |
 
@@ -839,9 +966,10 @@ The exit code is 0 when every selected connector succeeded and 1 otherwise, so a
 
 | Status | Meaning |
 |---|---|
-| `Success` | Installed and healthy |
+| `Success` | Installed and healthy. With `RUN AGAIN` in its message, it took an in-between step: run the same command again for the next one (section 8.5) |
 | `DryRunPassed` / `DryRunFailed` | Result of the pre-flight checks; nothing installed |
-| `Blocked` | Refused before anything was changed; the message says why |
+| `Blocked` | Refused before anything was changed; the message says why (since 1.7.0 also a connector with no listed direct upgrade, and the other refusals of section 7.3 and 8.5) |
+| `RestartNeeded` | Since 1.7.0: `-ForceUninstallAndReinstall` uninstalled the connector and the server needs a restart; nothing was installed. Restart it, then run the same command again with `-Connector` (section 8.5) |
 | `Failed` | The install script ended with an error: the installer failed, or a check stopped it (read `AccessConnector_Audit_*.log` in the connector's logs). Services that were running before are started again |
 | `Unhealthy` | Installed, but a check afterwards did not pass; the message says which |
 | `Skipped` | Not attempted because an earlier connector failed |
@@ -864,6 +992,17 @@ The exit code is 0 when every selected connector succeeded and 1 otherwise, so a
 | "[note] -Mode WinRM: <group> has Kerberos Auth Service. WinRM may not be able to sign in to its connectors by name (0x80090322) ..." | A WinRM run selects a group with Kerberos Auth. Said before anything is asked; it stops nothing. If the run then gives the message in the next row for that group's connectors, use `-Mode SSH` for that group, or Microsoft's `spn_prefix` value (section 5.2). |
 | "WinRM could not sign in to <host> by its name (0x80090322, wrong principal)" | Likely cause: the connector's group has Kerberos Auth, whose set-up gives the name WinRM asks for, `HTTP/<host>`, to an Active Directory account of its own (section 5.2). To check, run `setspn -Q HTTP/<host>` on a domain machine: it names the account that holds the name. Nothing was changed there, and no account or password was refused. Upgrade that group with `-Mode SSH`, or set Microsoft's `spn_prefix` value on the admin machine and run it over WinRM again, a dry run first (section 5.2; proven for dry runs only). |
 | "Files this run needs are missing" | A file named in the fleet file is not in the staging folder. The message lists each one, and names another copy of the folder if one has them. |
+| "[note] No path data file beside this script (upgrade-paths.psd1): ..." | `upgrade-paths.psd1` is not in `FleetDeploy` beside the scripts, so no upgrade path is checked. Copy it there from the same release (section 6, 7.3). `-ForceUninstallAndReinstall` and `StepInstallers` need it: without it they stop the run, "... needs the path data file upgrade-paths.psd1 beside this script. Nothing was contacted." |
+| "The path data file ... could not be read" or "... is not valid. Nothing was contacted" | `upgrade-paths.psd1` was changed and now has a fault, which the message names. Correct it, or take the copy of the release (7.3). |
+| `NOT DONE AS THE RUN STANDS` on a `route` line of `ROUTE`, or `Blocked` with "there is no listed direct upgrade from ... to ... in the path data" | The connector's version has no listed direct upgrade to its group's installer. Upgrade it step by step, or uninstall it and install fresh (section 8.5, 14.34, 14.35). Leave it out with `-Connector` meanwhile. "no step path is known from ...": only the second way is offered. |
+| `Success` with "RUN AGAIN: this connector is on ... Next step: ..." | An in-between step worked. Check the connector (Verify, the Access console), then run the same command again (section 8.5). |
+| `RestartNeeded`, or "the last run uninstalled the connector and stopped for a restart ..., and the server has not restarted since" | The uninstall of `-ForceUninstallAndReinstall` needs a restart; no connector is installed on that server. Restart it, then run the same command again with `-Connector` (section 8.5). |
+| "STOP  -ForceUninstallAndReinstall: <n> connectors of one Access tenant would be uninstalled in one run ..." | Only one connector of an Access tenant is uninstalled per run. Name one with `-Connector`; add it back and verify it before the next (section 8.5). |
+| `Blocked` with "... is another product (the legacy family) ...", "a connector-like product this tool does not know is installed ..." or "no connector product is registered, but connector services still are ..." | The tool does not upgrade or install over that server (section 7.3). For services left over, restart the server if an uninstall asked for it; if they stay, remove them by hand. |
+| "a Kerberos Auth connector is not uninstalled and installed fresh without a PFX ...", "the fleet entry's Services leave out ..." or "... does not state EnableFips ..." | `-ForceUninstallAndReinstall` refused that connector, with nothing touched, because the fresh install would differ from it. Add `Pfx`, the missing services or `EnableFips` to the fleet entry (section 8.5). |
+| "On-premises Access: this run installs ..." | The run installs a version above the on-premises limit in `upgrade-paths.psd1`. If the connectors serve an on-premises Access appliance, point the group at an installer no higher than the limit. It stops nothing (section 8.6). |
+| "JAVA_HOME of the service account ... is ..." or "The machine JAVA_HOME is ..." | A `JAVA_HOME` may stop a connector service. Check and fix it on the connector with the commands printed under the warning; the tool never changes it (section 8.6). |
+| "Install-AccessConnector.ps1 in ... is from an earlier release ..." | The connector got the job of a newer tool with an older install script. Stage the `Silent Install` folder of the same release as the `FleetDeploy` scripts. |
 | `DryRunFailed` | Read the lines above it: a wrong PFX or service account password, an invalid configuration file, an event-log policy that refuses the run (14.32), a newer version installed, or a FIPS mode that differs. Nothing was changed. Since 1.6.0 the dry run goes on to the other connectors after it, unless the domain refused the service account. |
 | "The dry run failed on <host>, but no account was refused there, so it goes on: ..." | Since 1.6.0 a dry run tries every selected connector after one fails for a reason of its own; each gets its own result. Read that connector's lines. |
 | "Stopping: ..." | A connector's failure stopped connectors not yet started: in any run when an account or password was refused (the WinRM sign-in, the domain admin task, the service account), and in a real run at any failure. The line names the cause and how many were left untried; they show `Skipped` in the summary. Fix what it names, then run again. |
@@ -929,6 +1068,9 @@ Find the cases closest to yours in the tables below. Several can apply at once: 
 | Groups that must stay on different versions for a while | Each group on its own installer, with the Java4Shell patch where needed | 14.23 |
 | FIPS mode, other ports or another install folder | Those settings kept, or changed safely | 14.24 |
 | An upgrade that failed, or a version you want to back out of | To know the state, then fix it or go back | 14.25 |
+| Connectors on older versions, perhaps of the earlier generation | To see what a run will do on each before anything changes | 14.33 |
+| An older connector with no supported direct upgrade | It upgraded in place, one listed version per run | 14.34 |
+| An older connector you would rather not take through each version | It uninstalled and the new version installed fresh | 14.35 |
 
 **Running it day to day**
 
@@ -1244,6 +1386,7 @@ Unregister-ScheduledTask -TaskName AccessConnectorUpgrade -Confirm:$false
 - A job that never ran (the connector was off at that time, say) is deleted by Task Scheduler 12 hours after its time, but its `secrets.dat` stays on the connector: delete it (step 5).
 - The logs stay on each connector in `C:\ProgramData\AccessConnectorUpdate\Logs`. Nothing is copied to `FleetLogs`.
 - Stage needs SSH. With WinRM only, have someone start the WinRM run at the start of the window.
+- Stage shows no `ROUTE`, and the staged job holds the group's installer only: `StepInstallers` is not used, so a connector with no listed direct upgrade to that installer is refused on the connector when the job runs, with nothing touched. `-ForceUninstallAndReinstall` is not offered with Stage (section 8.5). Look at the route with a dry run over SSH first (14.33).
 - Until the job has run, Task Scheduler holds the Windows password of the account it runs as, for Kerberos Auth a domain admin's. Schedule close to the window, and cancel (step 5) a job you no longer need.
 
 **Tested:** Stage, then `Run-Upgrade.cmd` run by hand as a domain admin, on one connector with all four services and a usable keytab afterwards. With version 1.5.1, on one connector without Kerberos Auth: Stage with `-DryRun`, then `-Prompt -Schedule` by Remote Desktop as a domain admin; the job ran as that account at the set time, ended `DryRunPassed`, and deleted itself, and `secrets.dat` was gone. Over SSH, 1.5.1 stopped with `Access is denied`. With version 1.5.2, over `ssh -t` signed in by key: on one connector without Kerberos Auth, after Stage with `-DryRun`, a domain account was typed at the account prompt, the job ran as that account at the set time, ended `DryRunPassed`, and deleted itself, and `secrets.dat` was gone; on a connector with Kerberos Auth, a local account typed at the prompt was refused and nothing was written. Not yet run: `-RunAsUser` with `-Schedule`, a job with Kerberos Auth, and a job that never ran (the expiry).
@@ -1439,7 +1582,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 **You want:** a fleet file that matches what is installed, then the first upgrade, one tenant at a time, with each tenant online throughout.
 
-1. Read Omnissa's release notes for the new version: the versions it can be upgraded from, whether a new `es-config.json` is needed, and which Access service versions it works with. The tool checks none of this: given an older connector, it runs the new installer as an upgrade whatever the gap. Omnissa's release notes for 26.05, for example, say that it can be upgraded only from 24.12.0.0 and 24.12.1.0, and that the upgrade needs a newly made `es-config.json` (where to make one: quick start, "What to have ready"). When your connectors' version is not on the list, upgrade through a version that is, one run per step: point the group at that version's installer and run it, then point it at the new one and run again.
+1. Read Omnissa's release notes for the new version: the versions it can be upgraded from, whether a new `es-config.json` is needed, and which Access service versions it works with. Since 1.7.0 the tool checks the upgrade path against its data file, `upgrade-paths.psd1`, and refuses a connector with no listed direct upgrade (7.3); before, it ran the new installer as an upgrade whatever the gap. It checks none of the rest. Omnissa's release notes for 26.05, for example, say that it can be upgraded only from 24.12.0.0 and 24.12.1.0, and that the upgrade needs a newly made `es-config.json` (where to make one: quick start, "What to have ready"). Check that the data file says the same for your versions. When your connectors' version is not on the list, take them there one listed version per run (`StepInstallers`), or uninstall and install fresh (section 8.5, 14.34, 14.35).
 2. Prepare the staging folder so that Discover can fill in more for you. Keep only the new installer in `Installers`: Discover then fills in `Installer`, and `InstallerVersion` from a version number in the file name. Name each `es-config.json` after its tenant's host name, such as `Configs\tenant1.us1.example.com-es-config.json`, and the PFX after one of its certificate's names. Discover reads only these file names; it never opens the files.
 3. Read the connectors into a draft spreadsheet. Nothing is changed on them, and no password is asked:
 
@@ -1458,7 +1601,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 5. If a note said "Java4Shell patch flag present", open the new `fleet.psd1` and remove the `#` in front of `JavaPatchDir`.
 6. Take a snapshot or backup of each connector's virtual machine. The tool copies the keytab and the Kerberos Auth configuration before it changes them, but it does not snapshot the server.
 7. Verify every connector and fix anything shown in red. The tool checks a connector after its own upgrade; it does not check the tenant's other connectors before it takes one down.
-8. Rehearse the first tenant, then upgrade one of its connectors on its own. While that connector is down, sign in through Access to confirm that the tenant works on its other connector. When it is back, check the Access console and sign in again.
+8. Rehearse the first tenant, and read its `ROUTE` (14.33), then upgrade one of its connectors on its own. While that connector is down, sign in through Access to confirm that the tenant works on its other connector. When it is back, check the Access console and sign in again.
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 -DryRun
@@ -1480,7 +1623,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 - Running `-Tenant TENANT1` alone after step 8 goes over connector1 again: the installer step skips it, but the certificate step and the checks run on it again. Name the remaining connectors with `-Connector` to leave it alone.
 - Hand edits to the connector's service files, such as Java memory settings, are not carried through an upgrade. Note them first.
 - A connector that Discover could not reach gets a row with no `Group`, which the import refuses. Fix the connection and run Discover again, or fill the row in by hand.
-- Up to 1.5.6 the tool does not recognise a connector whose product is named `Workspace ONE Access Connector` (24.07 in the lab): by the code Discover and Verify do not see it (not run). See 14.18, Watch out, and judge such a connector by hand.
+- Up to 1.6.0 the tool does not recognise a connector whose product is named `Workspace ONE Access Connector` (24.07 in the lab): by the code Discover and Verify do not see it (not run). See 14.18, Watch out, and judge such a connector by hand. Since 1.7.0 it knows both generations (section 7.3), but that has not yet run on a connector: check such a connector by hand as well.
 
 **Tested:** Discover on ten connectors, and its drafts imported back, matching the hand-written fleet files. Upgrades one connector at a time, over SSH and over WinRM, with tool versions 1.0 to 1.2 (2026-11-21 and 22). The template saved by Microsoft Excel for Mac as a new workbook imported with the same result as the template itself (14.27). With 1.5.1 on 2026-11-24: Verify on all ten through the new SSH transport, and dry runs with and without Kerberos Auth. With 1.5.3 on 2026-12-04: Verify on eight (14.26). With 1.5.5 over SSH: on 2026-12-09 a version upgrade of a Kerberos Auth connector from 26.05 to 26.10 through the scheduled task, with the PFX certificate put back at the end of it (after a clean install of 26.05 on that server, 14.17), and a forced reinstall of a connector without Kerberos Auth (14.22); on 2026-12-10, on one connector without Kerberos Auth, upgrades from 24.07 through 24.12.1 to 26.10 (the tool did not recognise 24.07: Watch out, above). Not yet: a Discover draft saved as a workbook by Excel, an upgrade from a fleet file written by `-ImportFleet`, and Discover filling `Installer` with no fleet file (offline tests only).
 
@@ -1521,9 +1664,9 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 **You want:** the routine upgrade to the new version.
 
-1. Read the release notes (14.16, step 1), and check that your connectors' version is among those the new version can be upgraded from: the tool does not check this. If it is not, upgrade through a version on that list first: point each group at that version's installer and run, then point it at the new one and run again, one run per step. Put the installer in `Installers` and, if the version needs it, the Java4Shell patch in `Installers\Java4shellPatch`, with `JavaPatchDir` set in the fleet file.
+1. Read the release notes (14.16, step 1), and check that your connectors' version is among those the new version can be upgraded from. Since 1.7.0 the tool checks this against `upgrade-paths.psd1`, so give that file an entry for the new version if it has none, with the versions the release notes list and the source and date (7.3); without an entry the path is not checked, and the run says so. If the version needs the Java4Shell patch, `Patch` in the same file must list it, or the patch is not applied. If your connectors' version is not on the list, take them through a version on it first, step by step, or uninstall and install fresh (section 8.5). Put the installer in `Installers` and, if the version needs it, the Java4Shell patch in `Installers\Java4shellPatch`, with `JavaPatchDir` set in the fleet file.
 2. Point each group at the new installer: change `Installer`, `InstallerVersion` and `ExpectVersionPrefix`. If you keep the fleet in Excel, change the workbook and import it again (14.27).
-3. Verify, rehearse each tenant, then upgrade it, as in section 8. The plan shows the installer each connector gets: check it before you type `YES`.
+3. Verify, rehearse each tenant, then upgrade it, as in section 8. The plan shows the installer each connector gets, and `ROUTE` what the run does on each: check them before you type `YES`.
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify
@@ -1533,9 +1676,9 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 **Watch out:**
 
-- The tool has no version-specific logic apart from the Java4Shell patch step. Before it changes a Kerberos certificate, it checks that the vendor scripts take one the way it expects, and refuses otherwise.
+- The tool's code holds no connector version. The upgrade paths, the versions the Java4Shell patch is for and the on-premises limit are data, in `upgrade-paths.psd1` (7.3). Before it changes a Kerberos certificate, it checks that the vendor scripts take one the way it expects, and refuses otherwise.
 - A version the tool has not installed before is a first for it: read the Validation Record for the versions proven so far, and rehearse on one connector first.
-- The tool knows a connector by its product name, `Access Connector`, and by services whose names begin `Access`. Up to 1.5.6 it does not recognise a connector whose product is named `Workspace ONE Access Connector`, with services named without that prefix, in another folder (24.07 in the lab; Validation Record, Known weaknesses). In the lab a clean install of 24.07 that worked ended `Unhealthy` (`only 0 of 3 services running`), and the upgrade from it said `Before: version ,`, with no `From` in the summary; by the code Verify and Discover do not see such a connector either (not run). Judge such a connector by hand checks: its Windows services, and the Access console (Troubleshooting).
+- Up to 1.6.0 the tool knows a connector only by its product name, `Access Connector`, and by services whose names begin `Access`. It does not recognise a connector whose product is named `Workspace ONE Access Connector`, with services named without that prefix, in another folder (24.07 in the lab; Validation Record, Known weaknesses). Since 1.7.0 it knows both generations (7.3); that is built, not proven. In the lab a clean install of 24.07 that worked ended `Unhealthy` (`only 0 of 3 services running`), and the upgrade from it said `Before: version ,`, with no `From` in the summary; by the code Verify and Discover do not see such a connector either (not run). Judge such a connector by hand checks: its Windows services, and the Access console (Troubleshooting).
 
 **Tested:** upgrades from 24.12.0.0 and 26.05.0.0 to 26.10.0.0, with the patch step. With 1.5.5 on 2026-12-10, on one connector without Kerberos Auth, from a second fleet file: 24.07.0.0 to 24.12.1.0 (no patch step), then 24.12.1.0 to 26.10.0.0 with the patch step, each `Success` (the first with the faults above), and before them a dry run that refused the older installer over the newer connector.
 
@@ -1568,6 +1711,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 - `-Parallel` starts every selected connector at once: each tenant is offline until its connectors finish, and one failure stops nothing, except over WinRM a sign-in that a connector refuses, and a domain admin account that cannot start the task on a Kerberos Auth connector: the connectors not yet started are then left alone. That account is tried on one connector first, which starts a few seconds before the others, so a mistyped password counts as one failed sign-in, not one per connector (section 8). Keep it for labs, and for tenants with one connector each.
 - Two connectors of one tenant can also be down together when one was already down before the run, or when two runs are started at once (by two people, or from two staging folders): nothing links separate runs.
 - Each set of connectors takes as long as its slowest one: 9 to 18 minutes per connector in testing.
+- An in-between step is not taken with `-Parallel` (over SSH such a run stops before `YES`), and `-ForceUninstallAndReinstall` cannot be used with `-Parallel` or `-ParallelTenants` (section 8.5). Take older connectors through their own runs first.
 
 **Tested:** built, not proven. Neither `-ParallelTenants` nor `-Parallel` has been through a real run.
 
@@ -1636,7 +1780,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 **You want:** that one connector uninstalled and installed fresh from its fleet entry, while the tenant's other connectors keep serving.
 
-1. Confirm that it is on its group's installer version: `-ForceReinstall` uninstalls only then. With a newer installer, the run is an ordinary upgrade; upgrade first, then come back to this.
+1. Confirm that it is on its group's installer version: `-ForceReinstall` uninstalls only then. With a newer installer, the run is an ordinary upgrade; upgrade first, then come back to this. (For a connector older than its group's installer, `-ForceUninstallAndReinstall` uninstalls it and installs the newer version fresh in one run: 14.35.)
 2. To change its services, move the connector to a group with the services you want and the same `ConfigFile`, and take it out of its old group (section 11.5). Check that the plan lists it once.
 3. A fresh install takes everything from the fleet entry. Run Discover on the connector: its "differs from fleet entry" note names each setting it could read on the connector that differs from the entry, and so would change. It does not compare the installer, a configuration file or PFX it could not match by file name, or the trusted certificates themselves: check those yourself. Because it reads only part of the fleet, it also starts a new fleet file with no groups beside yours, which you can delete.
 
@@ -1675,7 +1819,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 1. Put each installer in `Installers`, and give each group its own `Installer`, `InstallerVersion` and `ExpectVersionPrefix`. `InstallerVersion` tells the tool the installer's version, which it compares with the installed one to decide whether to upgrade, skip or refuse.
 2. Run each group on its own, test first. Groups run in fleet-file order whatever order you type after `-Tenant`, so separate commands keep the order yours.
-3. `JavaPatchDir` is one setting for the whole fleet file. When one group's version needs the patch and another's does not, keep them in two fleet files, such as `fleet.test.psd1` and `fleet.prod.psd1`, and choose one with `-Fleet`. Or keep one file and run the group that does not need the patch with `-SkipJavaPatch`.
+3. `JavaPatchDir` is one setting for the whole fleet file. Since 1.7.0, with `upgrade-paths.psd1` beside the scripts, the patch is applied only on the versions its `Patch` part lists (8.6), so one fleet file with `JavaPatchDir` on can hold groups whose version needs the patch and groups whose version does not. Without the data file the patch runs after every install of the current generation: when one group's version needs the patch and another's does not, keep them in two fleet files, such as `fleet.test.psd1` and `fleet.prod.psd1`, and choose one with `-Fleet`. Or keep one file and run the group that does not need the patch with `-SkipJavaPatch`.
 
 ```
 ./Invoke-AccessConnectorUpgrade.ps1 -Fleet test -Tenant TENANT1 -DryRun
@@ -1690,9 +1834,9 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 - `-SkipJavaPatch` on a version that needs the patch makes the tool warn that the connector may be left without it.
 - The patch step is built for `Java4shellPatch.bat` and its flag. A different patch for a future version would need a change to the tool.
 - Discover leaves `Installer` blank when `Installers` holds more than one installer, unless the connector is already in the fleet file.
-- An on-premises Access service can be too old for a new connector. Check the release notes.
+- An on-premises Access service can be too old for a new connector. Check the release notes. Since 1.7.0 the tool warns when a run installs a version above the on-premises limit in `upgrade-paths.psd1` (8.6); it does not stop the run.
 
-**Tested:** upgrades to 26.10.0.0 with the patch step, and `-Fleet` choosing the fleet file. Not yet: groups going to different versions, `-SkipJavaPatch`, and a run that only applies the patch.
+**Tested:** upgrades to 26.10.0.0 with the patch step, and `-Fleet` choosing the fleet file. Not yet: groups going to different versions, `-SkipJavaPatch`, and a run that only applies the patch. The patch applied only on the versions the data file lists (1.7.0) is built, not proven.
 
 ### 14.24 FIPS mode, other ports or another install folder
 
@@ -1736,13 +1880,14 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 
 3. Fix what the message names: an empty keytab with `-Mode RepairKeytab`, the wrong certificate with `-Mode RepairCertificate`, and "the installer needs this server restarted" by restarting the server, then Verify (section 13 and `docs/Troubleshooting.md`).
 4. When the connector is healthy, run the tenant again. A connector already on the new version is skipped by the installer step.
-5. Going back to the previous version: the tool never installs an older version over a newer one, and `-ForceReinstall` does not help. Restore the snapshot or backup you took before the change. Or uninstall the connector by hand, point its group (or a group of its own) at the previous installer, and clean install that server only with `-Connector`, after checking that the tenant accepts that version.
+5. Going back to the previous version: the tool never installs an older version over a newer one, and neither `-ForceReinstall` nor `-ForceUninstallAndReinstall` helps (the second acts only on a connector older than its installer). Restore the snapshot or backup you took before the change. Or uninstall the connector by hand, point its group (or a group of its own) at the previous installer, and clean install that server only with `-Connector`, after checking that the tenant accepts that version.
 
 **Watch out:**
 
 - "the connector returned no result" means the connection dropped or the helper was stopped: the work may still be running there. Check `result.json` on the connector before you run again, and never start a second run against the same connector.
 - Keep the `KeytabBackup` and `CertBackup` folders in `C:\ProgramData\AccessConnectorUpdate` while you may still need to go back. Once the vendor Kerberos set-up has run again, rebuild an empty or missing keytab with `-Mode RepairKeytab` rather than copying an old one back. `-Mode RepairKeytab` acts only on a keytab that is empty or missing: it leaves one that holds keys as it is, even keys that are out of date.
 - `Failed` means the install script ended with an error: the installer failed, a pre-flight check stopped it, a downgrade was refused, an uninstall failed, or a check after the install failed. (The tool carries on past a failed check, and reports `Unhealthy` with the reason, only when `ExpectVersionPrefix` is set and the install moved the connector onto that version.) Its audit log says which.
+- Since 1.7.0, when an upgrade fails after the installer has removed the old connector, the message says "the upgrade removed <version> and failed: no connector is installed", and the state file on the connector records it (section 8.5). Read the installer log first. A rerun is a fresh install from the fleet entry: nothing of the old installation is kept. `RestartNeeded` after `-ForceUninstallAndReinstall` means: restart the server, then run the same command again.
 
 **Tested:** dry runs catching wrong passwords and missing files, a wrong domain admin password failing with nothing changed, and both repair modes. Not yet: a real run stopped at an unhealthy connector, the restart of services after a failed install, and going back by a clean install of the previous version.
 
@@ -1773,7 +1918,8 @@ pwsh -NonInteractive ./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify > verify.t
 - A yellow line keeps exit code 0, so a scheduler that looks only at the exit code does not see it: search the output for `[WARN ]` as well.
 - Verify marks a certificate only once it has expired. Read the `to <date>` on each line to plan a renewal (14.30).
 - A scheduler cannot type an SSH key passphrase. Its account needs an SSH agent that holds the key, or a key of its own with no passphrase that only it can read (section 4.3). Connect once by hand as that account, to check each host key.
-- On a connector version that does not use the Java4Shell patch, every line is yellow (`java flag 0/<n>`): search for `[ERROR]` only.
+- Without `upgrade-paths.psd1`, on a connector version that does not use the Java4Shell patch, every line is yellow (`java flag 0/<n>`): search for `[ERROR]` only. With it (1.7.0), a missing flag turns a line yellow only on a version its `Patch` part lists, on the current generation. Since 1.7.0, with or without the file, a service of the other generation still registered turns a line yellow too, named on a line of its own (`also registered (other generation): ...`).
+- With `upgrade-paths.psd1`, each connector also gets an `upgrade:` line saying what an upgrade to its group's installer takes (8.4). It does not change the colour.
 
 **Tested:** Verify on all ten lab connectors, many times, matching independent checks, and Discover on all ten. With 1.5.1 on 2026-11-24: Verify on all ten through the new SSH transport, exit code 0 with every line green; and a stopped service on one connector gave a red line naming it, exit code 1, the error-log entry and the audit line `red=1`. With 1.5.3 on 2026-12-04: Verify on eight connectors in four groups, five with Kerberos Auth, each through the stock cmd.exe default shell: exit code 0, every line OK, keytab and certificate `ok` on each Kerberos Auth connector. Its staging folder step ran on folders that earlier versions had staged; read afterwards on two connectors, the folder was owned by Administrators, with inheritance off and only SYSTEM and Administrators on it, with full control. Not yet: the staging folder step refusing a folder, Verify from a real scheduler, and a red line for an empty or missing keytab, a wrong certificate, or a connector that cannot be read.
 
@@ -1911,7 +2057,7 @@ pwsh ./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify -AuditLog ./logs/ `
 1. Leave `StagingRoot` out of the fleet file. The tool then uses the folder above `FleetDeploy`, so the same file works from `/Volumes/...` on a Mac and from `\\server\share\...` on Windows.
 2. Give each admin machine its own SSH key, authorise every public key on every connector (section 4.4 adds one line per key), and check each host key once from each machine (section 4.6). `Install-OpenSSHServer.ps1` takes several keys in one run (`-PublicKey` with a list, or `-PublicKeyFile` with one key per line) and only adds them, so a key authorised earlier stays; `Deploy-OpenSSH-GPO.ps1` does the same for every connector in an OU.
 3. Agree who runs which group, and when. Everyone adds `-AuditLog` and `-ErrorLog` naming the same folder, so one audit log shows every run, with its user and machine.
-4. To update the tool, pick a time when nobody is running it. In a clone of the repository, `git pull`: fleet files, workbooks, installers, configuration files, certificates and logs are not tracked, so a pull leaves them alone. Otherwise copy over the two `FleetDeploy` scripts and `Silent Install\Install-AccessConnector.ps1`, keeping the old ones (Implementation Guide, section 10). Then check that both `FleetDeploy` scripts show the same version in `-Help`, and read `CHANGELOG.md`.
+4. To update the tool, pick a time when nobody is running it. In a clone of the repository, `git pull`: fleet files, workbooks, installers, configuration files, certificates and logs are not tracked, so a pull leaves them alone. `upgrade-paths.psd1` is tracked: a pull updates it, and stops when your copy has changes that the pull would overwrite, so set your edits aside first and compare them with the new copy. Otherwise copy over the two `FleetDeploy` scripts, `FleetDeploy\upgrade-paths.psd1` (since 1.7.0; without it no upgrade path is checked, section 7.3) and `Silent Install\Install-AccessConnector.ps1`, keeping the old ones (Implementation Guide, section 10). If you have edited your `upgrade-paths.psd1`, compare it with the release's copy before you replace it. Then check that both `FleetDeploy` scripts show the same version in `-Help`, and read `CHANGELOG.md`.
 
 **Watch out:**
 
@@ -1958,6 +2104,235 @@ The plan shows `Event logs: -AllowPasswordsInEventLog: ...` and the YES prompt r
 
 **Tested:** offline only: the check, the warnings and the result note with stand-ins for the policy readers, and the switch through `job.json` in a Stage run with stand-ins for SSH. On one connector without Kerberos Auth (2026-12-09), with the process creation policy turned on for the test: the helper refused the dry run before reading its passwords, and with `-AllowPasswordsInEventLog` the dry run passed (Validation Record). Not yet run with module logging on, or in a real run with the switch.
 
+### 14.33 See what a run will do on each connector, before anything changes
+
+**You have:** connectors on different versions, some of them older, perhaps of the earlier generation (`Workspace ONE Access Connector`), SSH open to them, and a fleet file whose groups point at a new installer.
+
+**You want:** to know before the change window what a real run will do on each connector, which ones it cannot upgrade directly and what to do about them, with nothing changed.
+
+1. Check that `upgrade-paths.psd1` is in `FleetDeploy` beside the scripts, that it has an entry for the group's installer version, and that its entries agree with Omnissa's release notes for your versions (7.3). Set `InstallerVersion` in each entry whose installer file name carries no version.
+2. Look at every connector. Each one gets an `upgrade:` line, such as `upgrade: 22.09.1.0 -> 26.10 needs 3 steps (24.07, 24.12.1.0, 26.10) (on-premises Access: stop at 26.05; see upgrade-paths.psd1)`.
+
+```
+./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify -Tenant TENANT1
+```
+
+3. Dry run the group. After the sign-in check it reads each connector, read-only, and shows `ROUTE (DRY RUN)` before it asks for any password.
+
+```
+./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 -DryRun
+```
+
+For a group on 26.10 with one connector on 22.09.1.0 and one on 24.12.1.0, with the data file as shipped and no `StepInstallers`, the section reads as follows (colours left out):
+
+```
+ ROUTE (DRY RUN)
+------------------------------------------------------------------------------
+  TENANT1        connector1.example.local
+      has    : 22.09.1.0 (Workspace ONE Access Connector)
+      target : 26.10 (the group's installer)
+      path   : 22.09.1.0 -> 24.07 -> 24.12.1.0 -> 26.10. 3 runs.
+               (upgrade-paths.psd1; read 2026-12-04)
+               (on-premises Access: -> 26.05 and stop)
+      files  : 24.07     NOT NAMED - add it to StepInstallers
+               24.12.1.0 NOT NAMED - add it to StepInstallers
+               26.10     the group's installer
+      route  : NOT DONE AS THE RUN STANDS. There is no listed direct upgrade
+               from 22.09.1.0 to 26.10. Two ways on:
+               A. Step by step: name the installer of 24.07 under
+                  StepInstallers in the fleet file, then run the same command;
+                  each run takes one step (3 runs).
+               B. Uninstall and install fresh: run with
+                  -ForceUninstallAndReinstall -Connector
+                  connector1.example.local. The old connector is uninstalled
+                  and 26.10 is installed with the same configuration file.
+                  Nothing else of the old installation is kept. Add
+                  -RemoveJava to also uninstall a Java program installed in
+                  its folder.
+               A real run STOPS at this connector. Connectors after it in this
+               run are not attempted (as after any failure). Leave it out with
+               -Connector, or settle it first.
+
+  TENANT1        connector2.example.local
+      has    : 24.12.1.0 (Access Connector)
+      target : 26.10 (the group's installer)
+      path   : 24.12.1.0 -> 26.10. 1 run.
+               (upgrade-paths.psd1; read 2026-12-04)
+               (on-premises Access: -> 26.05 and stop)
+      hotfix : listed for 26.10; applied after the install (JavaPatchDir is
+               named).
+      route  : UPGRADE IN PLACE to 26.10.
+
+  Note (26.10, from upgrade-paths.psd1): Record changed Java memory values of
+        the services first and set them again afterwards (upgrade guide of
+        December 2026, p.4).
+  Note: Access does not support mixed versions of the User Auth service. Take
+        all of them through the same step in the same change window.
+```
+
+Then comes the on-premises warning, because the run installs 26.10, above the limit in the data file ("On-premises Access: this run installs 26.10. The path data says 26.05 is the last connector version that supports Omnissa Access on premises 24.12.x ..."), and `RECOMMENDED` (8.6). The dry run then goes on to each connector: connector1 ends `DryRunFailed` with `A real run would STOP here: there is no listed direct upgrade from 22.09.1.0 to ...`, and connector2 gets its own result.
+
+4. Read each entry. connector2 would be upgraded in place. connector1 would not, and because it comes first, a real run would stop there and leave connector2 untried.
+5. For each connector marked to stop, choose a way on: step by step (14.34), or uninstall and install fresh (14.35). Or leave it out of the real run with `-Connector` for now and upgrade the others. Read the notes too: here the User Auth connectors would end on two versions, which Access does not support, so plan both in one change window.
+
+**Watch out:**
+
+- `ROUTE` is a forecast from the read. The install script decides again on each connector when the run reaches it.
+- Over WinRM nothing is read before `YES`; a dry run shows each connector's route when its session opens (8.3). Stage shows no `ROUTE` (14.8).
+- A connector the read could not reach shows `NOT READ`; its route is decided on the connector, by the same rules.
+- The data file is only as current as its last edit. A version it has no entry for is upgraded with the path not checked, and `ROUTE` says so.
+- `RECOMMENDED` lists Access console steps that the tool does not do. They are recommendations only, and none has been tested with this tool.
+
+**Tested:** built, not proven. The read before `YES`, `ROUTE` and Verify's upgrade line have run only in the offline tests; nothing in 1.7.0 has run on a connector. The entries above were produced offline from the tool's own code, not seen on a connector.
+
+### 14.34 An older connector, step by step
+
+**You have:** a connector whose installed version has no listed direct upgrade to its group's installer, such as connector1 on 22.09.1.0 in a group on 26.10 (14.33), and the installers of the versions in between.
+
+**You want:** it upgraded in place, one listed version per run, while the tenant's other connectors keep serving.
+
+1. Read the `path` and `files` lines of its dry run (14.33): they name each version in between, and which installer is still missing.
+2. Put those installers in `Installers`, and name them under `StepInstallers` at the top of the fleet file, outside the entries (section 8.5). These carry their version in the file name:
+
+```
+StepInstallers = @(
+    'Installers\Access-Connector-Installer-24.07.0.0.exe'
+    'Installers\Access-Connector-Installer-24.12.1.0.exe'
+)
+```
+
+3. Dry run that connector again. Its entry in `ROUTE` now reads:
+
+```
+  TENANT1        connector1.example.local
+      has    : 22.09.1.0 (Workspace ONE Access Connector)
+      target : 26.10 (the group's installer)
+      path   : 22.09.1.0 -> 24.07 -> 24.12.1.0 -> 26.10. 3 runs.
+               (upgrade-paths.psd1; read 2026-12-04)
+               (on-premises Access: -> 26.05 and stop)
+      hotfix : listed for 26.10; applied by the run that installs it.
+      files  : 24.07     Access-Connector-Installer-24.07.0.0.exe
+               (StepInstallers)
+               24.12.1.0 Access-Connector-Installer-24.12.1.0.exe
+               (StepInstallers)
+               26.10     the group's installer
+      route  : THIS RUN REACHES 24.07, NOT 26.10. There is no listed direct
+               upgrade from 22.09.1.0 to 26.10. Two ways on:
+               A. Step by step (this run): installs 24.07 in place. Check the
+                  connector, then run the same command again for 24.12.1.0,
+                  and again for 26.10.
+               B. Uninstall and install fresh: run with
+                  -ForceUninstallAndReinstall -Connector
+                  connector1.example.local. The old connector is uninstalled
+                  and 26.10 is installed with the same configuration file.
+                  Nothing else of the old installation is kept. Add
+                  -RemoveJava to also uninstall a Java program installed in
+                  its folder.
+```
+
+4. Take a snapshot of the server, do the console steps from `RECOMMENDED` that your own procedure asks for, then run it:
+
+```
+./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 `
+    -Connector connector1.example.local
+```
+
+5. The connector ends `Success`, and the run says `RUN AGAIN: this connector is on 24.07. Next step: 24.12.1.0. ...`. The summary shows `next 24.12.1.0` after its line, and "connector1.example.local: THIS RUN REACHES 24.07, NOT 26.10. Run the same command again for 24.12.1.0." The exit code is 0.
+6. Check the connector: Verify, the Access console and a sign-in through it. Then run the same command again, and again, until `ROUTE` says `UPGRADE IN PLACE to 26.10` and the run ends without `RUN AGAIN`. Then put the connector back in the console's lists as you noted them.
+
+**Watch out:**
+
+- Each run takes one step on each selected connector that needs one, one connector at a time. A note warns when the User Auth connectors of a group would end a run on different versions, which Access does not support: take them all through the same steps in one change window.
+- Between runs the connector is on a version in between. Whether that version works against your Access service was not tested by this tool.
+- A step applies the fleet entry's settings, so a custom setting that is not in it may be reset. Hand edits to the service files, such as Java memory, are not carried through (the data file's note for 26.10 says so).
+- In the data file as shipped, the 24.07 installer registers `Workspace ONE Access Connector` and the 24.12 installers `Access Connector`, so the product name, the service names and the folder change at that step. Read the `JAVA_HOME` warnings in the run log (8.6).
+- The configuration file is reused at every step. For a connector of the earlier generation a note says that the upgrade procedure limits the reuse of an old file; if the installer rejects it, make a new one in the Access console and run again.
+- Kerberos Auth: on a step below the group's installer the PFX certificate may not be put back until the last step (8.5). Take such a connector out of the Kerberos method's service hosts and the load balancer pool first.
+- The Java4Shell patch is applied by the run that installs a version `Patch` lists: here the last one.
+- No step is taken with `-Parallel`, and `StepInstallers` is not used with `-Mode Stage` (8.5).
+- The `path` line marks where the path passes the on-premises limit (`-> 26.05 and stop`). For connectors of an on-premises Access appliance, point the group at an installer no higher than the limit (8.6).
+
+**Tested:** built, not proven: no step run has happened with 1.7.0. Earlier, with 1.5.5 on 2026-12-10, one connector without Kerberos Auth went from 24.07 through 24.12.1 to 26.10, one run per step, by pointing its group at each installer in turn (14.18). That was before `StepInstallers` existed, and 1.5.5 did not recognise 24.07.
+
+### 14.35 An older connector, uninstalled and installed fresh
+
+**You have:** an older connector with no listed direct upgrade to its group's installer: one for which the data file knows no step path at all (21.08 in a group on 26.10, with the data file as shipped, for which `ROUTE` offers only this route), or one you would rather not take through each version. Another connector of its tenant keeps serving.
+
+**You want:** it uninstalled and the group's installer installed fresh, with the settings of the fleet entry and the same configuration file.
+
+1. Make the fleet entry describe the connector: every service it runs in `Services` (one left out is refused), `EnableFips` stated, a `Pfx` for Kerberos Auth, and `InstallerVersion` when the installer's file name has no version. Discover's "differs from fleet entry" note shows what differs (14.22, step 3):
+
+```
+./Invoke-AccessConnectorUpgrade.ps1 -Mode Discover `
+    -Connector connector3.example.local
+```
+
+2. Write down what the fleet entry cannot hold, because the fresh install does not keep it: edited service `.xml` files (Java memory, JVM arguments), Citrix options, any other setting made by hand.
+3. Dry run it, with the switch, on that connector only. Add `-RemoveJava` if a Java program installed inside the connector's folder is to go too. Nothing is uninstalled.
+
+```
+./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 -DryRun `
+    -ForceUninstallAndReinstall -RemoveJava -Connector connector3.example.local
+```
+
+Its entry in `ROUTE (DRY RUN)`, then the notes for the run (among them that the procedure this route follows restarts the server after the uninstall, which this tool does not do):
+
+```
+  TENANT1        connector3.example.local
+      has    : 21.08.0.1 (Workspace ONE Access Connector)
+               services: DirectorySync, UserAuth      FIPS: off
+               folder  : C:\Program Files\Workspace ONE Access
+               server  : Windows build 20348
+      route  : UNINSTALL, THEN FRESH INSTALL of 26.10
+               (-ForceUninstallAndReinstall). Not an upgrade: nothing of the
+               old installation is kept but the configuration file named in
+               the fleet entry.
+      java   : no Java program entry was found in the connector's folder. Its
+               OpenJDK folder is checked after the uninstall and reported if
+               it is still there.
+      config : the configuration file of the fleet entry is reused. If the
+               installer rejects it after the uninstall, no connector is
+               installed until a new file is generated in the console; this
+               tool cannot generate it.
+      hotfix : listed for 26.10; applied after the install (JavaPatchDir is
+               named).
+      applies: from the fleet entry - services, ports, proxy, syslog, trusted
+               roots, PFX, FIPS, install folder.
+      LOST   : anything set by hand and not in the fleet entry - edited
+               service .xml files (Java memory, JVM arguments), Citrix
+               options, any other custom setting. Record them first; this tool
+               does not restore them.
+      note   : this starting version is not in the list the procedure names
+               for this route; not proven.
+      note   : not proven from this version (upgrade-paths.psd1 lists it as
+               Unproven).
+```
+
+4. Do the console steps from `RECOMMENDED` that your procedure asks for, and take a snapshot of the server's virtual machine: it is the only way back besides the install.
+5. Run it: the same command without `-DryRun`. Before `YES` a warning says that 1 connector will be uninstalled and installed fresh, that its services are down from the uninstall until the install has finished, and that the tool has no rollback.
+
+```
+./Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 `
+    -ForceUninstallAndReinstall -RemoveJava -Connector connector3.example.local
+```
+
+6. If it ends `RestartNeeded`, the connector is uninstalled and nothing is installed yet. Restart the server, then run the same command again: `ROUTE` then says "no connector: the last run uninstalled 21.08.0.1 and stopped for a restart (...)", and the run installs fresh.
+7. Afterwards: Verify, the Access console (refresh its Connectors page: the connector registers again) and a sign-in through it. Apply the edits you wrote down, put the connector back in the console's lists, then do the tenant's next connector in a run of its own.
+
+**Watch out:**
+
+- No rollback. The ways back are the install, or reverting the snapshot, and a snapshot does not restore services deleted in the console.
+- One connector of an Access tenant per real run. Fleet entries with the same configuration file, or connectors that report the same tenant URL, count as one tenant.
+- The configuration file is reused. If the installer rejects it after the uninstall, no connector is installed until you make a new file in the Access console and run again.
+- `-RemoveJava` removes only a Java program installed inside the connector's folder. A separate JRE or OpenJDK installed elsewhere is listed and left.
+- What the uninstall leaves (the folder, a stale `JAVA_HOME`, `Path` entries) is reported in the run log, never deleted. Read the `JAVA_HOME` warnings (8.6).
+- Kerberos Auth: a `Pfx` is needed, `-SkipDomainCheck` is refused, and the domain admin is asked as for any Kerberos Auth install. A note says that the procedure this route follows puts the service account in Domain Admins during the install; that was not tested with the tool's silent install.
+- Over WinRM the sign-in is asked before `YES`. Not with `-Parallel`, `-ParallelTenants` or `-Mode Stage`.
+- A starting version that the data file's `ReinstallFrom` does not name is allowed, with a "not proven" note.
+- A connector already on the installer's version is left alone: use `-ForceReinstall` for it (14.22).
+
+**Tested:** built, not proven. Nothing in 1.7.0 has run on a connector: the uninstall-and-reinstall route, the restart stops, `-RemoveJava`, the state file and the `JAVA_HOME` warnings are untested with this tool. The entry above was produced offline from the tool's own code. The forced reinstall at the same version, `-ForceReinstall`, is another route, proven in the lab (14.22).
+
 ## 15. What the tool does not do
 
 These come up when planning a roll-out. Each has a way around it.
@@ -1971,13 +2346,18 @@ These come up when planning a roll-out. Each has a way around it.
 | Connectors that allow neither SSH nor WinRM | Every mode that contacts a connector needs one of them | Copy the files to the server yourself and run `Install-AccessConnector.ps1` there by hand (Command Reference). That route is outside the tool's testing. |
 | An upgrade started by a scheduler on the admin machine, or passwords kept for later runs | Passwords are only ever asked at prompts; a run with no terminal stops at the first one, with nothing changed | Stage, then `-Schedule` on each connector, which keeps them encrypted there until the job runs; the job then deletes itself, and Task Scheduler's copy of your Windows password with it (14.8) |
 | Going back to an older version | The tool never installs an older version over a newer one | Restore the snapshot, or uninstall by hand and clean install the older version (14.25) |
-| A snapshot before the change, or an automatic roll-back | The tool copies the keytab and the Kerberos configuration and restarts services after a failed install, but does not snapshot the server or undo an upgrade | Snapshot or back up the server before the window |
+| A snapshot before the change, or an automatic roll-back | The tool copies the keytab and the Kerberos configuration and restarts services after a failed install, but does not snapshot the server or undo an upgrade, or an uninstall of `-ForceUninstallAndReinstall` | Snapshot or back up the server before the window |
 | Retiring a connector | There is no uninstall-only mode, and the tool never changes the Access console | Do it by hand (14.21, step 5) |
 | Adding or removing one service on an installed connector | The vendor installer has no working silent way | Change `Services`, then `-ForceReinstall` that connector (14.22) |
 | Changing services, FIPS mode or the install folder in the same run as an upgrade | `-ForceReinstall` uninstalls only at the same version | Upgrade first, then reinstall (14.22, 14.24) |
 | Changing the service account, or its password, on an installed connector | No mode changes it in place, and the installer has no silent reconfigure | `-ForceReinstall` one connector at a time, typing the new password (not yet proven for this), or the installer's own modify flow on the server |
-| Checking that a version suits the tenant's Access service | The tool installs whatever installer the fleet file names | Read Omnissa's release notes |
-| Checking Omnissa's supported upgrade path | Given an older connector, the tool runs the installer the fleet file names as an upgrade, whatever the gap between the two versions | Check the release notes' list of versions the new one can be upgraded from. From an older version, upgrade through one on that list first: point the group at that installer and run, then at the new one, one run per step (14.16, 14.18) |
+| Checking that a version suits the tenant's Access service | The tool installs whatever installer the fleet file names. Since 1.7.0 it warns when a run installs a version above the on-premises limit in `upgrade-paths.psd1`, but it cannot tell whether a tenant is on-premises | Read Omnissa's release notes and interoperability information (8.6) |
+| Knowing Omnissa's upgrade paths by itself | Since 1.7.0 the tool checks each upgrade against `upgrade-paths.psd1`, its own copy of the paths, which is only as current as its last edit. Without that file, or for a version it has no entry for, the path is not checked | Keep the file beside the scripts, check its entries against the release notes, and add an entry for each new release (7.3) |
+| Upgrading an older connector across a gap in one run | A connector with no listed direct upgrade to its group's installer is refused (since 1.7.0) | Step by step with `StepInstallers`, one run per step, or `-ForceUninstallAndReinstall` (8.5, 14.34, 14.35) |
+| Access console steps: moving a connector out of its services, deleting its services before an uninstall | The tool never changes the Access console | Do them yourself. `RECOMMENDED` lists them before `YES`, as recommendations only, not tested with this tool (8.6) |
+| Restarting a server | The tool never restarts a server. A `-ForceUninstallAndReinstall` whose uninstall needs a restart stops with `RestartNeeded` | Restart it yourself, then run the same command again (8.5) |
+| Changing `JAVA_HOME`, or removing what an uninstall leaves | The `JAVA_HOME` warnings only read, and leftovers are reported, never deleted | Use the commands each warning prints; remove leftovers by hand (8.5, 8.6) |
+| Upgrading a `VMware Identity Manager Connector`, or a connector-like product the tool does not know | No connector installer upgrades the legacy family, and the tool refuses a product it does not know | Follow Omnissa's documentation for that product |
 | Seeing that a connector's installed services differ from its fleet entry | Neither the plan nor Verify compares them | `-Mode Discover -Connector <host>` and its "differs from fleet entry" note |
 | Kerberos Auth or Virtual App on a server outside the domain | The Kerberos set-up must create the server's account in Active Directory | Join the server to the domain first, or leave those services off it |
 | A different Kerberos certificate for each connector of one group | `Pfx` is a group setting | One group per connector, with the same `ConfigFile` (14.11) |
@@ -2001,6 +2381,7 @@ These come up when planning a roll-out. Each has a way around it.
 | `docs/Troubleshooting.md` | Problems and fixes |
 | `docs/Engineering-Notes.md` | What was learned about the vendor installer |
 | `docs/Validation-Record.md` | What has been proven in testing, and what has not |
+| `FleetDeploy/upgrade-paths.psd1` | The supported upgrade paths, the versions the Java4Shell patch is for and the on-premises limit, as data, each entry with its source and the date it was read (7.3) |
 | `CHANGELOG.md`, `ROADMAP.md` | History and what is planned |
 | The scripts in `Prerequisites` | PowerShell 7 for the admin machine, OpenSSH Server for the connectors: each script explains itself with `-Help` (the macOS one with `--help`) |
 
@@ -2018,7 +2399,9 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 - [ ] **Route.** Choose SSH or WinRM for each connector. SSH works from a Mac, Linux or Windows admin machine and is needed for Verify, Discover, Stage and the repair modes; WinRM needs a Windows admin machine. Put WinRM-only connectors in groups of their own. (section 3, 14.3)
 - [ ] **Proven or not.** Read the Validation Record (`docs/Validation-Record.md`) for each route, mode, switch and setting you will use, and for the connector version you will install. Rehearse anything it does not list as proven on one connector, in a lab first. (section 16)
 - [ ] **Order.** In each tenant, upgrade first, on its own, the connector you can best afford to lose, and sign in through Access while it is down. A wrong configuration file password shows only there, so the rest of the tenant stays online. (14.16)
-- [ ] **Change window.** Get it approved: about ten minutes of services down per connector (9 to 18 in testing), more with `-ForceReinstall`, one connector at a time in each tenant, plus time to check the first connector. (14.20)
+- [ ] **Change window.** Get it approved: about ten minutes of services down per connector (9 to 18 in testing), more with `-ForceReinstall` or `-ForceUninstallAndReinstall` (and a restart, if the uninstall asks for one), a run per step for a connector taken step by step, one connector at a time in each tenant, plus time to check the first connector. (14.20)
+- [ ] **Older connectors** (a connector with no supported direct upgrade to the target). Find them with Verify's `upgrade:` line or the `ROUTE` of a dry run, and choose for each: step by step (`StepInstallers`, one run per step, the installers of the versions in between) or `-ForceUninstallAndReinstall` (one connector of a tenant per run, everything set by hand lost, no rollback). The tool checks this, with `upgrade-paths.psd1` beside the scripts. (section 8.5, 14.33)
+- [ ] **On-premises Access** (connectors of an on-premises Access appliance). Do not go above the on-premises limit in `upgrade-paths.psd1` (26.05, for on-premises Access 24.12.x, in the file that ships with 1.7.0): point those groups at an installer no higher. The tool only warns: it cannot tell whether a tenant is on-premises. (section 8.6)
 - [ ] **Parallel or not.** The default does one connector at a time and stops at the first unhealthy one. `-ParallelTenants` can take two groups of one Access tenant down together, `-Parallel` every selected connector. Add `-ContinueOtherTenants` only when no other group of that Access tenant is in the run. (14.19)
 - [ ] **Every User Auth connector of a tenant in one window** (tenants with more than one). Omnissa's 24.12 upgrade guide says that Access does not support mixing versions of the User Auth service. Keep groups on different versions for a while only when they serve different tenants. (14.23)
 - [ ] **Service, FIPS and folder changes kept apart.** Upgrade with the services, FIPS mode and install folder each connector has now, and change them afterwards, at the same version, with `-ForceReinstall`. With a newer installer, `-ForceReinstall` does not uninstall, but it still turns off the FIPS mismatch check. (14.22)
@@ -2032,9 +2415,10 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 ### 17.2 From Omnissa
 
 - [ ] **Release notes and upgrade guide.** Read Omnissa's release notes and upgrade guide for the target version, and for any version in between. Write down what they say about upgrade paths, Windows Server and .NET Framework, the Access service version, the configuration file and settings to give again. (14.16)
-- [ ] **Supported upgrade path.** Check that Omnissa's release notes list each connector's installed version as one the target can be upgraded from. If not, get the installer of each step in between and plan a run per step: the tool runs any newer installer. (14.18)
+- [ ] **Supported upgrade path.** Check that Omnissa's release notes list each connector's installed version as one the target can be upgraded from. If not, get the installer of each step in between and plan a run per step, or plan `-ForceUninstallAndReinstall`. The tool checks this against `upgrade-paths.psd1`, and refuses a connector with no listed direct upgrade; without that file it runs any newer installer. (section 8.5, 14.18)
+- [ ] **The data file agrees with the release notes.** `upgrade-paths.psd1` has an entry for the target version, with the versions it can be upgraded from as the release notes list them, and `Patch` lists the versions Omnissa's Java4Shell advisory names. Edit the file where it differs, with the source and date. A version it has no entry for is upgraded with the path not checked. (section 7.3)
 - [ ] **Access service version and support.** Check Omnissa's release notes and its interoperability and lifecycle information: the target must work with your Access service version (an on-premises Access service can be too old for a new connector) and still be supported. (14.23)
-- [ ] **Installer.** Download the connector installer `.exe` for the target version, and for any step in between, from Omnissa's download site. Put the same file in `Installers` of every staging copy. The tool checks that it is there. (section 6)
+- [ ] **Installer.** Download the connector installer `.exe` for the target version, and for any step in between, from Omnissa's download site. Put the same file in `Installers` of every staging copy, and name the installers of the steps under `StepInstallers`. The tool checks that they are there. (section 6, 8.5)
 - [ ] **Java4Shell patch** (versions that need it). Check Omnissa's advisory for whether the target version needs the Java4Shell patch (HW-283446). If it does, download it and unzip it so that `Installers\Java4shellPatch\Java4shellPatch.bat` exists. When `JavaPatchDir` is on, the tool checks that it is there. (section 6)
 - [ ] **RSA SecurID** (connectors on 20.10.x or earlier with RSA SecurID). Omnissa's 24.12 upgrade guide asks for that method to come out of the access policies before the User Auth connectors are upgraded, and for RSA Authentication Manager 8.2 SP1 or later. Check Omnissa's guide for your path.
 
@@ -2073,12 +2457,13 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 - [ ] **Admin machine.** A Mac, Linux or Windows computer (Windows for WinRM) that reaches every connector on TCP 22 or 5985. It needs no internet access. If one of the connectors is the admin machine, do that connector last, on its own, or from another machine. (14.1)
 - [ ] **PowerShell 7.** `pwsh --version` shows 7 or later. On Windows use `Prerequisites\Install-PowerShell7.cmd`, at the console or by Remote Desktop, or winget; on a Mac `Prerequisites/install-powershell7-macos.sh` or Homebrew; on Linux, Microsoft's instructions. The tool checks this. (quick start, step 1)
 - [ ] **The tool.** The latest release ZIP from the Releases page, or a clone of the repository, as the staging folder. On Windows, unblock a downloaded ZIP before you unzip it (or start `pwsh -ExecutionPolicy Bypass`): otherwise PowerShell refuses to run the scripts. (section 6)
-- [ ] **One release everywhere.** Every staging copy holds the same release of the two `FleetDeploy` scripts and `Silent Install\Install-AccessConnector.ps1`, and `-Help` shows the same version on both `FleetDeploy` scripts and, since 1.5.5, on the wrapper. Update only when nobody is running the tool and no scheduled job is waiting on a connector. (14.31)
+- [ ] **One release everywhere.** Every staging copy holds the same release of the two `FleetDeploy` scripts and `Silent Install\Install-AccessConnector.ps1`, and `-Help` shows the same version on both `FleetDeploy` scripts and, since 1.5.5, on the wrapper. Since 1.7.0 the helper refuses a job that an install script of an earlier release cannot take. Update only when nobody is running the tool and no scheduled job is waiting on a connector. (14.31)
 - [ ] **SSH client** (SSH). `ssh` and `scp` on the PATH of the `pwsh` window you will use: `Get-Command ssh, scp`. macOS has them; on Linux, install the OpenSSH client package; on Windows, add the optional feature OpenSSH Client. The tool checks this. (14.1)
 - [ ] **SSH key** (SSH). One key pair per admin machine, made with `ssh-keygen -t ed25519`, protected with a passphrase and loaded in the SSH agent, also when you name it with `-SshKey`: the tool never asks for a passphrase. The tool checks this. (section 4.3)
 - [ ] **SSH settings** (SSH, when needed). An entry for the connectors in `~/.ssh/config` with `IdentityFile` and `IdentitiesOnly yes`, plus `Port` or `ProxyJump` where needed (the fleet file has no place for them); or `-SshKey` on every command. No `RemoteCommand` or `RequestTTY`. (section 4.7, 14.5)
 - [ ] **Host keys checked by hand** (SSH). Connect once by hand from each admin machine to each connector, and answer yes only when the fingerprint matches the server's own. The tool trusts a host key it has never seen. After a rebuild, run `ssh-keygen -R <host>` first. (section 4.6)
 - [ ] **Staging folder.** A folder on the admin machine or a mounted share with `FleetDeploy`, `Silent Install`, `Installers`, `Configs`, `ChildCerts` and `TrustedCerts`, readable only by admins: it holds configuration files and PFX files. Run from the copy that holds this tenant's files. (section 6)
+- [ ] **Upgrade-path data file.** `FleetDeploy\upgrade-paths.psd1` beside the two scripts in every staging copy, from the same release or edited by you. Without it no upgrade path is checked (a `[note]` says so), and `-ForceUninstallAndReinstall` and `StepInstallers` stop the run. The tool checks that it can be read and has no fault. (section 6, 7.3)
 - [ ] **Log folders writable.** You can write to `FleetDeploy/FleetLogs` (or the fleet file's `CentralLogRoot`) and any `-AuditLog` or `-ErrorLog` folder: create a file there to test. If `FleetLogs` cannot be made, a real SSH run stops at its first connector, marked `Error` after its work is done. (section 12)
 - [ ] **A terminal that stays open.** Start the run by hand in a terminal, not from a scheduler or with its input redirected, on a machine that will not sleep or lose its connection: a run cut short can leave work running on a connector. (14.25)
 - [ ] **WinRM trust** (WinRM). Use a Windows admin machine joined to the connectors' domain or one they trust. From a workgroup machine or an untrusted forest, or to a server outside the domain or named by IP address, set TrustedHosts yourself: the tool does not. (14.2)
@@ -2105,7 +2490,9 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 - [ ] **Windows PowerShell 5.1.** On each connector, `$PSVersionTable.PSVersion` in Windows PowerShell shows 5.1, which Windows Server includes. The tool starts it by name, so the OpenSSH default shell can stay cmd.exe. Over SSH, the sign-in check stops the run if it does not start; its version is not checked. (section 4.7)
 - [ ] **Execution policy** (servers whose PowerShell settings come from Group Policy). In Windows PowerShell on a connector, `Get-ExecutionPolicy -List` must not show `AllSigned` or `Restricted` for `MachinePolicy` or `UserPolicy`: a Group Policy setting overrides the `-ExecutionPolicy Bypass` the tool starts its scripts with.
 - [ ] **Free disk space.** At least 3 GB free on C: and room on the install drive of each connector. Each version's installer stays in `C:\ProgramData\AccessConnectorUpdate`: clear old ones if space is short, but keep `KeytabBackup` and `CertBackup`. The tool only warns.
-- [ ] **No restart pending.** Install Windows updates and restart each connector before the window. If the installer asks for a restart, the server is not restarted for you: its connector services stay down until someone restarts it, and the run stops there. (14.20)
+- [ ] **No restart pending.** Install Windows updates and restart each connector before the window. If the installer asks for a restart, the server is not restarted for you: its connector services stay down until someone restarts it, and the run stops there. With `-ForceUninstallAndReinstall`, an uninstall that asks for a restart stops the run before the install, with no connector on that server until you restart it and run again. (14.20, section 8.5)
+- [ ] **Product recognised.** Verify or Discover shows each connector's product: `Access Connector`, or since 1.7.0 the earlier `Workspace ONE Access Connector`. A `VMware Identity Manager Connector`, a connector-like product the tool does not know, and connector services without a product are refused. The tool checks this. (section 7.3)
+- [ ] **JAVA_HOME** (older connectors, or connectors where Java was set up by hand). A machine or service-account `JAVA_HOME` that points into the connector's folder, or at a folder with no `bin\java.exe`, can stop a service after the change. The install script warns and prints the commands to check it; it never changes it. Check it before the window. (section 8.6)
 - [ ] **No other installs in the window.** Pause patching and other software installs on the connectors for the window. Another installation in progress makes the vendor installer fail after the connector services have stopped.
 - [ ] **Domain member** (Kerberos Auth or Virtual App). Each such connector is joined to the domain: `(Get-CimInstance Win32_ComputerSystem).PartOfDomain` is True. The tool checks this for Kerberos Auth. (section 10)
 - [ ] **RSAT features** (Kerberos Auth). RSAT-AD-PowerShell and RSAT-ADDS-Tools installed on each Kerberos Auth connector: check with `Get-WindowsFeature RSAT-AD-PowerShell, RSAT-ADDS-Tools`. The vendor keytab step needs them; without them the upgrade ends `Unhealthy` with an empty keytab. (14.6)
@@ -2117,9 +2504,9 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 - [ ] **Another staging folder on the connectors** (only with `-RemoteStageDir`). A full local path, with folder names of letters, digits, dots, dashes and underscores, under a parent only administrators can change. Only a folder named `AccessConnectorUpdate` is locked to Administrators and SYSTEM.
 - [ ] **No unfinished certificate change** (Kerberos Auth). Verify must not report "A certificate change started ... did not finish", and `cert-change-in-progress.json` must not be in `C:\ProgramData\AccessConnectorUpdate`. If it is, run `-Mode RepairCertificate` before the upgrade. (section 9)
 - [ ] **Old installer logs** (first time with this tool on connectors installed by hand). Find `AccessConnector_MSI_*.log` and `AccessConnector_Uninstall_*.log` files outside the tool's `Logs` folder and delete them: they hold the passwords, encoded. Do not print them. (14.29)
-- [ ] **Hand edits** (connectors tuned by hand). Write down each change made by hand, such as a service's Java memory in its `.xml` file, to apply again after the upgrade. Omnissa's release notes say that a changed Java memory setting must be set again. (14.16)
+- [ ] **Hand edits** (connectors tuned by hand). Write down each change made by hand, such as a service's Java memory in its `.xml` file, to apply again after the upgrade. Omnissa's release notes say that a changed Java memory setting must be set again. `-ForceUninstallAndReinstall` keeps nothing the fleet entry does not hold, Citrix options and other settings made by hand included. (14.16, 14.35)
 - [ ] **Installed version against the installer.** No connector may be newer than its group's installer, because the tool never downgrades. One already on that version is skipped by the installer, but its certificate step, Java4Shell patch (which restarts services) and checks still run. The tool checks this. (section 8.2)
-- [ ] **What stays on each connector.** Agree with security that the installer, configuration file, PFX, `job.json`, `KeytabBackup`, `CertBackup` and logs stay in `C:\ProgramData\AccessConnectorUpdate`, locked to Administrators and SYSTEM. The tool removes none of them. (section 15)
+- [ ] **What stays on each connector.** Agree with security that the installer, configuration file, PFX, `job.json`, `KeytabBackup`, `CertBackup` and logs stay in `C:\ProgramData\AccessConnectorUpdate`, locked to Administrators and SYSTEM, and, since 1.7.0, the state file in `%ProgramData%\AccessConnectorUpgradeState`, which holds no secret, account or host name. The tool removes none of them. (section 15, 8.5)
 
 ### 17.9 The network
 
@@ -2136,14 +2523,15 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 - [ ] **Fleet file chosen.** A fleet file in `FleetDeploy`: `fleet.psd1`, or another named with `-Fleet` or `-FleetConfig`. Check that the plan's "Fleet file" line names the one you meant: `fleet.<computer>.psd1`, and on Windows `fleet.<domain>.psd1`, are picked before `fleet.psd1`. (section 7, 14.10)
 - [ ] **Top-level settings.** `InstallScript` names `Silent Install\Install-AccessConnector.ps1`. Leave `StagingRoot` out unless the files are not in the folder above `FleetDeploy`; set `StagingFolders` when there are several staging copies, and `CentralLogRoot` only to move the logs. (14.31)
 - [ ] **Group names.** Each fleet entry has a `Name` of its own, used with `-Tenant`. Letter case and spaces around it do not count. Since 1.6.0 a run refuses a hand-written file with two entries of one `Name`, or an entry without one, before it asks anything or contacts a connector; Verify and Discover note it. The spreadsheet import cannot write such a file. (section 11.2)
-- [ ] **Installer and version.** In each group, `Installer`, `InstallerVersion` and `ExpectVersionPrefix` name the target version (`26.10.0.0` and `26.10`, say), and change together at every release. With a wrong `ExpectVersionPrefix`, the first connector ends `Unhealthy` and the run stops. (14.18)
-- [ ] **Services.** `Services` in each entry lists exactly what its connectors run now. Discover's "differs from fleet entry" note shows a difference; neither the plan nor Verify compares them. Connectors with other services go in groups of their own. (section 11)
+- [ ] **Installer and version.** In each group, `Installer`, `InstallerVersion` and `ExpectVersionPrefix` name the target version (`26.10.0.0` and `26.10`, say), and change together at every release. With a wrong `ExpectVersionPrefix`, the first connector ends `Unhealthy` and the run stops. Set `InstallerVersion` whenever the installer's file name carries no version: `ROUTE` needs it, and `-ForceUninstallAndReinstall` refuses a connector without it. (14.18, section 7)
+- [ ] **StepInstallers** (older connectors taken step by step). At the top of the fleet file, the installers of the versions in between, each a version `upgrade-paths.psd1` lists, with `InstallerVersion` for a file whose name carries no version. Not used with `-Mode Stage` or `-Parallel`. The tool checks that the files are there. (section 8.5, 14.34)
+- [ ] **Services.** `Services` in each entry lists exactly what its connectors run now. Discover's "differs from fleet entry" note shows a difference; neither the plan nor Verify compares them. Connectors with other services go in groups of their own. `-ForceUninstallAndReinstall` refuses a connector that runs a service the entry leaves out. (section 11, 8.5)
 - [ ] **ServiceAccount set** (entries with Kerberos Auth or Virtual App). `ServiceAccount` is in every such entry. A hand-written entry without it is not refused: no password is asked, and the install only warns. The spreadsheet import refuses such a group. (section 7)
 - [ ] **Syslog** (connectors that send to syslog). `Syslog` lists each group's targets as `host:port`, checked against what the connectors use now: Discover reads them. Omnissa's release notes ask for syslog to be given again at an upgrade. (section 7.2)
-- [ ] **FIPS mode** (connectors in FIPS mode). `EnableFips` matches how each connector was installed: Omnissa's documentation says FIPS mode cannot be changed in an upgrade. Even so, a Kerberos Auth group in FIPS mode with a `Pfx` ends `Unhealthy`. The tool checks this, except with `-ForceReinstall`. (14.24)
+- [ ] **FIPS mode** (connectors in FIPS mode). `EnableFips` matches how each connector was installed: Omnissa's documentation says FIPS mode cannot be changed in an upgrade. Even so, a Kerberos Auth group in FIPS mode with a `Pfx` ends `Unhealthy`. The tool checks this, except with `-ForceReinstall`. For `-ForceUninstallAndReinstall`, state `EnableFips` in the entry: the fresh install takes it from there. (14.24, section 8.5)
 - [ ] **Install folder** (connectors not under `C:\Program Files`). `InstallDir` names the folder that holds `Access Connector`, such as `D:\Program Files`. An upgrade does not move a connector, and a different value brings only a warning. (14.24)
 - [ ] **Ports** (connectors not on 8080, 8090, 443 and 8008). The four port settings match what each connector uses (Discover reads them): a setting left out gets the installer's default at the upgrade. Firewall and load-balancer rules match `KerberosAuthPort`. (14.24)
-- [ ] **Java4Shell patch line.** `JavaPatchDir` is on (no `#`) when the target needs the patch, commented out when not; a new file from the import has it commented out. It is one setting per fleet file: for mixed versions use two files or `-SkipJavaPatch`. (14.23)
+- [ ] **Java4Shell patch line.** `JavaPatchDir` is on (no `#`) when the target needs the patch, commented out when not; a new file from the import has it commented out. It is one setting per fleet file. With `upgrade-paths.psd1` the patch is applied only on the versions its `Patch` part lists, so one file can hold mixed versions; without it, use two files or `-SkipJavaPatch`. (14.23)
 - [ ] **Connectors listed once.** Each server in one group, once, under one spelling, with `Host` as ssh or WinRM reaches it and `SshUser` where not `administrator`, in the order to be done. The tool refuses one spelling twice, not a short and a full name. (section 11.3)
 - [ ] **No misspelt settings.** Read the notes above the plan in the dry run: a setting the tool does not know, such as `ProxyHots`, is only named in a note and then ignored. (14.7)
 - [ ] **Spreadsheet** (fleet kept in Excel or CSV). Work on a copy of `fleet.example.xlsx`, keep the version columns as Text, and check it with `-ImportFleet ./fleet.xlsx -DryRun` until it shows no problems. Change the workbook, not the groups in `fleet.psd1`. (section 7.1, 14.27)
@@ -2155,14 +2543,16 @@ The checklist is for an upgrade of connectors that are already installed. A clea
 - [ ] **PFX rehearsal** (Kerberos Auth groups with a `Pfx`). `-Mode RepairCertificate -Tenant TENANT1 -DryRun` shows the PFX's names and end date on each connector, and flags one it does not name. Add `-Reapply` where a connector already serves that PFX, to check the password characters too. (14.30)
 - [ ] **Certificate step on a new version** (Kerberos Auth with a `Pfx`). After the install, the step uses the new version's vendor scripts, which the PFX rehearsal cannot see. Install the target on a lab connector with Kerberos Auth and run the PFX rehearsal there, with `-Reapply`. (14.18)
 - [ ] **Dry run.** A day or more ahead, `-Tenant TENANT1 -DryRun` (with `-Mode WinRM` over WinRM) ends `DryRunPassed` on every connector, notes read. It cannot prove the configuration file password, a Virtual App-only service account password, the PFX's names and end date, or the path to the tenant. (section 8.2)
+- [ ] **ROUTE read** (SSH, with `upgrade-paths.psd1`). In the dry run's `ROUTE`, every connector shows the route you planned, and none is marked `A real run STOPS at this connector` unless you will leave it out. The notes, the on-premises warning, the hotfix lines and `RECOMMENDED` are read. With `-ForceUninstallAndReinstall`, its own dry run, on the one connector, shows what is `LOST` and which Java it would remove. (section 8.4, 14.33)
 
 ### 17.12 On the day
 
 - [ ] **Change-control evidence.** `-AuditLog` and `-ErrorLog` to an agreed folder on every command, Verify saved before and after, and the summary CSV and connector logs collected from `FleetDeploy/FleetLogs`. WinRM, staged and scheduled runs leave their logs on the connectors. (14.28)
 - [ ] **Users told.** Tell users and service owners about the outage, above all for a tenant, or a service, that only one connector serves. (14.20)
-- [ ] **Snapshot.** A virtual machine snapshot or backup of each connector, taken just before its upgrade, as Omnissa's upgrade guide advises: the tool takes none. On a restored Kerberos Auth connector the keytab holds the keys of the snapshot, which may be out of date (way-back plan). (14.25)
+- [ ] **Snapshot.** A virtual machine snapshot or backup of each connector, taken just before its upgrade, as Omnissa's upgrade guide advises: the tool takes none. Before a step, take one each time; before `-ForceUninstallAndReinstall` it is the only way back besides the install. On a restored Kerberos Auth connector the keytab holds the keys of the snapshot, which may be out of date (way-back plan). (14.25)
 - [ ] **Way-back plan.** Restore the snapshot, or uninstall and clean install the previous version with `-Connector`, so keep its installer and fleet values. After a restore, check the domain trust (`Test-ComputerSecureChannel`). On Kerberos Auth, `-Mode RepairKeytab` acts only on an empty or missing keytab, so it does not renew a restored keytab that holds keys, even out-of-date ones; test a Kerberos sign-in through that connector after the restore. (14.25)
 - [ ] **No other run.** As its own step, right before every command, Verify included: nobody else is running the tool on these connectors, and no run that "returned no result" is still going (check `result.json` there). Every mode but Discover replaces files a pending scheduled job will use. (14.31)
+- [ ] **Console steps** (the ones you chose from `RECOMMENDED`). Done in the Access console before each connector, with the order of each list written down to put it back afterwards. They are recommendations only, not tested with this tool; the tool cannot check them. (section 8.6)
 - [ ] **Test users ready.** A test user and a client for every sign-in method the connectors serve (a domain-joined browser for Kerberos), to sign in while the first connector is down and after each tenant. Plan the Access console check afterwards. (14.16)
 - [ ] **Password changes agreed** (with `-AllowPasswordsInEventLog`, or software that records command lines). Agree to change, after the run, every password it used: a new configuration file with a new password, the PFX exported again, the service account and proxy passwords, and under module logging the domain admin's. (14.32)
 

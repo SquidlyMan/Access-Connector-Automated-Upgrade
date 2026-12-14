@@ -161,16 +161,24 @@ Test-Case 'remote script: read-only and allow-list only (static)' {
     $sa = [System.Management.Automation.Language.Parser]::ParseInput($rs, [ref]$tk, [ref]$er)
     Want (@($sa.FindAll({ param($n) $n -is [System.Management.Automation.Language.RedirectionAst] }, $true)).Count -eq 0) 'uses a redirection'
     $cmds = @($sa.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
-    $allowed = 'Get-CimInstance','Get-Service','Join-Path','Test-Path','Get-Content','Select-String','Where-Object','ConvertTo-Json','New-Object'
+    # 1.7.0 (build contract 3.5 item 7): ConvertFrom-Json, for the state file the wrapper leaves;
+    # (1.7.0 fix) Get-Acl, for whether that file's folder is locked as the wrapper locks it
+    $allowed = 'Get-CimInstance','Get-Service','Join-Path','Test-Path','Get-Content','Select-String','Where-Object','ConvertTo-Json','New-Object','ConvertFrom-Json','Get-Acl'
     $other = @($cmds | Where-Object { $_ -notin $allowed })
     Want ($other.Count -eq 0) ('commands outside the read-only list: ' + ($other -join ', '))
-    # Get-Content reads only install.properties ($pf) and application.properties ($ap); Select-String only the service XML ($xf)
+    # Get-Content reads only install.properties ($pf), application.properties ($ap) and (1.7.0) the wrapper's state file ($mf); Select-String only the service XML ($xf)
     foreach ($ca in $sa.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in 'Get-Content','Select-String' }, $true)) {
         $argText = ($ca.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text }) -join ' '
-        Want ($argText -match '^-LiteralPath \$(pf|ap|xf)\b') "reads something else: $($ca.Extent.Text)"
+        Want ($argText -match '^-LiteralPath \$(pf|ap|xf|mf)\b') "reads something else: $($ca.Extent.Text)"
+    }
+    # Get-Acl reads only the state file's folder ($sd)
+    foreach ($ca in $sa.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-Acl' }, $true)) {
+        $argText = ($ca.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text }) -join ' '
+        Want ($argText -ceq '-LiteralPath $sd') "Get-Acl reads something else: $($ca.Extent.Text)"
     }
     foreach ($m in [regex]::Matches($rs, 'OpenSubKey\(([^()]*)\)')) { Want ($m.Groups[1].Value -notmatch ',') "OpenSubKey with more than one argument: $($m.Value)" }
-    foreach ($m in [regex]::Matches($rs, '\.GetValue\(([^()]*)\)')) { Want ($m.Groups[1].Value -in "'DisplayName'", "'DisplayVersion'", "'InstallLocation'", '$vn') "GetValue of $($m.Groups[1].Value)" }
+    # (1.7.0 fix) CurrentBuildNumber: the Windows build, from the registry first
+    foreach ($m in [regex]::Matches($rs, '\.GetValue\(([^()]*)\)')) { Want ($m.Groups[1].Value -in "'DisplayName'", "'DisplayVersion'", "'InstallLocation'", "'Publisher'", "'CurrentBuildNumber'", '$vn') "GetValue of $($m.Groups[1].Value)" }
     $ar = [regex]::Match($rs, '\$allowR = @\(([^)]*)\)').Groups[1].Value -replace "[' ]", ''
     Want-Eq $ar 'WS1_SYSLOG_HOSTNAME,IS_NET_API_LOGON_USERNAME,InstallDir,WS1_INSTALLED_SERVICES' 'registry allow-list'
     Want ($ar -notmatch '(?i)PASS') 'registry allow-list names a PASS value'
@@ -236,6 +244,170 @@ Test-Case 'remote script on a fixture install folder: allow-listed keys only, no
         Want-Eq $j.InstallRoot $fx 'InstallRoot'
         Want ($j.JavaFlag -eq $true) 'JavaFlag not found'
     }
+}
+
+# 1.7.0 (build contract 3.5, section 7 cases 7 and 9): the remote script reads both generations of
+# the connector. Here it runs on a made-up server: its two registry views (OpenBaseKey) become
+# objects that answer OpenSubKey, GetSubKeyNames and GetValue from a fixture, and Get-CimInstance
+# and Get-Service answer from the fixture's services. Only the text of this copy is changed, and
+# only at those reads and at the default folder of a generation (C:\Program Files, a folder of the
+# case here); every rule of the script runs as written. $env:ProgramData names the folder of the
+# wrapper's state file.
+function Invoke-FixtureRemote { param([object[]]$Entries = @(), [object[]]$Services = @(), [hashtable]$Reg = @{}, [string]$ProgramFiles, [string]$ProgramData = '', [string]$Extra = '')
+    # -Extra (1.7.0 fix cases): more stand-ins, defined after these (a function defined there replaces
+    # the one of the same name above, such as Get-CimInstance; Get-Acl stands in for the cmdlet)
+    $fx = ConvertTo-Json -Compress -Depth 6 -InputObject ([ordered]@{ Entries = @($Entries); Services = @($Services); Reg = $Reg })
+    $pre = @(
+        '$fxD = ConvertFrom-Json -InputObject $env:ACU_DISCOVER_FIXTURE'
+        '$mkKey = { param($Values, $Subs) $o = [pscustomobject]@{ V = $Values; S = $Subs }; $o | Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($n) if ($this.V.Contains($n)) { $this.V[$n] } else { $null } }; $o | Add-Member -MemberType ScriptMethod -Name GetSubKeyNames -Value { @($this.S.Keys) }; $o | Add-Member -MemberType ScriptMethod -Name OpenSubKey -Value { param($n) if ($this.S.Contains($n)) { $this.S[$n] } else { $null } }; $o | Add-Member -MemberType ScriptMethod -Name Close -Value { }; $o }'
+        '$unSubs = [ordered]@{}; foreach ($e in @($fxD.Entries)) { $v = @{}; foreach ($p in $e.PSObject.Properties) { if ($p.Name -ne ''Key'') { $v[$p.Name] = [string]$p.Value } }; $unSubs[[string]$e.Key] = & $mkKey $v @{} }'
+        '$hiveSubs = @{ ''SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'' = (& $mkKey @{} $unSubs) }; foreach ($p in $fxD.Reg.PSObject.Properties) { $v = @{}; foreach ($q in $p.Value.PSObject.Properties) { $v[$q.Name] = [string]$q.Value }; $hiveSubs[$p.Name] = & $mkKey $v @{} }'
+        '$fakeHive64 = & $mkKey @{} $hiveSubs; $fakeHive32 = & $mkKey @{} @{}'
+        'function Get-CimInstance { param($ClassName, $Filter) if ($ClassName -eq ''Win32_OperatingSystem'') { return [pscustomobject]@{ LastBootUpTime = [datetime]''2026-12-13T08:00:00'' } }; $n = ''''; if ([string]$Filter -match "Name=''([^'']+)''") { $n = $Matches[1] }; @($fxD.Services | Where-Object { -not $n -or $_.Name -eq $n }) }'
+        'function Get-Service { param($Name) }') -join "`n"
+    if ($Extra) { $pre += "`n" + $Extra }
+    $t = $rs
+    $open = '[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]$rv)'
+    $def = "Join-Path 'C:\Program Files' `$gen.Folder"
+    foreach ($s in "`$ErrorActionPreference = 'Stop'", $open, $def) { if (([regex]::Matches($t, [regex]::Escape($s))).Count -ne 1) { throw "the remote script does not hold this text once: $s" } }
+    $t = $t.Replace("`$ErrorActionPreference = 'Stop'", "`$ErrorActionPreference = 'Stop'`n" + $pre).Replace($open, '$(if ($rv -eq ''Registry64'') { $fakeHive64 } else { $fakeHive32 })').Replace($def, "Join-Path '$ProgramFiles' `$gen.Folder")
+    $keep = @{ F = $env:ACU_DISCOVER_FIXTURE; P = $env:ProgramData }
+    try {
+        $env:ACU_DISCOVER_FIXTURE = $fx; $env:ProgramData = $ProgramData
+        $g = Get-DiscoverLines (Invoke-LocalRemote $t)
+    } finally { $env:ACU_DISCOVER_FIXTURE = $keep.F; $env:ProgramData = $keep.P }
+    if ($g.Hits.Count -ne 1) { throw "DISCOVER_JSON lines: $($g.Hits.Count); other output: $($g.Other -join ' / ')" }
+    $g.Hits[0].Substring($g.Hits[0].IndexOf('DISCOVER_JSON:') + 14) | ConvertFrom-Json }
+$fxBase = Join-Path $runDir 'fixture-server'
+$null = New-Item -ItemType Directory -Force -Path (Join-Path $fxBase 'svc/Workspace ONE Access'), (Join-Path $fxBase 'pf')
+$fxE = { param([string]$Name, [string]$Version, [string]$Key = '{11111111-2222-3333-4444-555555555555}', [string]$Publisher = 'Omnissa, LLC', [string]$Location = '') [ordered]@{ Key = $Key; DisplayName = $Name; DisplayVersion = $Version; InstallLocation = $Location; Publisher = $Publisher } }
+$fxS = { param([string]$Name, [string]$Folder, [string]$StartName = 'NT AUTHORITY\LocalService') [ordered]@{ Name = $Name; State = 'Running'; StartName = $StartName; PathName = ('"' + $Folder + '\' + $Name + '\bin\' + $Name + '.exe"') } }
+$svcRoot = (Join-Path $fxBase 'svc') + '\Workspace ONE Access'
+Test-Case 'remote script on made-up servers (case 7): the earlier generation by its product, services, folder and registry key; the root from a service''s folder; Java programs and whether each is in that folder' {
+    $j = Invoke-FixtureRemote -ProgramFiles (Join-Path $fxBase 'pf') -Entries @(
+        (& $fxE 'Workspace ONE Access Connector' '22.09.1.25' -Publisher 'VMware, Inc.' -Location 'C:\Program Files\'),
+        (& $fxE 'OpenJDK 11' '11.0.2' '{CCCCCCCC-2222-3333-4444-555555555555}' 'BellSoft' ($svcRoot + '\OpenJDK')),
+        (& $fxE 'Java 8 Update 361' '8.0.3610' '{DDDDDDDD-2222-3333-4444-555555555555}' 'Oracle' 'C:\Program Files\Java\jre1.8.0_361'),
+        (& $fxE 'JRE (look-alike folder)' '1.0' 'jre-look-alike' 'BellSoft' ($svcRoot + '2\jre')),
+        (& $fxE 'Javascript Runtime' '1.0' '{EEEEEEEE-2222-3333-4444-555555555555}' 'Omnissa, LLC' ($svcRoot + '\js'))) -Services @(
+        (& $fxS 'DirectorySyncService' $svcRoot), (& $fxS 'UserAuthService' $svcRoot), (& $fxS 'VirtualAppService' $svcRoot 'EXAMPLE\svc-access')) -Reg @{
+        'SOFTWARE\VMware\Workspace ONE Access' = @{ WS1_SYSLOG_HOSTNAME = 'syslog.example.local:514'; IS_NET_API_LOGON_USERNAME = 'EXAMPLE\svc-access'; SSL_CERT_PASS = 'placeholder-not-a-secret' }
+        'SOFTWARE\Omnissa\Access Connector' = @{ WS1_SYSLOG_HOSTNAME = 'wrong.example.local' } }
+    Want-Eq "$($j.Generation)|$($j.ProductName)|$($j.InstalledVersion)|$($j.ProductCode)|$($j.KeyIsProductCode)" 'earlier|Workspace ONE Access Connector|22.09.1.25|{11111111-2222-3333-4444-555555555555}|True' 'the connector'
+    Want-Eq (@($j.Services | ForEach-Object { "$($_.Key)=$($_.Name)/$($_.Generation)/$($_.StartName)" }) -join ',') 'DirectorySyncService=DirectorySyncService/earlier/NT AUTHORITY\LocalService,UserAuthService=UserAuthService/earlier/NT AUTHORITY\LocalService,VirtualAppService=VirtualAppService/earlier/EXAMPLE\svc-access' 'services by key, with their generation'
+    Want-Eq $j.InstallRoot $svcRoot 'the root from a service''s folder first'
+    Want-Eq "$($j.Registry.WS1_SYSLOG_HOSTNAME)|$($j.Registry.IS_NET_API_LOGON_USERNAME)" 'syslog.example.local:514|EXAMPLE\svc-access' 'the registry key of its generation'
+    Want ($null -eq $j.Registry.PSObject.Properties['SSL_CERT_PASS']) 'a value outside the registry allow-list was read'
+    Want-Eq (@($j.JavaEntries | ForEach-Object { "$($_.Name)=$($_.Inside)/$($_.IsProductCode)" }) -join ',') 'OpenJDK 11=True/True,Java 8 Update 361=False/True,JRE (look-alike folder)=False/False' 'Java programs (R2) and Inside (4.8.2); Javascript Runtime is none'
+    Want-Eq (@($j.Products | ForEach-Object { "$($_.Name) $($_.Version) $($_.Generation) $($_.IsProductCode)" }) -join ', ') 'Workspace ONE Access Connector 22.09.1.25 earlier True' 'Products'
+    Want ($j.WindowsBuild -is [long] -or $j.WindowsBuild -is [int]) "WindowsBuild is a number: $($j.WindowsBuild)"
+    Want (([datetime]$j.LastBoot).ToString('yyyy-MM-dd HH:mm:ss') -eq '2026-12-13 08:00:00') "LastBoot: $($j.LastBoot)"
+    Want ($null -eq $j.Marker) 'a state file was read where there is none'
+}
+Test-Case 'remote script on made-up servers (case 7): legacy only, legacy beside a current connector, unknown candidates, remnants, two products (the highest wins), and another service in a connector folder' {
+    $pf = Join-Path $fxBase 'pf'
+    $j = Invoke-FixtureRemote -ProgramFiles $pf -Entries @((& $fxE 'VMware Identity Manager Connector' '19.03.0.1' -Publisher 'VMware, Inc.'))
+    Want-Eq "$($j.Generation)|$($j.ProductName)|$($j.InstalledVersion)|$(@($j.Legacy | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ',')" '|||VMware Identity Manager Connector 19.03.0.1' 'legacy only'
+    $j = Invoke-FixtureRemote -ProgramFiles $pf -Entries @((& $fxE 'VMware Identity Manager Connector' '19.03.0.1' '{AAAAAAAA-2222-3333-4444-555555555555}' 'VMware, Inc.'), (& $fxE 'Access Connector' '24.12.1.0'))
+    Want-Eq "$($j.Generation)|$($j.InstalledVersion)|$(@($j.Legacy).Count)" 'current|24.12.1.0|1' 'legacy beside a current connector: the connector used, the legacy product listed'
+    $j = Invoke-FixtureRemote -ProgramFiles $pf -Entries @((& $fxE 'Omnissa Foo Connector' '1.0'), (& $fxE 'Contoso Connector' '2.0' '{AAAAAAAA-2222-3333-4444-555555555555}' 'Contoso Ltd'), (& $fxE 'Access Connector Foo' '3.0' '{BBBBBBBB-2222-3333-4444-555555555555}' 'VMware, Inc.'))
+    Want-Eq "$($j.Generation)|$(@($j.Unknown | ForEach-Object { "$($_.Name) ($($_.Publisher))" }) -join ', ')" '|Omnissa Foo Connector (Omnissa, LLC), Access Connector Foo (VMware, Inc.)' 'unknown candidates of the two vendors only (C6: a look-alike name is no product)'
+    $j = Invoke-FixtureRemote -ProgramFiles $pf -Services @((& $fxS 'DirectorySyncService' $svcRoot), (& $fxS 'Some Helper' ($svcRoot + '\Tools')))
+    Want-Eq "$($j.Generation)|$(@($j.Services | ForEach-Object { $_.Name }) -join ',')|$(@($j.OtherServices | ForEach-Object { "$($_.Name)=$($_.Folder)" }) -join ',')" ("|DirectorySyncService|Some Helper=" + $svcRoot) 'remnants: services and no product, another service in a connector folder'
+    $j = Invoke-FixtureRemote -ProgramFiles $pf -Entries @((& $fxE 'Workspace ONE Access Connector' '23.09.0.0' '{AAAAAAAA-2222-3333-4444-555555555555}' 'VMware, Inc.'), (& $fxE 'Access Connector' '24.12.1.0' 'Access Connector'), (& $fxE 'Access Connector' 'n/a' '{BBBBBBBB-2222-3333-4444-555555555555}'))
+    Want-Eq "$($j.Generation)|$($j.InstalledVersion)|$($j.ProductCode)|$($j.KeyIsProductCode)" 'current|24.12.1.0|Access Connector|False' 'two products: the highest, its key not a product code'
+    Want-Eq (@($j.Products | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', ') 'Access Connector 24.12.1.0, Workspace ONE Access Connector 23.09.0.0, Access Connector n/a' 'two products: all listed, the connector first'
+    Want-Eq $j.InstallRoot (Join-Path $pf 'Access Connector') 'no service folder, no install location with Support: the default folder of its generation'
+}
+Test-Case 'remote script (case 9; 3.5): with no registry, CIM or services it still sends one line with every 1.7.0 field; of the wrapper''s state file only the listed fields leave' {
+    $j = Get-DiscoverLines (Invoke-LocalRemote $rs)
+    Want ($j.Hits.Count -eq 1) "DISCOVER_JSON lines: $($j.Hits.Count)"
+    $d = $j.Hits[0].Substring($j.Hits[0].IndexOf('DISCOVER_JSON:') + 14) | ConvertFrom-Json
+    foreach ($k in 'Computer', 'Fqdn', 'InstalledVersion', 'InstallLocation', 'InstallRoot', 'Services', 'Registry', 'Properties', 'JavaFlag', 'Cert', 'Errors', 'Generation', 'ProductName', 'ProductCode', 'KeyIsProductCode', 'Products', 'Legacy', 'Unknown', 'OtherServices', 'JavaEntries', 'WindowsBuild', 'LastBoot', 'RebootPending', 'Marker') { Want ($null -ne $d.PSObject.Properties[$k]) "field $k missing" }
+    Want-Eq "$($d.Generation)|$($d.ProductName)|$($d.ProductCode)|$($d.KeyIsProductCode)|$(@($d.Products).Count)|$(@($d.JavaEntries).Count)|$($d.RebootPending)" '|||False|0|0|False' 'the new fields with nothing found'
+    # the state file: only Word, Time, Route, RemovedVersion, RemovedGeneration, RestartReason, UninstallExit, JavaLeft
+    # (and, 1.7.0 fix, TimeText and Locked, which the read adds: the time as the wrapper prints it, and
+    # whether its folder is locked as the wrapper locks it)
+    $pd = Join-Path $runDir 'programdata'; $null = New-Item -ItemType Directory -Force -Path (Join-Path $pd 'AccessConnectorUpgradeState')
+    Set-Content -LiteralPath (Join-Path $pd 'AccessConnectorUpgradeState/last-change.json') -Value (ConvertTo-Json -Depth 4 -InputObject ([ordered]@{ Word = 'restart-needed'; Time = '2026-12-13T09:00:00'; Route = 'uninstallreinstall'; RemovedVersion = '23.09.0.0'; RemovedGeneration = 'earlier'
+        ProductFolder = 'C:\Program Files\Workspace ONE Access'; JavaNoted = @(@{ Name = 'OpenJDK 11'; Version = '11.0.2'; Location = 'C:\x' }); JavaRemoved = @(); JavaLeft = @('OpenJDK 8 8.0 in C:\y'); UninstallExit = 3010; JavaExits = @(); RestartReason = 'exit3010'; InstallExit = $null; ToolVersion = '1.7.0'; Extra = 'placeholder-not-a-secret' }))
+    $j = Invoke-FixtureRemote -ProgramFiles (Join-Path $fxBase 'pf') -ProgramData $pd
+    Want-Eq (@($j.Marker.PSObject.Properties.Name) -join ',') 'Word,Time,Route,RemovedVersion,RemovedGeneration,RestartReason,UninstallExit,JavaLeft,TimeText,Locked' 'the state file fields that leave'
+    Want-Eq "$($j.Marker.Word)|$($j.Marker.RestartReason)|$($j.Marker.UninstallExit)|$(@($j.Marker.JavaLeft) -join ',')" 'restart-needed|exit3010|3010|OpenJDK 8 8.0 in C:\y' 'their values'
+    $raw = ConvertTo-Json -Compress -Depth 6 -InputObject $j
+    Want ($raw -notmatch 'placeholder-not-a-secret|ProductFolder|JavaNoted|ToolVersion') 'a field outside the list left'
+}
+# 1.7.0 fix (review A3/C4): the state file also carries TimeText, its time as the wrapper prints it
+# (Format-MarkerTime: ([datetime]Time).ToString('yyyy-MM-dd HH:mm:ss'), the reading server's own
+# clock), and Locked, whether the wrapper trusts it: its folder no link, owned by Administrators or
+# SYSTEM, with inheritance off and only Allow entries for those two, and the file no link. pwsh on
+# this machine may have no Get-Acl (and on Windows the real one reads a folder of this user), so the
+# folder's ACL comes from a Get-Acl stand-in (-Extra); without one the folder is never locked.
+function New-AclStandIn { param([string]$Owner = 'S-1-5-32-544', [bool]$Protected = $true, [string[]]$Rules = @('S-1-5-32-544:Allow', 'S-1-5-18:Allow'))
+    $rl = (@($Rules) | ForEach-Object { $p = $_.Split(':'); "[pscustomobject]@{ IdentityReference = [pscustomobject]@{ Value = '$($p[0])' }; AccessControlType = '$($p[1])' }" }) -join ', '
+    "function Get-Acl { param([string]`$LiteralPath) `$o = [pscustomobject]@{ AreAccessRulesProtected = `$$Protected; R = @($rl) }; `$o | Add-Member -MemberType ScriptMethod -Name GetOwner -Value { param(`$t) [pscustomobject]@{ Value = '$Owner' } }; `$o | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value { param(`$a, `$b, `$c) `$this.R }; `$o }" }
+Test-Case 'remote script (1.7.0 fix): the state file carries TimeText, as the wrapper prints its time, and Locked, true only for a folder locked to Administrators and SYSTEM, neither it nor the file a link' {
+    $pf = Join-Path $fxBase 'pf'
+    $pd = Join-Path $runDir 'programdata-lock'; $null = New-Item -ItemType Directory -Force -Path (Join-Path $pd 'AccessConnectorUpgradeState')
+    $time = '2026-12-13T09:15:30.1234567+01:00'
+    Set-Content -LiteralPath (Join-Path $pd 'AccessConnectorUpgradeState/last-change.json') -Value (ConvertTo-Json -Depth 4 -InputObject ([ordered]@{ Word = 'restart-needed'; Time = $time; Route = 'uninstallreinstall'; RemovedVersion = '23.09.0.0'; RemovedGeneration = 'earlier'
+        ProductFolder = 'C:\Program Files\Workspace ONE Access'; JavaLeft = @(); UninstallExit = 3010; RestartReason = 'exit3010'; InstallExit = $null; ToolVersion = '1.7.0' }))
+    $j = Invoke-FixtureRemote -ProgramFiles $pf -ProgramData $pd
+    Want-Eq (@($j.Marker.PSObject.Properties.Name) -join ',') 'Word,Time,Route,RemovedVersion,RemovedGeneration,RestartReason,UninstallExit,JavaLeft,TimeText,Locked' 'the state file fields that leave'
+    Want ($j.Marker.TimeText -is [string]) "TimeText is not a text here: $($j.Marker.TimeText.GetType().Name)"
+    Want-Eq $j.Marker.TimeText ([datetime]$time).ToString('yyyy-MM-dd HH:mm:ss') 'TimeText (the wrapper''s Format-MarkerTime, in this machine''s clock)'
+    Want ($j.Marker.Locked -eq $false) "no ACL read: Locked is '$($j.Marker.Locked)'"
+    Want ((Invoke-FixtureRemote -ProgramFiles $pf -ProgramData $pd -Extra (New-AclStandIn)).Marker.Locked -eq $true) 'owner Administrators, inheritance off, Allow for Administrators and SYSTEM only: not Locked'
+    Want ((Invoke-FixtureRemote -ProgramFiles $pf -ProgramData $pd -Extra (New-AclStandIn -Owner 'S-1-5-18' -Rules @('S-1-5-18:Allow'))).Marker.Locked -eq $true) 'owner SYSTEM, Allow for SYSTEM only: not Locked'
+    foreach ($c in @(
+        @{ What = 'owner another account'; Acl = (New-AclStandIn -Owner 'S-1-5-21-1111111111-2222222222-3333333333-1001') },
+        @{ What = 'inheritance on'; Acl = (New-AclStandIn -Protected $false) },
+        @{ What = 'an Allow entry for Users'; Acl = (New-AclStandIn -Rules @('S-1-5-32-544:Allow', 'S-1-5-18:Allow', 'S-1-5-32-545:Allow')) },
+        @{ What = 'a Deny entry for SYSTEM'; Acl = (New-AclStandIn -Rules @('S-1-5-32-544:Allow', 'S-1-5-18:Deny')) })) {
+        $m = (Invoke-FixtureRemote -ProgramFiles $pf -ProgramData $pd -Extra $c.Acl).Marker
+        Want ($m.Locked -eq $false -and $m.Word -eq 'restart-needed') "$($c.What): Locked '$($m.Locked)', or the file not read"
+    }
+    # a link, the folder or the file (where this machine lets a link be made): never followed, so the
+    # file is not read; the state file is still reported, not locked, its fields empty
+    $pdL = Join-Path $runDir 'programdata-link'; $null = New-Item -ItemType Directory -Force -Path $pdL
+    $pdF = Join-Path $runDir 'programdata-filelink'; $null = New-Item -ItemType Directory -Force -Path (Join-Path $pdF 'AccessConnectorUpgradeState')
+    $linked = $true
+    try {
+        $null = New-Item -ItemType SymbolicLink -Path (Join-Path $pdL 'AccessConnectorUpgradeState') -Target (Join-Path $pd 'AccessConnectorUpgradeState') -ErrorAction Stop
+        $null = New-Item -ItemType SymbolicLink -Path (Join-Path $pdF 'AccessConnectorUpgradeState/last-change.json') -Target (Join-Path $pd 'AccessConnectorUpgradeState/last-change.json') -ErrorAction Stop
+    } catch { $linked = $false }
+    if ($linked) {
+        foreach ($c in @(@{ What = 'the folder a link'; Pd = $pdL }, @{ What = 'the file a link'; Pd = $pdF })) {
+            $m = (Invoke-FixtureRemote -ProgramFiles $pf -ProgramData $c.Pd -Extra (New-AclStandIn)).Marker
+            Want ($null -ne $m -and $m.Locked -eq $false -and $null -eq $m.Word -and $null -eq $m.Time -and $m.TimeText -eq '') "$($c.What): Locked '$($m.Locked)', Word '$($m.Word)' (read through the link?)"
+            Want-Eq (@($m.PSObject.Properties.Name) -join ',') 'Word,Time,Route,RemovedVersion,RemovedGeneration,RestartReason,UninstallExit,JavaLeft,TimeText,Locked' "$($c.What): the fields"
+        }
+        Remove-Item -LiteralPath (Join-Path $pdL 'AccessConnectorUpgradeState'), (Join-Path $pdF 'AccessConnectorUpgradeState/last-change.json') -Force -ErrorAction SilentlyContinue
+    }
+    # a time that is not one: no TimeText (ROUTE then prints the text as it is)
+    Set-Content -LiteralPath (Join-Path $pd 'AccessConnectorUpgradeState/last-change.json') -Value '{"Word":"ok","Time":"not a time"}'
+    $m = (Invoke-FixtureRemote -ProgramFiles $pf -ProgramData $pd).Marker
+    Want-Eq "$($m.TimeText)|$($m.Time)" '|not a time' 'a time that is not one'
+}
+Test-Case 'remote script (1.7.0 fix): a Java entry whose location has a "." or ".." part is outside the connector''s folder (as the wrapper''s Test-InsideFolder)' {
+    $j = Invoke-FixtureRemote -ProgramFiles (Join-Path $fxBase 'pf') -Entries @(
+        (& $fxE 'Workspace ONE Access Connector' '22.09.1.25' -Publisher 'VMware, Inc.' -Location 'C:\Program Files\'),
+        (& $fxE 'OpenJDK 11' '11.0.2' '{CCCCCCCC-2222-3333-4444-555555555555}' 'BellSoft' ($svcRoot + '\OpenJDK')),
+        (& $fxE 'Java 8 Update 361' '8.0.3610' '{DDDDDDDD-2222-3333-4444-555555555555}' 'Oracle' ($svcRoot + '\..\Java\jre1.8.0_361\')),
+        (& $fxE 'OpenJDK 17' '17.0.1' '{EEEEEEEE-2222-3333-4444-555555555555}' 'BellSoft' ($svcRoot + '\.\OpenJDK17\')),
+        (& $fxE 'OpenJDK 21' '21.0.1' '{FFFFFFFF-2222-3333-4444-555555555555}' 'BellSoft' ($svcRoot + '\..'))) -Services @(
+        (& $fxS 'DirectorySyncService' $svcRoot))
+    Want-Eq $j.InstallRoot $svcRoot 'the root from a service''s folder'
+    Want-Eq (@($j.JavaEntries | ForEach-Object { "$($_.Name)=$($_.Inside)" }) -join ',') 'OpenJDK 11=True,Java 8 Update 361=False,OpenJDK 17=False,OpenJDK 21=False' 'Inside: a path with a . or .. part is outside'
+}
+Test-Case 'remote script (1.7.0 fix): WindowsBuild from the registry''s CurrentBuildNumber first, then Win32_OperatingSystem.BuildNumber, then [Environment]::OSVersion' {
+    $pf = Join-Path $fxBase 'pf'
+    $cim = { param([string]$Build) "function Get-CimInstance { param(`$ClassName, `$Filter) if (`$ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ LastBootUpTime = [datetime]'2026-12-13T08:00:00'; BuildNumber = '$Build' } }; @() }" }
+    $key = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    Want-Eq (Invoke-FixtureRemote -ProgramFiles $pf -Reg @{ $key = @{ CurrentBuildNumber = '17763' } } -Extra (& $cim '20348')).WindowsBuild 17763 'the registry value wins'
+    Want-Eq (Invoke-FixtureRemote -ProgramFiles $pf -Extra (& $cim '20348')).WindowsBuild 20348 'no registry value: CIM'
+    Want-Eq (Invoke-FixtureRemote -ProgramFiles $pf -Reg @{ $key = @{ CurrentBuildNumber = 'n/a' } } -Extra (& $cim '20348')).WindowsBuild 20348 'a registry value that is no number: CIM'
+    Want-Eq (Invoke-FixtureRemote -ProgramFiles $pf -Extra (& $cim '')).WindowsBuild ([int][Environment]::OSVersion.Version.Build) 'neither: [Environment]::OSVersion'
 }
 
 # ================================================================ findings to rows
@@ -482,6 +654,34 @@ Test-Case 'rows come out one by one: one row collected with @() is one dictionar
     Want ($one.Count -eq 1 -and $one[0] -is [System.Collections.IDictionary]) "one result gave $($one.Count) item(s) of type $($one[0].GetType().Name)"
     $many = @(ConvertTo-DiscoveredRows -Results @((New-Result 'a.example.local' (New-Data)), (New-Result 'b.example.local' $null)) -StagingRoot $stage)
     foreach ($r in $many) { Want-Eq (@($r.Keys) -join ',') ($specColumns -join ',') "columns of $($r['Host'])"; foreach ($c in $specColumns) { Want ($r[$c] -is [string]) "$($r['Host']) $c is not a string" } }
+}
+
+# 1.7.0 (section 7 case 76): the draft row of a connector of the earlier generation, and the notes
+# for a server with no connector product (the legacy family, an unknown connector-like product,
+# services left without a product). The current generation's rows are as in 1.6.0 (the cases above).
+function New-Data170 { param([string]$Version = '22.09.1.25', [string]$Generation = 'earlier', [string]$Install = 'D:\Apps\Workspace ONE Access\', [object[]]$Legacy = @(), [object[]]$Unknown = @(), [object[]]$Svc = @('DirectorySyncService', 'UserAuthService'), [object[]]$Other = @())
+    $prod = $(if ($Generation -eq 'earlier') { 'Workspace ONE Access Connector' } elseif ($Generation) { 'Access Connector' } else { '' })
+    $d = [ordered]@{ Computer = 'CONNECTOR1'; Fqdn = 'connector1.example.local'; InstalledVersion = $(if ($prod) { $Version } else { $null }); InstallLocation = 'D:\Apps\'; InstallRoot = 'D:\Apps\Workspace ONE Access'
+        Services = @(foreach ($k in $Svc) { [ordered]@{ Key = $k; Name = $k; Status = 'Running'; StartName = $LS; Generation = 'earlier' } }); Registry = [ordered]@{}; Properties = [ordered]@{ INSTALL_DIR = $Install; TENANT_URL = 'https://tenant1.us1.example.com'; FIPS_ENABLED = 'false' }
+        JavaFlag = $false; Cert = $null; Errors = @(); Generation = $Generation; ProductName = $prod; ProductCode = ''; KeyIsProductCode = $false; Products = @(); Legacy = @($Legacy); Unknown = @($Unknown); OtherServices = @($Other); JavaEntries = @() }
+    ConvertTo-Json -InputObject $d -Depth 6 -Compress | ConvertFrom-Json }
+Test-Case 'earlier generation (case 76): installed <version> (<product>), services by key, InstallDir without its generation''s folder' {
+    $row = Get-Row @(ConvertTo-DiscoveredRows -Results @(New-Result 'connector1.example.local' (New-Data170)) -StagingRoot $stage) 'connector1.example.local'
+    Want-Eq $row['Services'] 'DirectorySyncService,UserAuthService' 'Services'
+    Want-Eq $row['InstallDir'] 'D:\Apps' 'InstallDir (a trailing \Workspace ONE Access taken off)'
+    Want ($row['Notes'] -like 'installed 22.09.1.25 (Workspace ONE Access Connector); tenant tenant1.us1.example.com*') "Notes: $($row['Notes'])"
+    $row = Get-Row @(ConvertTo-DiscoveredRows -Results @(New-Result 'connector1.example.local' (New-Data170 -Version '26.10.0.0' -Generation 'current' -Install 'D:\Apps\Access Connector\')) -StagingRoot $stage) 'connector1.example.local'
+    Want ($row['Notes'] -like 'installed 26.10.0.0; tenant*' -and $row['InstallDir'] -eq 'D:\Apps') "the current generation as before: $($row['Notes']) / $($row['InstallDir'])"
+}
+Test-Case 'no connector product (case 76): the legacy family, an unknown connector-like product and services left without a product are named in the notes' {
+    $row = Get-Row @(ConvertTo-DiscoveredRows -Results @(New-Result 'connector1.example.local' (New-Data170 -Generation '' -Svc @() -Legacy @([ordered]@{ Name = 'VMware Identity Manager Connector'; Version = '19.03.0.1' }))) -StagingRoot $stage) 'connector1.example.local'
+    Want ($row['Notes'] -like 'VMware Identity Manager Connector 19.03.0.1 found: another product, not a connector this tool upgrades*' -and $row['Notes'] -notmatch 'no Access Connector found') "legacy: $($row['Notes'])"
+    $row = Get-Row @(ConvertTo-DiscoveredRows -Results @(New-Result 'connector1.example.local' (New-Data170 -Generation '' -Svc @() -Unknown @([ordered]@{ Name = 'Omnissa Foo Connector'; Version = '1.0'; Publisher = 'Omnissa, LLC' }))) -StagingRoot $stage) 'connector1.example.local'
+    Want ($row['Notes'] -like 'a connector-like product this tool does not know is installed: Omnissa Foo Connector 1.0*' -and $row['Notes'] -notmatch 'no Access Connector found') "unknown: $($row['Notes'])"
+    $row = Get-Row @(ConvertTo-DiscoveredRows -Results @(New-Result 'connector1.example.local' (New-Data170 -Generation '' -Svc @('DirectorySyncService') -Other @([ordered]@{ Name = 'Some Helper'; Status = 'Running'; Folder = 'C:\Program Files\Workspace ONE Access' }))) -StagingRoot $stage) 'connector1.example.local'
+    Want ($row['Notes'] -like 'connector services are registered but no connector product: DirectorySyncService, Some Helper*') "remnants: $($row['Notes'])"
+    $row = Get-Row @(ConvertTo-DiscoveredRows -Results @(New-Result 'connector1.example.local' (New-Data170 -Generation '' -Svc @())) -StagingRoot $stage) 'connector1.example.local'
+    Want ($row['Notes'] -like 'no Access Connector found*') "nothing at all: $($row['Notes'])"
 }
 
 # ================================================================ transport: Invoke-ConnectorDiscovery against a fake ssh

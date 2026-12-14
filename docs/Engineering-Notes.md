@@ -69,7 +69,53 @@ The values were restored from a copy taken beforehand, and the connector was the
 
 ### The installer may ask for a reboot
 
-The helper passes `REBOOT=ReallySuppress` so a silent install never restarts the server by itself. Exit codes 3010 and 1641 are reported as "restart required".
+The helper passes `REBOOT=ReallySuppress` so a silent install never restarts the server by itself. Exit codes 3010 and 1641 are reported as "restart required". Since 1.7.0, an uninstall of `-ForceUninstallAndReinstall` that ends 3010 or 1641 stops the run before the install (How It Works, the restart rule; built, not proven).
+
+## Older connectors
+
+Learned on 2026-12-12 and 2026-12-13, while 1.7.0 was designed and built. Each note says how it is known. Nothing of 1.7.0 has run on a connector.
+
+### Two generations of one connector, and another product
+
+**Read from the installer packages** of 22.09.1.0, 23.09.0.0, 24.07.0.0, 24.12.0.0, 24.12.1.0, 26.05 and 26.10 (their MSI tables, service definition files and Java archive listings), without running them. **Seen on a lab server** for 24.07 (2026-12-10; Validation Record) and 26.10.
+
+| | Earlier generation | Current generation |
+|---|---|---|
+| Releases, from the packages | 22.09.1.0, 23.09.0.0, 24.07.0.0 | 24.12.0.0, 24.12.1.0, 26.05, 26.10 |
+| Product name registered | `Workspace ONE Access Connector` | `Access Connector` |
+| Services | `DirectorySyncService`, `UserAuthService`, `KerberosAuthService`, `VirtualAppService` | `AccessDirectorySyncService`, `AccessUserAuthService`, `AccessKerberosAuthService`, `AccessVirtualAppService` |
+| Product folder under the install folder | `Workspace ONE Access` | `Access Connector` |
+| Registry key | `HKLM\SOFTWARE\VMware\Workspace ONE Access` | `HKLM\SOFTWARE\Omnissa\Access Connector` |
+
+- The sub-folders of the four services (`Directory Sync Service` and the rest) and the keytab's place under the product folder are the same in both.
+- One upgrade code covers both generations, and every release has a product code of its own, so every upgrade is a major upgrade: Windows Installer removes the old product first, then installs the new one. An upgrade that fails can therefore leave no connector installed.
+- A release can register a longer version than its name: 22.09.1.0 registers 22.09.1.25, 23.09.0.0 registers 23.09.0.0.111. So the path data is matched by the first three numbers.
+- 19.03.0.1 registers `VMware Identity Manager Connector`, with another upgrade code: another product, which no connector installer upgrades.
+- No package of 21.08, 22.05 or 22.09.0.0 was read. The 24.07.0.0 package names 21.08.0.0 as the lowest version of this upgrade code it upgrades, the only package evidence that 21.08 belongs to the family. Which names those releases register is not proven from a package; `upgrade-paths.psd1` lists them under `Unproven`.
+
+Up to 1.6.0 the helper, Verify and Discover knew only `Access Connector` and its four services. Seen on 2026-12-10: an install of 24.07 that worked was reported `Unhealthy` (`only 0 of 3 services running`), and the upgrade from it said `Before: version ,`. The wrapper found such a connector, with a loose name pattern that would also have taken a `VMware Identity Manager Connector` for one.
+
+**What the tool does** (1.7.0; built, not proven): the wrapper, the helper and the read of Discover carry the same table of the two generations and match products by their exact names; the generation found decides the services, the folder, the keytab and the service files. A legacy product, a connector-like product of another name, or connector services left without a product are refused, with nothing touched, where no connector product is found (How It Works, the version gate).
+
+### The installers do not enforce the supported upgrade paths
+
+**Read from the installer packages** (their Upgrade tables). Six of the seven accept any lower version of the family; only 24.07.0.0 states a floor, 21.08.0.0. From 23.09.0.0 on, the installer's script carries a message about a floor of 21.08.0.0 (its strings only; the test itself was not decompiled). The vendor's documentation, as an upgrade guide of December 2026 reports it, lists for each release the versions it upgrades from, and says to upgrade first to a supported starting version from any other. Nothing in a package shows whether the installer refuses a jump outside those lists, such as 22.09.1.0 to 26.10, or whether such a jump works: not proven either way. Up to 1.6.0 the tool ran it as an ordinary upgrade.
+
+**What the tool does** (1.7.0; built, not proven): the lists are data, in `FleetDeploy/upgrade-paths.psd1`, taken from that guide with the source and date of each entry; the tool's code holds no connector version. That file is the only guard: the wrapper refuses an older connector with no listed direct upgrade to the installer, and the run names the two ways on, step by step or uninstall and install fresh (How It Works).
+
+### Java is a folder inside the connector, and JAVA_HOME outlives it
+
+**Read from the installer packages** of 22.09.1.0 to 26.10: Java (BellSoft OpenJDK) is an archive unpacked into `<product folder>\OpenJDK`. It registers no program, and the package's uninstall removes the whole product folder. Every package sets `JAVA_HOME` for the machine and for the user who runs the installer, and adds `<product folder>\OpenJDK/bin` to the machine `Path`; none removes any of the three on uninstall. Every service starts Java as `%JAVA_HOME%\bin\java.exe`.
+
+**Seen** read-only on two 26.10 lab servers: one program entry, no separate Java entry, the machine `JAVA_HOME` set to the connector's OpenJDK folder. **Seen** read-only on two lab servers from which the connector had been removed (2026-12-13; how it was removed was not recorded): the machine `JAVA_HOME` and `Path` entries still named the removed folders, and accounts that had run installs, a service account among them, kept a `JAVA_HOME` of their own that named them too. The upgrade guide reports, as a known issue, that a service account's own `JAVA_HOME` naming an old folder stops Access Virtual App Service and that a fresh install does not fix it; not seen with this tool. The owner reports that much earlier versions could have Java as a separate OpenJDK or JRE install; no package shows it, apart from 19.03.0.1, whose Oracle JRE is an installer of its own.
+
+**What the tool does** (1.7.0; built, not proven): it never changes `JAVA_HOME`. Before an uninstall or an upgrade, and after an install where a service does not start, it reads the machine's value and the own value of each account a connector service runs as (where its profile is loaded), and warns, with the commands to check and fix it, where one would stop a service. `-RemoveJava` uninstalls only a Java program entry installed inside the connector's own folder, by its product code; from 22.09.1.0 on, by the packages, it is expected to find none.
+
+### The hotfix changes four service files, for the current generation only
+
+**Read** in full (the script and README in the hotfix folder that `JavaPatchDir` names; the folder and the zip named for its ticket hold the same files, by SHA-256): in each of the four service definition files it inserts the line `<argument>-XX:-UseBASE64Intrinsics</argument>` after `<argument>-XX:+UseParallelGC</argument>`, keeps a one-time backup beside the file, then stops and starts that service. It hard-wires the current generation's four service names, checks no version or product, and changes no certificate, trust store, registry value or `JAVA_HOME`. The service files inside 26.05 and 26.10 do not carry the argument, so every install of those versions needs the hotfix again. Given an earlier-generation folder it would change the files and then fail to restart services whose names it does not know (from its order and names; not run).
+
+**What the tool does** (1.7.0; built, not proven): the versions the hotfix is for are data (`Patch.AppliesTo`); it is applied only to a connector of the current generation that ends the run on one of them, and never on the earlier generation (How It Works, the hotfix rule).
 
 ## Kerberos keytab
 
@@ -244,7 +290,10 @@ Learned on 2026-12-12, while `Install-OpenSSHServer.ps1` 1.0.5 and the launcher 
 
 ## PowerShell pitfalls met while writing the tool
 
-- Variable names are not case-sensitive: `$l` and `$L` are the same variable.
+- Variable names are not case-sensitive: `$l` and `$L` are the same variable. Met again while 1.7.0 was built, in the reference code of its version functions (2026-12-13): with `param([string]$A, [string]$B)`, the line `$a = ConvertTo-VersionParts $A` assigns to the parameter `$A`, and its `[string]` type turns the array of numbers back into one text (`24 12 0 0`), whose `Count` is 1 and whose `[0]` is its first character. So only the first character of each version was compared: `Test-VersionCovers '24.12.0.0' '24.12.1.0'` said true. Reproduced in pwsh 7.6.9 (a `[string]` parameter assigned `1,2` holds the text `1 2`); the locals were renamed in all three scripts.
+- **`@()` around a `List[object]` made with `New-Object` throws `Argument types do not match`**, empty or not, in pwsh 7.6.9 on macOS too (2026-12-13), not only under Windows PowerShell 5.1 (below, under Setting up OpenSSH Server and PowerShell 7). A `List[object]` made with `[System.Collections.Generic.List[object]]::new()`, or a `List[string]` made with `New-Object`, does not. It stopped every run of the 1.7.0 wrapper in the offline tests until the list was returned as `@($list.ToArray())`.
+- **`[Environment]::OSVersion` depends on the program it runs in.** On .NET Framework it reports the Windows version that Windows gives that program, and Microsoft's documentation of the version functions says that a program not manifested for Windows 8.1 or later is told Windows 8 (6.2, build 9200). Over WinRM the wrapper and the read of Discover run inside `wsmprovhost.exe`, whose manifest was not checked. Raised by the review of 1.7.0; not seen on a connector. Since 1.7.0 the Windows build that the path data's `Requires` is checked against is read from the registry (`CurrentBuildNumber` under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`), then from `Win32_OperatingSystem`, and only then from .NET.
+- **`ConvertFrom-Json` turns an ISO date text into a date in PowerShell 7, not in Windows PowerShell 5.1.** In pwsh 7.6.9 (2026-12-13) a text such as `2026-12-13T10:15:30.1234567+01:00` comes back as a `DateTime` of kind Local, in the admin machine's time zone. Windows PowerShell 5.1's `ConvertFrom-Json` converts only the `\/Date(...)\/` form and leaves an ISO text as text (from the behaviour of the serializer it uses; not run here). The wrapper's state file holds its time as ISO text with the connector's offset and prints it in the connector's own clock, so the same time read on the admin machine would print differently when the zones differ. Since 1.7.0 the read of Discover also sends that time as text made on the connector (`TimeText`), which ROUTE prints, and ROUTE's forecast of the restart refusal compares instants (`DateTimeOffset`).
 - `h` is an alias (`Get-History`); a function with that name is shadowed.
 - `$args` is automatic; do not use it as a parameter name.
 - `Select-Object -Unique` cannot compare hashtables.
@@ -258,5 +307,5 @@ In the test environment two unrelated domains each had their own copy of the sta
 ## Dry runs and tests
 
 - A dry run really copies files and really runs the pre-flight checks on the connector. It is the right way to prove passwords before a change window. Until 1.4.1 it did not, on a connector already on the installer's version: the wrapper's same-version skip came before its checks, so `DryRunPassed` there proved nothing about the passwords. Since 1.4.1 the checks run first and the skip is reported as a note.
-- `-Mode Verify` copies the helper script to the connector. It is not purely read-only, so do not run it against a connector while another run is using the helper there. `-Mode Discover` copies nothing: its read script goes over SSH on standard input and nothing is written on the connector.
+- `-Mode Verify` copies the helper script to the connector. It is not purely read-only, so do not run it against a connector while another run is using the helper there. `-Mode Discover` copies nothing: its read script goes over SSH on standard input and nothing is written on the connector. Since 1.7.0 the same read runs before `YES` in every SSH upgrade or dry run with the path data file, and over WinRM with `-ForceUninstallAndReinstall` (built, not proven).
 - For exercising the scheduled-task plumbing without a domain account, setting the environment variable `AC_UPGRADE_RUNAS_SYSTEM` makes a **dry run** use the SYSTEM account for the task. It is a test aid and is refused for real runs.

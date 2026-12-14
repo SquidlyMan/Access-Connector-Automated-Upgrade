@@ -1,0 +1,98 @@
+@{
+    # Supported upgrade paths of the Omnissa Access Connector, for
+    # Invoke-AccessConnectorUpgrade.ps1. Data only: the tool carries no
+    # connector version in its code. Read on the admin machine only; what a
+    # connector needs travels in job.json.
+    #
+    # Edit this file when the vendor publishes a release, and write in Source
+    # who confirmed the change and in Read when. Nobody on this project has
+    # opened the vendor pages named below; each Source says what it was
+    # taken from.
+    #
+    # Versions are compared by their first three numbers: a two-number version
+    # (26.10) covers every release that starts with those two numbers.
+    FormatVersion = 1
+
+    # Paths: Version is what an installer installs; From lists the installed
+    # versions that installer upgrades in place. Product is the product name
+    # that installer registers (read from the installer packages, 2026-12-12
+    # and 2026-12-13). Requires: what that installer demands of the server.
+    # Notes: printed for a run that installs that version.
+    Paths = @(
+        @{
+            Version = '24.07'
+            From    = @('22.05', '22.09.0.0', '22.09.1.0', '23.09.0.0')
+            Product = 'Workspace ONE Access Connector'
+            Source  = 'Upgrading Omnissa Access Connector 24.07, as reported in the upgrade guide of December 2026, p.2'
+            Read    = '2026-12-04'
+        }
+        @{
+            Version = '24.12.0.0'
+            From    = @('23.09.0.0', '24.07.0.0')
+            Product = 'Access Connector'
+            Source  = 'Upgrading Omnissa Access Connector 24.12, as reported in the upgrade guide of December 2026, p.2'
+            Read    = '2026-12-04'
+        }
+        @{
+            Version = '24.12.1.0'
+            From    = @('23.09.0.0', '24.07.0.0', '24.12.0.0')
+            Product = 'Access Connector'
+            Source  = 'Upgrading Omnissa Access Connector 24.12, as reported in the upgrade guide of December 2026, p.2'
+            Read    = '2026-12-04'
+        }
+        @{
+            Version = '26.05'
+            From    = @('24.12.0.0', '24.12.1.0')
+            Product = 'Access Connector'
+            Source  = 'Omnissa Access Connector 26.05 Release Notes, as reported in the upgrade guide of December 2026, p.2'
+            Read    = '2026-12-04'
+        }
+        @{
+            Version  = '26.10'
+            From     = @('24.12.0.0', '24.12.1.0', '26.05')
+            Product  = 'Access Connector'
+            Source   = 'Upgrading Omnissa Access Connector 26.10, as reported in the upgrade guide of December 2026, p.2'
+            Read     = '2026-12-04'
+            Requires = @{
+                WindowsBuilds = @(14393, 17763, 20348, 26100)
+                Source        = 'launch condition of the 26.10 installer package; upgrade guide of December 2026, p.4 (Windows Server 2016, 2019, 2022, 2025)'
+                Read          = '2026-12-13'
+            }
+            Notes    = @('Record changed Java memory values of the services first and set them again afterwards (upgrade guide of December 2026, p.4).')
+        }
+    )
+
+    # Patch: the versions the hotfix in the fleet file's JavaPatchDir is for.
+    # It is applied only to a connector that ends a run on one of them.
+    Patch = @{
+        AppliesTo = @('26.05', '26.10')
+        Source    = 'upgrade guide of December 2026, p.8 (the advisory as its author read it on 2026-12-04); owner 2026-12-13; file name of the hotfix zip'
+        Read      = '2026-12-13'
+    }
+
+    # OnPremises: the last connector version an on-premises Access release
+    # supports. A run or a path above it gets a warning, never a stop.
+    OnPremises = @{
+        LastVersion = '26.05'
+        Access      = 'Omnissa Access on premises 24.12.x'
+        Source      = 'upgrade guide of December 2026, p.3, p.7, p.10 (it names no vendor page for this); owner 2026-12-13'
+        Read        = '2026-12-13'
+    }
+
+    # Unproven: starting versions no installer of which was read. They are
+    # handled by the same rules and marked "not proven from this version".
+    Unproven = @{
+        Versions = @('21.08', '22.05', '22.09.0.0')
+        Source   = 'no installer of these versions was read; 22.09.0.0 is handled like 22.09.1.0, and 21.08 has no step path (owner 2026-12-13)'
+        Read     = '2026-12-13'
+    }
+
+    # ReinstallFrom: the starting versions the upgrade procedure names for the
+    # uninstall-and-reinstall route (-ForceUninstallAndReinstall). Any other
+    # starting version is allowed and marked "not proven".
+    ReinstallFrom = @{
+        Versions = @('22.05', '22.09', '23.09', '24.12')
+        Source   = 'upgrade guide of December 2026, p.8 (field practice)'
+        Read     = '2026-12-13'
+    }
+}

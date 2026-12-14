@@ -19,6 +19,8 @@ param(
     [string[]]$Connector,
     [switch]$DryRun,
     [switch]$ForceReinstall,
+    [switch]$ForceUninstallAndReinstall,
+    [switch]$RemoveJava,
     [switch]$Reapply,
     [switch]$SkipJavaPatch,
     [switch]$SkipDomainCheck,
@@ -45,7 +47,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.6.0'
+$script:Version  = '1.7.0'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -71,6 +73,17 @@ $script:Supplied = [System.Collections.Generic.HashSet[string]]::new([string[]]$
 $script:AllowPasswordsKept = $AllowPasswordsInEventLog.IsPresent -and ($Mode -in @('SSH','WinRM','Stage','RepairKeytab','RepairCertificate')) -and -not $script:Supplied.Contains('ImportFleet')
 # Screen spacing: what the last relayed line was, so blank lines go in once and only where wanted.
 $script:Rm = @{ Prev = ''; Blank = $false; InBlock = $false; AtGap = $false }
+# Older connectors (1.7.0). PathData: upgrade-paths.psd1 as Read-UpgradePaths returns it ($null when
+# there is none). Steps: the fleet file's StepInstallers, checked (SSH and WinRM only). RouteOf:
+# host (lower case) -> its route (Get-ConnectorRoute). PreStop: host (lower case) -> why it is not
+# contacted (-ForceUninstallAndReinstall and a read that failed). PathsAudit and RoutePlan: what the
+# audit line adds (Write-AuditEntry).
+$script:PathData = $null
+$script:Steps = @()
+$script:RouteOf = @{}
+$script:PreStop = @{}
+$script:PathsAudit = $null
+$script:RoutePlan = $null
 
 # ---------------------------------------------------------------- UI helpers
 function Initialize-UiStyle {
@@ -261,7 +274,7 @@ function Show-Help {
     Reset-UiSpacing
     Show-Disclaimer
     Write-UiSection 'SYNOPSIS'
-    Write-UiText 'Upgrades Omnissa Access Connectors one at a time per tenant, to the version of the installer named in the fleet file, and stops if a connector is not healthy afterwards. When the fleet file names a patch folder (JavaPatchDir) it also applies the Java4Shell patch (HW-283446) after the install.'
+    Write-UiText 'Upgrades Omnissa Access Connectors one at a time per tenant, to the version of the installer named in the fleet file, and stops if a connector is not healthy afterwards. When the fleet file names a patch folder (JavaPatchDir) it also applies the hotfix in it (the Java4Shell patch, HW-283446) after the install: on the versions upgrade-paths.psd1 lists it for, or after every install of the current generation when that file is missing.'
     Write-UiText 'On connectors with the Kerberos Auth service and a PFX, an upgrade ends by putting the PFX certificate back on that service and checking that it is the one served: the vendor installer does not carry it through an upgrade and makes a certificate of its own. (Proven inside one real upgrade; -Mode RepairCertificate uses the same routine.)'
     Write-UiSection 'DESCRIPTION'
     Write-UiText 'Reads a fleet file (.psd1) listing tenants and their connectors. For each connector it copies the installer, the tenant config file, the trust certificates, the Kerberos PFX and the patch to local disk on the connector, then runs Invoke-ConnectorUpgradeLocal.ps1 there. That helper runs Install-AccessConnector.ps1, the vendor patch script and a health check.'
@@ -269,6 +282,12 @@ function Show-Help {
     Write-UiText 'Before anything is asked, an upgrade or dry run over SSH and the two repair modes check the SSH sign-in on every selected connector. When one fails, the run stops there with exit code 1: each failing connector is named with SSH''s own reason and, when that reason suggests one, a hint; nothing is changed and no password is asked.'
     Write-UiSection 'INSTALLER SETTINGS FROM THE FLEET FILE'
     Write-UiText 'Besides the services, certificates, service account and syslog target, a fleet entry can set the install folder (InstallDir), FIPS mode (EnableFips), the four service ports (DirectorySyncPort, UserAuthPort, KerberosAuthPort, VirtualAppPort) and an outbound proxy (ProxyHost, ProxyPort, ProxyUser, NonProxyHosts). They are checked before any connector is contacted and shown in the plan. When ProxyUser is set, the proxy password is asked at run time with the others. A misspelt setting is named in a note.'
+    Write-UiSection 'OLDER CONNECTORS AND UPGRADE PATHS'
+    Write-UiText 'The supported upgrade paths are data, in upgrade-paths.psd1 beside this script: which installed versions each installer upgrades in place, which versions the hotfix in JavaPatchDir is for, and the last connector version an on-premises Access release supports. Edit it when the vendor publishes a release. Without it, paths are not checked and the hotfix is applied after every install of the current generation (never on the earlier generation), as in earlier releases; -ForceUninstallAndReinstall and StepInstallers then stop the run.'
+    Write-UiText 'With the path data file, before YES, over SSH, and over WinRM with -ForceUninstallAndReinstall, the tool reads what is installed on each connector (read-only) and prints ROUTE: the version installed, the path to the group''s installer, how far this run gets and the ways on. A connector whose version has no listed direct upgrade to the group''s installer is refused, untouched, unless an in-between step can be taken.'
+    Write-UiText 'Step by step: name the installers of the in-between versions under StepInstallers at the top of the fleet file. Each run takes one listed step per connector and ends with RUN AGAIN; run the same command again until the group''s installer is installed. An in-between step is not taken with -Parallel or -Mode Stage.'
+    Write-UiText 'The tool does no Access console work, never restarts a server and never changes JAVA_HOME. It prints what the upgrade procedure recommends, and warns when a service account''s own JAVA_HOME would stop a service.'
+    Write-UiText 'A run or a path above the on-premises limit in upgrade-paths.psd1 gets a warning: for on-premises Access, stop at that version. It never stops a run.'
     Write-UiSection 'BUILDING THE FLEET FILE FROM A SPREADSHEET'
     Write-UiText 'Instead of editing the fleet file by hand, fill in a copy of a template (fleet.example.xlsx or fleet.example.csv beside this script, saved under a name of your own: one row per connector, the Group column names the fleet entry) and convert it with -ImportFleet. It accepts .xlsx (first sheet) and .csv, .txt or .tsv saved by Excel in any regional setting. Every value is checked before anything is written; with -DryRun nothing is written. An existing fleet file is kept as a dated copy, and its top-level settings are carried over. Passwords never go in the spreadsheet: a column that looks like one is refused.'
     Write-UiText 'For connectors that are already installed, -Mode Discover reads their settings over SSH (read-only: nothing is copied to or changed on them) and writes a draft spreadsheet to complete and import. Hosts come from -Connector, or from the fleet file.'
@@ -292,6 +311,8 @@ function Show-Help {
     Write-UiParam '-Connector <hosts>' 'Only these connector hosts. A host that is not in the fleet file, or is in a group that -Tenant leaves out, stops the run before any connector is contacted (Discover reads hosts that are not in it).'
     Write-UiParam '-DryRun' 'Stage, then run the installer pre-flight only. Nothing is installed. The pre-flight always runs, also on a connector a real run would skip (already on the installer version); the result then says that a real run would skip it. A dry run goes on to every selected connector after one fails, so that each gets its own result in the summary, unless the account or password itself was refused there: a WinRM sign-in the connector refused, a domain admin account that Windows refused when the run-as task was registered, or the service account the domain refused in the pre-flight (with an Install-AccessConnector.ps1 older than 1.6.0 on the connector, which cannot say whether it was refused, any failed pre-flight that checked the account against the domain counts as that). Then the group''s connectors not yet started are not tried, so that the password is not tried on each (it could lock the account); after a refused WinRM sign-in or task, those of the other groups are not tried either, unless -ContinueOtherTenants. With -Parallel every connector starts at once, so each tries the service account; a refused WinRM sign-in or task still leaves the connectors not yet started alone. Over SSH, and in the repair modes, a connector that fails the SSH sign-in check still stops the run before any connector is tried. A real run stops at the first connector that does not succeed, whatever the reason, and with -Parallel or -ParallelTenants a run-as task that cannot be started, for any reason, stops the connectors not yet started as a refused one does.'
     Write-UiParam '-ForceReinstall' 'Same version: uninstall then fresh install.'
+    Write-UiParam '-ForceUninstallAndReinstall' 'For a connector that is OLDER than the group''s installer: uninstall it, then install the group''s installer fresh, with the settings and the configuration file of the fleet entry. Use it when the installed version has no supported direct upgrade to the installer and you do not want to upgrade in several steps. Nothing else of the old installation is kept. A Kerberos Auth connector needs a Pfx in its fleet entry. The tool never restarts a server: if the uninstall needs a restart, the run stops before the install. Restart the server and run again. One connector of an Access tenant per run (fleet entries that share a configuration file or a tenant URL count as one tenant); not with -Parallel or -ParallelTenants, and not with -Mode Stage. Over WinRM the sign-in is asked before YES, so that each connector is read first. A connector already on the installer''s version is left alone; that is -ForceReinstall. The tool has no rollback: take a snapshot of the server first.'
+    Write-UiParam '-RemoveJava' 'Only with -ForceUninstallAndReinstall. After the connector is uninstalled, also uninstall a Java, JRE or OpenJDK program that is installed inside the connector''s own folder. A Java installed anywhere else is listed and left alone. The run says what it found. When no such program is found, nothing is removed and the connector''s OpenJDK folder is checked after the uninstall. Acts only in the run that uninstalls the connector. If the Java uninstall fails, the run warns and installs anyway.'
     Write-UiParam '-Reapply' 'RepairCertificate only: install the PFX certificate even when the connector already serves it, or when the certificate does not name the connector.'
     Write-UiParam '-SkipJavaPatch' 'Do not run the Java4Shell patch after the upgrade, even when the fleet file names its folder.'
     Write-UiParam '-SkipDomainCheck' 'Kerberos connectors only. Upgrade even when the sign-in used on the connector cannot query Active Directory. The upgrade then leaves an empty keytab, and Kerberos sign-in stays broken until setupKerberos.ps1 is run there by a domain admin.'
@@ -323,6 +344,15 @@ function Show-Help {
     Write-UiCaption '# Pre-flight one tenant over SSH (nothing installed)'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 -DryRun `'
     Write-UiCmd '    -SshKey ~/.ssh/connector_ed25519'
+    Write-Host ''
+    Write-UiCaption '# An old connector: see what would be uninstalled and lost (nothing changed)'
+    Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 `'
+    Write-UiCmd '    -Connector connector1.example.local `'
+    Write-UiCmd '    -ForceUninstallAndReinstall -DryRun'
+    Write-Host ''
+    Write-UiCaption '# An old connector, step by step: name the step installers under'
+    Write-UiCaption '# StepInstallers in the fleet file; each run takes one step (RUN AGAIN)'
+    Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 -DryRun'
     Write-Host ''
     Write-UiCaption '# Upgrade one tenant over SSH, with audit and error logs'
     Write-UiCmd './Invoke-AccessConnectorUpgrade.ps1 -Tenant TENANT1 `'
@@ -377,8 +407,9 @@ function Show-Help {
     Write-UiCmd '    Format-Table Tenant, Connector, Status, Message -Wrap'
     Write-UiSection 'OUTPUT'
     Write-UiText 'A per-connector line on screen, a summary grouped by tenant, a CSV (ConnectorUpgrade_<date>_<time>.csv: Tenant, Connector, Status, From, To, InstallerExit, PatchExit, Message), and each connector''s logs copied to the central log folder named in the fleet file (CentralLogRoot; FleetLogs beside this script when it is not set). Screen output is wrapped to the divider width; the logs keep the original unwrapped lines. Passwords are masked in the CSV as on screen. Exit code 0 when every selected connector succeeded, otherwise 1.'
+    Write-UiText 'A connector that took an in-between step ends Success with RUN AGAIN in its message and its next step after its line in the summary (exit code 0 when nothing else failed). A connector whose uninstall needs a restart ends RestartNeeded.'
     Write-UiText '-ImportFleet writes the fleet file (and keeps a replaced one as <file>.bak-<date>); exit code 0 when it was written, or with -DryRun when the spreadsheet is usable, otherwise 1. -Mode Discover writes the draft spreadsheet; exit code 1 when any host could not be read.'
-    Write-UiText '-Mode Verify: exit code 1 when a connector could not be read or its line is red (a service not running, the Kerberos keytab empty or missing, or, for a group with a Pfx, a certificate that is not a proper one), with an error-log entry for each red connector naming what is red. Yellow lines (nothing installed, a Java process without the patch flag) keep exit code 0.'
+    Write-UiText '-Mode Verify: exit code 1 when a connector could not be read or its line is red (a service not running, the Kerberos keytab empty or missing, or, for a group with a Pfx, a certificate that is not a proper one), with an error-log entry for each red connector naming what is red. Yellow lines keep exit code 0: nothing installed; a Java process without the patch flag, on a version upgrade-paths.psd1 lists the hotfix for (any current-generation version when that file is missing); a service of the other connector generation still registered.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog): one appended key=value line per run saying who ran what and the outcome, under a header line written once when the file is made. It names the accounts used on the connectors (accounts=, for example ssh:administrator,runas:EXAMPLE\admin; names only, never a password). Error log (-ErrorLog): the detail of each failure, appended; for an error the script did not expect, also its line, statement and call stack. Passwords are masked in all output and logs, including the vendor installer logs copied back from each connector, also where the white space inside one was changed (two spaces made one, a tab, a line break and an indent). A password shorter than 4 characters, or of only white space, is masked only in those installer logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.'
     Write-UiText 'In -Mode WinRM, each session that could not be opened also gets one line in the error log, marked [winrm], before the failure''s own entry: the error as PowerShell gave it, as key=value pairs (the connector, the -Authentication value used, the exception type, the transport error code and the HResult as number and 0x hex, WinRM''s own transport message, the error id, inner exceptions, and the error''s message on one line, which holds WinRM''s own text inside PowerShell''s "Connecting to remote server ..." sentence). It is there for a problem report, so that one WinRM failure can be told from another by more than its text. It is written only there, never on screen, and only in a run with -ErrorLog: use that switch in WinRM mode, to have the line when a session fails. The tool does not add the account''s name to the line. It does not remove a name that WinRM''s own text holds either, and the line always names the connector: replace host, domain and account names in it before you send it to anyone.'
@@ -542,6 +573,20 @@ function Write-AuditEntry { param([ValidateSet('SUCCESS','FAILED')][string]$Outc
     # the names of the accounts used on the connectors, never a password
     if ($script:AuditAccounts.Count) { $f['accounts'] = Protect-Text (@($script:AuditAccounts) -join ',') }
     $f['durationSec'] = [math]::Round(((Get-Date) - $script:Started).TotalSeconds, 1)
+    # 1.7.0: once upgrade-paths.psd1 has been looked for (SSH, WinRM, Stage, Verify), the detail ends
+    # with the path data in force (paths=<newest Read>/<first 12 of its SHA-256>, or paths=none) and,
+    # in an SSH or WinRM run with it, each planned connector's route (route=<host>:<kind>,...; unread
+    # where none was worked out)
+    $more = [System.Collections.Generic.List[string]]::new()
+    if ($script:PathsAudit) { $more.Add([string]$script:PathsAudit) }
+    if ($script:RoutePlan) {
+        $kinds = @(foreach ($rx in @($script:RoutePlan)) {
+            $rh = [string]$rx.Host; $rk = 'unread'
+            if ($script:RouteOf -and $script:RouteOf.ContainsKey($rh.ToLowerInvariant())) { $rk = [string]$script:RouteOf[$rh.ToLowerInvariant()].Kind }
+            "${rh}:$rk" })
+        if ($kinds.Count) { $more.Add('route=' + ($kinds -join ',')) }
+    }
+    if ($more.Count) { $Detail = (@(@($Detail) + @($more) | Where-Object { $_ }) -join ' ') }
     # masked before its white space is folded
     if ($Detail) { $f['detail'] = ((Protect-Text $Detail) -replace '\s+', ' ').Trim() }
     $line = ($f.GetEnumerator() | ForEach-Object { $v = [string]$_.Value
@@ -1061,7 +1106,24 @@ function Get-Payload { param($T)
         Get-ChildItem -LiteralPath (Join-Path $root $script:FleetData.JavaPatchDir) -File | ForEach-Object { $p['Java4shellPatch'].Add($_.FullName) }
     }
     return $p }
-function New-JobJson { param($T)
+function New-JobJson { param($T, $Route = $null)
+    # $T: the effective tenant (Get-EffectiveTenant: for an in-between step its Installer is the step's
+    # file); $Route: the connector's route, or $null (Stage, and runs without the path data).
+    $isStep = ($null -ne $Route -and [string]$Route.Kind -eq 'step')
+    # the group's installer version as the messages show it: from the route, else worked out here
+    # from the path data; '' without the path data, which no step and no message then needs (a run
+    # without it writes the 1.7.0 fields at their defaults)
+    $target = ''
+    if ($null -ne $Route) { $target = [string]$Route.Target }
+    elseif ($script:PathData) { $target = Get-TargetDisplay -T $T -Data $script:PathData.Data }
+    # -ForceUninstallAndReinstall (and -RemoveJava with it) only for a connector whose route before YES
+    # is route B and that the run contacts: one ROUTE shows being uninstalled (Kind
+    # uninstallreinstall), or one of route B's refusals, which the connector makes again itself and
+    # only with the switch (without it the wrapper would take route A and could upgrade in place).
+    # Never for any other route, nor for the route B refusals that are not contacted
+    # ($script:PreStop: not read; the installer's version unknown), whatever the connector finds.
+    # Without a route (no read before YES) as the switch says.
+    $furJob = [bool]($ForceUninstallAndReinstall -and $Mode -in 'SSH','WinRM' -and ($null -eq $Route -or ($Route.RouteB -eq $true -and [string]$Route.Refusal -notin 'notread', 'noversion')))
     $job = [ordered]@{
         Installer = (Split-Path $T.Installer -Leaf); InstallerVersion = $T.InstallerVersion
         ExpectVersionPrefix = $T.ExpectVersionPrefix
@@ -1080,9 +1142,22 @@ function New-JobJson { param($T)
         DirectorySyncPort = $T.DirectorySyncPort; UserAuthPort = $T.UserAuthPort
         KerberosAuthPort = $T.KerberosAuthPort; VirtualAppPort = $T.VirtualAppPort
         ProxyHost = $T.ProxyHost; ProxyPort = $T.ProxyPort; ProxyUser = $T.ProxyUser; NonProxyHosts = $T.NonProxyHosts
+        # 1.7.0: the path data (null without it), the step this run takes toward the group's
+        # installer, the two route switches, whether the entry states EnableFips at all, and
+        # -SkipJavaPatch (for the reason a listed hotfix is not applied)
+        UpgradePaths = $(if ($script:PathData) { $script:PathData.Data } else { $null })
+        TargetVersion = $target
+        StepVersion = $(if ($isStep) { [string]$Route.StepVersion } else { '' })
+        NextStep = $(if ($isStep) { [string]$Route.NextStep } else { '' })
+        StepCount = $(if ($isStep) { [int]$Route.StepCount } else { 0 })
+        ForceUninstallAndReinstall = $furJob
+        RemoveJava = [bool]($RemoveJava -and $furJob)
+        FipsStated = [bool]($T -is [System.Collections.IDictionary] -and $T.Contains('EnableFips'))
+        SkipJavaPatch = [bool]$SkipJavaPatch
     }
     $f = Join-Path ([IO.Path]::GetTempPath()) ("acjob_" + [guid]::NewGuid().ToString('N') + '.json')
-    Set-Content -LiteralPath $f -Value ($job | ConvertTo-Json) -Encoding utf8
+    # deep enough for the path data (without -Depth, nested tables would be cut at depth 2)
+    Set-Content -LiteralPath $f -Value ($job | ConvertTo-Json -Depth 8) -Encoding utf8
     return $f }
 function Get-StageFolderScript {
     # The text of the helper's Protect-StageFolder, which makes the staging folder on the connector
@@ -1148,8 +1223,12 @@ function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also
         $dir = if ($sub) { "$RemoteStageDir\$sub" } else { $RemoteStageDir }
         Copy-ScpTo $Conn $payload[$sub].ToArray() $dir
     }
-    # installer: large, so skip the copy when the same file is already there
-    $inst = Join-Path $script:StagingRoot $T.Installer
+    # installer: large, so skip the copy when the same file is already there. A connector whose route
+    # takes an in-between step gets that step's installer (1.7.0: Get-EffectiveTenant).
+    $route = $null
+    if ($script:RouteOf) { $route = $script:RouteOf[([string]$Conn.Host).ToLowerInvariant()] }
+    $eff = $T; if ($null -ne $route) { $eff = Get-EffectiveTenant -T $T -Route $route }
+    $inst = Join-Path $script:StagingRoot $eff.Installer
     $leaf = Split-Path $inst -Leaf
     if (-not $script:HashCache.ContainsKey($inst)) { Say "Hashing $leaf..."; $script:HashCache[$inst] = (Get-FileHash -LiteralPath $inst -Algorithm SHA256).Hash }
     $want = $script:HashCache[$inst]
@@ -1162,7 +1241,7 @@ function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also
         $have = (Invoke-SshPs $Conn $chk).Lines | Select-Object -Last 1
         if ($have -ne $want) { throw "installer hash mismatch on $($Conn.Host) after copy" }
     }
-    $job = New-JobJson $T
+    $job = New-JobJson -T $eff -Route $route
     # The copy must be named job.json, so it goes in a folder of its own: two sessions staging at
     # the same moment would otherwise write the same file and one could send the other's job.
     $tmpDir = Join-Path (Split-Path $job -Parent) ('acjob_' + [guid]::NewGuid().ToString('N'))
@@ -1181,18 +1260,28 @@ function Send-PayloadSsh { param($Conn, $T, [switch]$RunnerOnly, [string[]]$Also
     Reset-StagedCopy $Conn }
 function Format-State { param($S)
     if (-not $S) { return 'no state returned' }
-    # All running: a count is enough. Otherwise name the ones that are not.
-    $all = @($S.Services)
+    # All running: a count is enough. Otherwise name the ones that are not. With the connector's
+    # generation in the state (1.7.0), only the services of that generation count (and one that
+    # names no generation); one of the other generation still registered is named on a line of its
+    # own. Without it (a helper before 1.7.0), every service counts, as before.
+    $g = [string]$S.Generation
+    $all = @(@($S.Services) | Where-Object { $null -ne $_ -and (-not $g -or -not [string]$_.Generation -or [string]$_.Generation -eq $g) })
+    $other = @(@($S.Services) | Where-Object { $null -ne $_ -and $g -and [string]$_.Generation -and [string]$_.Generation -ne $g })
+    $also = ''; if ($other.Count) { $also = "`nalso registered (other generation): " + (@($other | ForEach-Object { "$($_.Name)=$($_.Status)" }) -join ', ') }
     $svc = "services {0}/{1} up" -f @($all | Where-Object { $_.Status -eq 'Running' }).Count, $all.Count
     $down = @($all | Where-Object { $_.Status -ne 'Running' } | ForEach-Object { ($_.Key -replace 'Service$','') + '=' + $_.Status })
     if ($down.Count) { $svc += ' (' + ($down -join ', ') + ')' }
     if ($all.Count -eq 0) { $svc = 'no connector services installed' }
     # A keytab with no keys in it is a few bytes long; a usable one is a few hundred.
     $kt = if ([int]$S.KeytabBytes -ge 32) { 'ok' } elseif ([int]$S.KeytabBytes -ge 0) { "EMPTY ($($S.KeytabBytes) bytes)" } else { 'none' }
-    $line = "v{0} | {1} | java flag {2}/{3}" -f $S.InstalledVersion, $svc, $S.JavaWithFlag, $S.JavaCount
-    # keytab and certificate matter only where the Kerberos service is installed
-    if (-not @($all | Where-Object { $_.Key -eq 'KerberosAuthService' }).Count) { return $line }
-    return ($line + "`n" + "keytab $kt | certificate " + (Format-Cert $S.Cert)) }
+    # a connector of the earlier generation shows its product name after the version (1.7.0)
+    $ver = [string]$S.InstalledVersion
+    if ([string]$S.Generation -eq 'earlier' -and [string]$S.ProductName) { $ver += " ($($S.ProductName))" }
+    $line = "v{0} | {1} | java flag {2}/{3}" -f $ver, $svc, $S.JavaWithFlag, $S.JavaCount
+    # keytab and certificate matter only where the Kerberos service is installed (of the connector's
+    # generation, when the state names it)
+    if (-not @($all | Where-Object { $_.Key -eq 'KerberosAuthService' }).Count) { return ($line + $also) }
+    return ($line + "`n" + "keytab $kt | certificate " + (Format-Cert $S.Cert) + $also) }
 function Test-CertBad { param($C)
     # True when the Kerberos service serves a certificate that is not a proper one for it.
     return ($C -and ((-not $C.Ok) -or $C.Installer -or (-not $C.NamesServer) -or ($C.NotAfter -and ([string]$C.NotAfter -lt (Get-Date -Format 'yyyy-MM-dd'))))) }
@@ -1203,13 +1292,24 @@ function Format-Cert { param($C)
     if (-not $C.NamesServer) { return "DOES NOT NAME THIS SERVER ('$($C.Subject)' from '$($C.Issuer)')" }
     if ($C.NotAfter -and ([string]$C.NotAfter -lt (Get-Date -Format 'yyyy-MM-dd'))) { return "EXPIRED $($C.NotAfter) ('$($C.Subject)')" }
     return "ok ('$($C.Subject)' from '$($C.Issuer)', to $($C.NotAfter))" }
-function Get-VerifyVerdict { param($State, [bool]$HasPfx)
+function Get-VerifyVerdict { param($State, [bool]$HasPfx, $Data = $null)
     # -Mode Verify: the colour of a connector's line, and what makes it red. Red (Level ERROR) when
     # a service is not running, when Kerberos Auth is installed and its keytab is empty or missing,
     # or, for a group with a Pfx, when the certificate served is not a proper one. Yellow (WARN)
-    # when nothing is installed or a Java process lacks the patch flag. Green (OK) otherwise.
+    # when nothing is installed, a Java process lacks the patch flag or a service of the other
+    # generation is still registered. Green (OK) otherwise.
     # A red line makes the run's exit code 1; Red names each red item.
-    $svcs = @($State.Services)
+    # $Data (1.7.0): the path data in force. With it, a Java process without the flag makes the line
+    # yellow only on a connector of the current generation whose version the hotfix is listed for
+    # (Patch.AppliesTo); without it, as in 1.6.0, except on a connector of the earlier generation,
+    # where the hotfix is never applied without the path data either.
+    # With the connector's generation in the state (1.7.0), only the services of that generation are
+    # judged (and one that names no generation), for the count, what is not running and the keytab;
+    # one of the other generation still registered makes the line yellow (Format-State names it).
+    # Without it (a helper before 1.7.0), every service is judged, as before.
+    $g = [string]$State.Generation
+    $svcs = @(@($State.Services) | Where-Object { $null -ne $_ -and (-not $g -or -not [string]$_.Generation -or [string]$_.Generation -eq $g) })
+    $other = @(@($State.Services) | Where-Object { $null -ne $_ -and $g -and [string]$_.Generation -and [string]$_.Generation -ne $g })
     $red = [System.Collections.Generic.List[string]]::new()
     $down = @($svcs | Where-Object { $_.Status -ne 'Running' } | ForEach-Object { ($_.Key -replace 'Service$', '') + '=' + $_.Status })
     if ($down.Count) { $red.Add('not running: ' + ($down -join ', ')) }
@@ -1217,9 +1317,999 @@ function Get-VerifyVerdict { param($State, [bool]$HasPfx)
         $red.Add($(if ([int]$State.KeytabBytes -ge 0) { "keytab EMPTY ($($State.KeytabBytes) bytes)" } else { 'keytab missing' })) }
     # with no Pfx the installer's own certificate is what is meant to be there
     if ($HasPfx -and (Test-CertBad $State.Cert)) { $red.Add('certificate ' + (Format-Cert $State.Cert)) }
-    $level = if ($red.Count) { 'ERROR' } elseif ($svcs.Count -eq 0 -or [int]$State.JavaWithFlag -lt [int]$State.JavaCount) { 'WARN' } else { 'OK' }
+    $flagCounts = $true
+    if ($null -ne $Data) {
+        $flagCounts = $false
+        if ([string]$State.Generation -eq 'current') { foreach ($a in @($Data.Patch.AppliesTo)) { if (Test-VersionCovers ([string]$a) ([string]$State.InstalledVersion)) { $flagCounts = $true } } }
+    }
+    elseif ($g -eq 'earlier') { $flagCounts = $false }
+    $level = if ($red.Count) { 'ERROR' } elseif ($svcs.Count -eq 0 -or $other.Count -or ($flagCounts -and [int]$State.JavaWithFlag -lt [int]$State.JavaCount)) { 'WARN' } else { 'OK' }
     return [pscustomobject]@{ Level = $level; Red = @($red) } }
 
+# ------------------------------------------- older connectors: path data and routes (1.7.0)
+# The supported upgrade paths are data, in upgrade-paths.psd1 beside this script: no connector
+# version is written in this script. Versions are compared by the next three functions, which
+# the helper and the wrapper carry too, with the same names and meaning (Get-PathRule as well).
+function ConvertTo-VersionParts { param([string]$Text)
+    # '22.09.1.25' -> 22,9,1,25; '24.07' -> 24,7. $null for anything that is not two or more
+    # whole numbers separated by dots (white space around it is ignored).
+    $t = ([string]$Text).Trim()
+    if ($t -notmatch '^\d+(\.\d+)+$') { return $null }
+    $parts = @()
+    foreach ($p in $t.Split('.')) { $parts += [int]$p }
+    return ,([int[]]$parts)
+}
+function Compare-VersionText { param([string]$A, [string]$B)
+    # -1, 0 or 1. Every number is compared; the shorter version is padded with zeros. Throws for a
+    # text that is not a version. (The numbers are in $va and $vb: PowerShell names ignore case, so
+    # $a would be the [string] parameter $A and turn the numbers back into one text.)
+    $va = ConvertTo-VersionParts $A; $vb = ConvertTo-VersionParts $B
+    if ($null -eq $va -or $null -eq $vb) { throw ("not a version: '" + $A + "' or '" + $B + "'") }
+    $n = [Math]::Max($va.Count, $vb.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        $x = 0; if ($i -lt $va.Count) { $x = $va[$i] }
+        $y = 0; if ($i -lt $vb.Count) { $y = $vb[$i] }
+        if ($x -lt $y) { return -1 }
+        if ($x -gt $y) { return 1 }
+    }
+    return 0
+}
+function Test-VersionCovers { param([string]$A, [string]$B)
+    # True when the first min(count A, count B, 3) numbers of the two versions are equal.
+    $va = ConvertTo-VersionParts $A; $vb = ConvertTo-VersionParts $B
+    if ($null -eq $va -or $null -eq $vb) { return $false }
+    $n = [Math]::Min([Math]::Min($va.Count, $vb.Count), 3)
+    for ($i = 0; $i -lt $n; $i++) { if ($va[$i] -ne $vb[$i]) { return $false } }
+    return $true
+}
+function Get-PathRule { param($Data, [string]$Installed, [string]$Target)
+    # 'direct' (I is in the From list of the entry for T), 'nodataentry' (no entry covers T),
+    # 'update' (I is named nowhere and shares its first two numbers with a From of T's entry),
+    # 'below' (I is below every version the data names), 'nopath' (anything else).
+    $entry = $null
+    foreach ($e in @($Data.Paths)) { if (Test-VersionCovers ([string]$e.Version) $Target) { $entry = $e; break } }
+    if ($null -eq $entry) { return 'nodataentry' }
+    foreach ($f in @($entry.From)) { if (Test-VersionCovers ([string]$f) $Installed) { return 'direct' } }
+    $named = @()
+    foreach ($e in @($Data.Paths)) { $named += [string]$e.Version; foreach ($f in @($e.From)) { $named += [string]$f } }
+    foreach ($v in $named) { if (Test-VersionCovers $v $Installed) { return 'nopath' } }
+    $i = ConvertTo-VersionParts $Installed
+    foreach ($f in @($entry.From)) {
+        $p = ConvertTo-VersionParts ([string]$f)
+        if ($p.Count -ge 2 -and $i.Count -ge 2 -and $p[0] -eq $i[0] -and $p[1] -eq $i[1]) { return 'update' }
+    }
+    $lowest = $null
+    foreach ($v in $named) { if ($null -eq $lowest -or (Compare-VersionText $v $lowest) -lt 0) { $lowest = $v } }
+    if ($null -ne $lowest -and (Compare-VersionText $Installed $lowest) -lt 0) { return 'below' }
+    return 'nopath'
+}
+function ConvertTo-NormVersionText { param([string]$Text)
+    # As the wrapper's ConvertTo-NormVersion: the first run of up to four numbers in the text, as four
+    # numbers without leading zeros (two numbers get two zeros added); '' when there is none.
+    $m = [regex]::Match([string]$Text, '\d+(\.\d+){0,3}')
+    if (-not $m.Success) { return '' }
+    $p = @($m.Value.Split('.') | ForEach-Object { [int]$_ })
+    while ($p.Count -lt 4) { $p += 0 }
+    return ($p -join '.') }
+function Get-GroupInstallerVersion { param($T)
+    # The version of a fleet entry's installer, as four numbers: its InstallerVersion when that is a
+    # version, else the last version in the installer's file name (as the wrapper reads it); '' when
+    # neither gives one (the wrapper may still read it from the file's details on the connector).
+    $iv = ([string]$T.InstallerVersion).Trim()
+    if ($iv -and (ConvertTo-VersionParts $iv)) { return (ConvertTo-NormVersionText $iv) }
+    $leaf = ([string]$T.Installer -split '[\\/]')[-1]
+    $mm = [regex]::Matches([IO.Path]::GetFileNameWithoutExtension($leaf), '\d+\.\d+(\.\d+){0,2}')
+    if ($mm.Count) { return (ConvertTo-NormVersionText $mm[$mm.Count - 1].Value) }
+    return '' }
+function Get-DataVersionFor { param($Data, [string]$Version)
+    # The Version text of the path data's entry that covers $Version (Test-VersionCovers), or ''.
+    if ($null -eq $Data -or -not $Version) { return '' }
+    foreach ($e in @($Data.Paths)) { if ($null -ne $e -and (Test-VersionCovers ([string]$e.Version) $Version)) { return [string]$e.Version } }
+    return '' }
+function Get-TargetDisplay { param($T, $Data)
+    # The group's installer version as the run shows it: the path data's Version that covers it (as
+    # the data writes it, two numbers perhaps), else its four numbers; '' when it is not known.
+    $tv = Get-GroupInstallerVersion -T $T
+    if (-not $tv) { return '' }
+    $dv = Get-DataVersionFor -Data $Data -Version $tv
+    if ($dv) { return $dv }
+    return $tv }
+function Get-UpgradePathProblems { param($Data)
+    # What keeps the path data (upgrade-paths.psd1, as Import-PowerShellDataFile reads it) from being
+    # used, one line each: 'upgrade-paths.psd1: <where>: <what>', <where> being 'top level',
+    # 'Paths[<n>] (<Version>)' (n from 1), 'Patch', 'OnPremises', 'Unproven' or 'ReinstallFrom'.
+    # Nothing when it is usable. Pure; the rules are those of the build contract, 1.3.
+    $out = [System.Collections.Generic.List[string]]::new()
+    $add = { param([string]$Where, [string]$What) $out.Add("upgrade-paths.psd1: ${Where}: $What") }
+    $isVer = { param($v) ($v -is [string]) -and ($v -match '^\d+(\.\d+){1,3}$') }
+    # why a value is not a version: one written without quotes is a number, which drops the zeros at
+    # its end (so it is never taken as a version), else the text is not one
+    $notVer = { param([string]$What, $v)
+        if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { return "$What $v is a number; write the version in quotes, for example 'n.n.n.n' (a number drops zeros at its end)" }
+        return "$What '$v' is not two to four numbers separated by dots" }
+    $isText = { param($v) ($v -is [string]) -and [bool]$v.Trim() }
+    $isTable = { param($v) $v -is [System.Collections.IDictionary] }
+    # a list as given; a single value counts as a list of one
+    $asList = { param($v) if ($null -eq $v) { return $null }; return ,@($v) }
+    $isDate = { param($v)
+        if ($v -isnot [string] -or $v -notmatch '^\d{4}-\d{2}-\d{2}$') { return $false }
+        try { $null = [datetime]::ParseExact($v, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture); return $true } catch { return $false } }
+    $ascii = { param([string]$Where, [string]$What, $Value)
+        foreach ($x in @($Value)) { if ($x -is [string] -and $x -notmatch '^[\x20-\x7E]*$') { & $add $Where "$What holds a character that is not printable ASCII"; return } } }
+    $keys = { param([string]$Where, $Table, [string[]]$Required, [string[]]$Optional, [string]$Prefix)
+        foreach ($k in @($Table.Keys)) { if ([string]$k -notin @($Required + $Optional)) { & $add $Where ($Prefix + "unknown key $k") } }
+        foreach ($k in $Required) { if (-not $Table.Contains($k)) { & $add $Where ($Prefix + "missing $k") } } }
+    $sourceRead = { param([string]$Where, $Table, [string]$Prefix)
+        if ($Table.Contains('Source')) {
+            if (& $isText $Table['Source']) { & $ascii $Where ($Prefix + 'Source') $Table['Source'] } else { & $add $Where ($Prefix + 'Source is not a text') } }
+        if ($Table.Contains('Read') -and -not (& $isDate $Table['Read'])) { & $add $Where ($Prefix + "Read '$($Table['Read'])' is not a date written yyyy-MM-dd") } }
+    $versionList = { param([string]$Where, [string]$What, $Value, [bool]$MayBeEmpty)
+        $l = & $asList $Value
+        if ($null -eq $l -or ($l.Count -eq 0 -and -not $MayBeEmpty)) { & $add $Where "$What is not a non-empty list of versions"; return }
+        foreach ($v in $l) { if (-not (& $isVer $v)) { & $add $Where (& $notVer "$What item" $v); return } } }
+    if (-not (& $isTable $Data)) { & $add 'top level' 'the file does not hold a table @{ ... }'; return $out.ToArray() }
+    & $keys 'top level' $Data @('FormatVersion', 'Paths', 'Patch', 'OnPremises') @('Unproven', 'ReinstallFrom') ''
+    if ($Data.Contains('FormatVersion') -and -not ($Data['FormatVersion'] -is [int] -and $Data['FormatVersion'] -eq 1)) { & $add 'top level' "FormatVersion is '$($Data['FormatVersion'])', not the number 1" }
+    if ($Data.Contains('Paths')) {
+        $paths = & $asList $Data['Paths']
+        if ($null -eq $paths -or $paths.Count -eq 0) { & $add 'top level' 'Paths is not a non-empty list of tables' }
+        $seen = [System.Collections.Generic.List[object]]::new()   # the entries with a good Version so far
+        for ($i = 0; $null -ne $paths -and $i -lt $paths.Count; $i++) {
+            $e = $paths[$i]
+            $vt = ''; if ((& $isTable $e) -and $e['Version'] -is [string]) { $vt = [string]$e['Version'] }
+            $w = "Paths[$($i + 1)] ($(if ($vt) { $vt } else { 'no Version' }))"
+            if (-not (& $isTable $e)) { & $add $w 'is not a table @{ ... }'; continue }
+            & $keys $w $e @('Version', 'From', 'Product', 'Source', 'Read') @('Requires', 'Notes') ''
+            $verOk = $false
+            if ($e.Contains('Version')) {
+                if (& $isVer $e['Version']) { $verOk = $true } else { & $add $w (& $notVer 'Version' $e['Version']) } }
+            if ($verOk) {
+                $both = @(foreach ($s in $seen) { if (Test-VersionCovers $s.Version $vt) { $s.Where } })
+                if ($both.Count) { & $add $w ("Version $vt and the Version of " + ($both -join ', ') + ' cover each other (versions are compared by their first three numbers)') }
+                $seen.Add([pscustomobject]@{ Where = $w; Version = $vt })
+            }
+            if ($e.Contains('From')) {
+                $fl = & $asList $e['From']
+                if ($null -eq $fl -or $fl.Count -eq 0) { & $add $w 'From is not a non-empty list of versions' }
+                else {
+                    $fseen = [System.Collections.Generic.List[string]]::new()
+                    foreach ($f in $fl) {
+                        if (-not (& $isVer $f)) { & $add $w (& $notVer 'From item' $f); continue }
+                        if ($verOk -and (Compare-VersionText $f $vt) -ge 0) { & $add $w "From item $f is not below the Version $vt" }
+                        foreach ($s in $fseen) { if (Test-VersionCovers $s $f) { & $add $w "From items $s and $f cover each other" } }
+                        $fseen.Add([string]$f)
+                    }
+                }
+            }
+            if ($e.Contains('Product') -and -not @($ConnectorGenerations | Where-Object { $_.Product -eq [string]$e['Product'] }).Count) {
+                & $add $w ("Product '$($e['Product'])' is not a connector product this tool knows (" + (@($ConnectorGenerations | ForEach-Object { $_.Product }) -join ', ') + ')') }
+            & $sourceRead $w $e ''
+            if ($e.Contains('Requires')) {
+                $rq = $e['Requires']
+                if (-not (& $isTable $rq)) { & $add $w 'Requires is not a table @{ WindowsBuilds = @(...); Source = ...; Read = ... }' }
+                else {
+                    & $keys $w $rq @('WindowsBuilds', 'Source', 'Read') @() 'Requires: '
+                    if ($rq.Contains('WindowsBuilds')) {
+                        $wb = & $asList $rq['WindowsBuilds']
+                        $bad = ($null -eq $wb -or $wb.Count -eq 0)
+                        if (-not $bad) { foreach ($b in $wb) { if (-not ($b -is [int] -or $b -is [long]) -or [long]$b -le 0) { $bad = $true } } }
+                        if ($bad) { & $add $w 'Requires: WindowsBuilds is not a non-empty list of whole numbers above 0' }
+                    }
+                    & $sourceRead $w $rq 'Requires: '
+                }
+            }
+            if ($e.Contains('Notes')) {
+                $nl = & $asList $e['Notes']
+                $bad = ($null -eq $nl -or $nl.Count -eq 0)
+                if (-not $bad) { foreach ($x in $nl) { if (-not (& $isText $x)) { $bad = $true } } }
+                if ($bad) { & $add $w 'Notes is not a non-empty list of texts' } else { & $ascii $w 'Notes' $nl }
+            }
+        }
+    }
+    if ($Data.Contains('Patch')) {
+        $pt = $Data['Patch']
+        if (-not (& $isTable $pt)) { & $add 'Patch' 'is not a table @{ AppliesTo = @(...); Source = ...; Read = ... }' }
+        else {
+            & $keys 'Patch' $pt @('AppliesTo', 'Source', 'Read') @() ''
+            if ($pt.Contains('AppliesTo')) { & $versionList 'Patch' 'AppliesTo' $pt['AppliesTo'] $true }
+            & $sourceRead 'Patch' $pt ''
+        }
+    }
+    if ($Data.Contains('OnPremises')) {
+        $op = $Data['OnPremises']
+        if (-not (& $isTable $op)) { & $add 'OnPremises' 'is not a table @{ LastVersion = ...; Access = ...; Source = ...; Read = ... }' }
+        else {
+            & $keys 'OnPremises' $op @('LastVersion', 'Access', 'Source', 'Read') @() ''
+            if ($op.Contains('LastVersion') -and -not (& $isVer $op['LastVersion'])) { & $add 'OnPremises' (& $notVer 'LastVersion' $op['LastVersion']) }
+            if ($op.Contains('Access')) { if (& $isText $op['Access']) { & $ascii 'OnPremises' 'Access' $op['Access'] } else { & $add 'OnPremises' 'Access is not a text' } }
+            & $sourceRead 'OnPremises' $op ''
+        }
+    }
+    foreach ($sec in 'Unproven', 'ReinstallFrom') {
+        if (-not $Data.Contains($sec)) { continue }
+        $st = $Data[$sec]
+        if (-not (& $isTable $st)) { & $add $sec 'is not a table @{ Versions = @(...); Source = ...; Read = ... }'; continue }
+        & $keys $sec $st @('Versions', 'Source', 'Read') @() ''
+        if ($st.Contains('Versions')) { & $versionList $sec 'Versions' $st['Versions'] $false }
+        & $sourceRead $sec $st ''
+    }
+    return $out.ToArray() }
+function Read-UpgradePaths {
+    # upgrade-paths.psd1 beside this script. $null when there is none (the caller says so, once).
+    # A file that cannot be read, or that Get-UpgradePathProblems faults, stops the run before
+    # anything is contacted. Else File, Data (the table as read), ReadNewest (its newest Read date)
+    # and Sha12 (the first 12 characters of its SHA-256, lower case), for the audit line.
+    $file = Join-Path $script:Here 'upgrade-paths.psd1'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+    $full = (Resolve-Path -LiteralPath $file).ProviderPath
+    $data = $null
+    try { $data = Import-PowerShellDataFile -LiteralPath $full }
+    catch {
+        $why = (Protect-Text ([string]$_.Exception.Message)).Trim().TrimEnd('.')
+        Stop-Run "The path data file $full could not be read: $why. Nothing was contacted." 'paths'
+    }
+    $problems = @(Get-UpgradePathProblems -Data $data)
+    if ($problems.Count) { Stop-Run ("The path data file $full is not valid. Nothing was contacted:`n" + (($problems | ForEach-Object { "  $_" }) -join "`n")) 'paths' }
+    $reads = [System.Collections.Generic.List[string]]::new()
+    foreach ($e in @($data.Paths)) { $reads.Add([string]$e.Read); if ($e.Requires) { $reads.Add([string]$e.Requires.Read) } }
+    foreach ($k in 'Patch', 'OnPremises', 'Unproven', 'ReinstallFrom') { if ($data.Contains($k)) { $reads.Add([string]$data[$k].Read) } }
+    $newest = [string](@($reads | Where-Object { $_ } | Sort-Object -Descending) | Select-Object -First 1)
+    $sha = ([string](Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash).Substring(0, 12).ToLowerInvariant()
+    return [pscustomobject]@{ File = $full; Data = $data; ReadNewest = $newest; Sha12 = $sha } }
+function Get-UpgradeChain { param($Data, [string]$Installed, [string]$Target)
+    # The versions a connector on $Installed goes through to reach the path data's entry that
+    # covers $Target, one listed in-place upgrade each, the goal last; empty when there is no such
+    # chain. From a version, the next ones are the Version of every entry with a From that covers
+    # it. Breadth-first, so the shortest chain (at most 20 steps); among equally short ones, the
+    # one whose versions are higher at the first place where they differ. Pure.
+    $paths = @(@($Data.Paths) | Where-Object { $null -ne $_ })
+    $goal = Get-DataVersionFor -Data $Data -Version $Target
+    if (-not $goal -or -not $Installed) { return @() }
+    $frontier = [System.Collections.Generic.List[object]]::new()
+    $frontier.Add([string[]]@($Installed))
+    for ($step = 1; $step -le 20 -and $frontier.Count; $step++) {
+        $next = [System.Collections.Generic.List[object]]::new()
+        foreach ($c in $frontier) {
+            $w = $c[$c.Count - 1]
+            foreach ($e in $paths) {
+                $hit = $false
+                foreach ($f in @($e.From)) { if (Test-VersionCovers ([string]$f) $w) { $hit = $true; break } }
+                if ($hit) { $next.Add([string[]]@($c + [string]$e.Version)) }
+            }
+        }
+        $best = $null
+        foreach ($c in $next) {
+            if ($c[$c.Count - 1] -ne $goal) { continue }
+            if ($null -eq $best) { $best = $c; continue }
+            for ($i = 1; $i -lt $c.Count; $i++) {
+                $cmp = Compare-VersionText $c[$i] $best[$i]
+                if ($cmp -gt 0) { $best = $c }
+                if ($cmp -ne 0) { break }
+            }
+        }
+        if ($null -ne $best) { return @($best[1..($best.Count - 1)]) }
+        $frontier = $next
+    }
+    return @() }
+function Get-StepInstallerList { param($Value, $Data)
+    # The fleet file's StepInstallers (one text or table, or a list of them), checked: Items (File as
+    # written, Version, Given: whether InstallerVersion gave it, DataVersion: the path data's Version
+    # that covers it, or ''), Problems (any of them stops the run) and Notes (a file the path data
+    # does not list is never used as a step). A text is a path relative to the staging root, its
+    # version read from its file name as the wrapper reads it; a table names Installer and
+    # InstallerVersion. Pure.
+    $items = [System.Collections.Generic.List[object]]::new()
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $notes = [System.Collections.Generic.List[string]]::new()
+    $list = @(); if ($null -ne $Value) { $list = @($Value) }
+    foreach ($it in $list) {
+        if ($it -is [string] -and $it.Trim()) {
+            $path = $it.Trim()
+            $leaf = ($path -split '[\\/]')[-1]
+            $mm = [regex]::Matches([IO.Path]::GetFileNameWithoutExtension($leaf), '\d+\.\d+(\.\d+){0,2}')
+            if (-not $mm.Count) { $problems.Add("${path}: its version could not be read from the file name; give it as @{ Installer = '$path'; InstallerVersion = 'n.n.n.n' }"); continue }
+            $items.Add([pscustomobject]@{ File = $path; Version = (ConvertTo-NormVersionText $mm[$mm.Count - 1].Value); Given = $false; DataVersion = '' })
+        }
+        elseif ($it -is [System.Collections.IDictionary] -and @($it.Keys).Count -eq 2 -and $it.Contains('Installer') -and $it.Contains('InstallerVersion') -and $it['Installer'] -is [string] -and ([string]$it['Installer']).Trim()) {
+            $path = ([string]$it['Installer']).Trim(); $v = $it['InstallerVersion']
+            # in quotes only: a version written as a bare number loses its trailing zeros (and is
+            # named as a number, 1.7.0 fix)
+            if ($v -isnot [string] -or $v -notmatch '^\d+(\.\d+){1,3}$') {
+                if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { $problems.Add("${path}: InstallerVersion $v is a number; write the version in quotes, for example 'n.n.n.n' (a number drops zeros at its end)") }
+                else { $problems.Add("${path}: InstallerVersion '$v' is not two to four numbers separated by dots") }
+                continue }
+            $items.Add([pscustomobject]@{ File = $path; Version = [string]$v; Given = $true; DataVersion = '' })
+        }
+        else {
+            $shown = $(if ($it -is [System.Collections.IDictionary]) { '@{ ' + (@($it.Keys | ForEach-Object { "$_ = '$($it[$_])'" }) -join '; ') + ' }' } else { "'$it'" })
+            $problems.Add("${shown}: neither a path nor @{ Installer = '<path>'; InstallerVersion = '<version>' }")
+        }
+    }
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        for ($j = 0; $j -lt $i; $j++) { if (Test-VersionCovers $items[$j].Version $items[$i].Version) { $problems.Add("$($items[$j].File) and $($items[$i].File) are the same version ($($items[$j].Version))") } }
+        $items[$i].DataVersion = Get-DataVersionFor -Data $Data -Version $items[$i].Version
+        if (-not $items[$i].DataVersion) { $notes.Add("[note] StepInstallers: $($items[$i].File) ($($items[$i].Version)) is not a version the path data lists, so it is never used as a step.") }
+    }
+    return [pscustomobject]@{ Items = $items.ToArray(); Problems = $problems.ToArray(); Notes = $notes.ToArray() } }
+function Get-StepChoice { param($Data, [string]$Installed, [string]$Target, $Steps = @(), [bool]$NoSteps)
+    # The step a run takes for a connector on $Installed whose group's installer is $Target (the
+    # build contract, 1.6.3). Kind: direct, nodataentry or update (the group's installer is
+    # installed); step (StepVersion from StepFile; Substitute when the step the path names is not
+    # named and another listed step toward the target is); nopath (no step can be taken: MissingStep);
+    # below or nochain (no chain at all). Chain: the versions to the target; NextStep and NextChain:
+    # the versions after this run's step; StepCount: the runs left, this one included; FilesLine: for
+    # each version of Chain but the last, the StepInstallers item that covers it, or $null. Pure.
+    $r = [pscustomobject]@{ Kind = ''; Rule = ''; Chain = @(); StepVersion = ''; StepFile = ''; StepFileVersion = ''; StepFileVersionGiven = $false
+        NextStep = ''; NextChain = @(); StepCount = 0; Substitute = $false; MissingStep = ''; FilesLine = @() }
+    $items = @(@($Steps) | Where-Object { $null -ne $_ })
+    $r.Rule = Get-PathRule -Data $Data -Installed $Installed -Target $Target
+    if ($r.Rule -in 'direct', 'nodataentry', 'update') { $r.Kind = $r.Rule; return $r }
+    $chain = @(Get-UpgradeChain -Data $Data -Installed $Installed -Target $Target)
+    $r.Chain = $chain
+    $r.FilesLine = @(for ($i = 0; $i -lt $chain.Count - 1; $i++) { $hit = $null; foreach ($s in $items) { if (Test-VersionCovers ([string]$s.Version) $chain[$i]) { $hit = $s; break } }; $hit })
+    if (-not $chain.Count) { $r.Kind = $(if ($r.Rule -eq 'below') { 'below' } else { 'nochain' }); return $r }
+    if (-not $NoSteps) {
+        foreach ($s in $items) {
+            if (-not (Test-VersionCovers ([string]$s.Version) $chain[0])) { continue }
+            $r.Kind = 'step'; $r.StepVersion = $chain[0]; $r.StepFile = [string]$s.File; $r.StepFileVersion = [string]$s.Version; $r.StepFileVersionGiven = [bool]$s.Given
+            $r.NextChain = @($chain | Select-Object -Skip 1); $r.NextStep = $(if ($chain.Count -gt 1) { $chain[1] } else { '' }); $r.StepCount = $chain.Count
+            return $r
+        }
+        # another listed step toward the target, from the installed version: the one with the
+        # shortest chain on, ties to the highest version
+        $pick = $null
+        foreach ($s in $items) {
+            foreach ($e in @(@($Data.Paths) | Where-Object { $null -ne $_ })) {
+                $dv = [string]$e.Version
+                if (-not (Test-VersionCovers $dv ([string]$s.Version))) { continue }
+                if (-not @(@($e.From) | Where-Object { Test-VersionCovers ([string]$_) $Installed }).Count) { continue }
+                if ((Compare-VersionText $dv $Target) -ge 0) { continue }
+                $on = @(Get-UpgradeChain -Data $Data -Installed $dv -Target $Target)
+                if (-not $on.Count) { continue }
+                if ($null -eq $pick -or $on.Count -lt $pick.On.Count -or ($on.Count -eq $pick.On.Count -and (Compare-VersionText $dv $pick.Dv) -gt 0)) { $pick = [pscustomobject]@{ Item = $s; Dv = $dv; On = $on } }
+            }
+        }
+        if ($null -ne $pick) {
+            $r.Kind = 'step'; $r.Substitute = $true; $r.StepVersion = $pick.Dv; $r.StepFile = [string]$pick.Item.File
+            $r.StepFileVersion = [string]$pick.Item.Version; $r.StepFileVersionGiven = [bool]$pick.Item.Given
+            $r.NextChain = @($pick.On); $r.NextStep = $pick.On[0]; $r.StepCount = 1 + $pick.On.Count; $r.MissingStep = $chain[0]
+            return $r
+        }
+    }
+    $r.Kind = 'nopath'; $r.MissingStep = $chain[0]; $r.StepCount = $chain.Count
+    return $r }
+function Get-EffectiveTenant { param($T, $Route)
+    # The fleet entry a connector is staged with: for a route that takes an in-between step, a copy
+    # of the entry with that step's installer (its InstallerVersion when StepInstallers gave one, and
+    # no ExpectVersionPrefix: the helper checks the step's version); else the entry itself.
+    if ($null -eq $Route -or [string]$Route.Kind -ne 'step') { return $T }
+    $e = @{}
+    foreach ($k in @($T.Keys)) { $e[$k] = $T[$k] }
+    $e['Installer'] = [string]$Route.StepFile
+    $e['InstallerVersion'] = $(if ($Route.StepFileVersionGiven) { [string]$Route.StepFileVersion } else { $null })
+    $e['ExpectVersionPrefix'] = $null
+    return $e }
+function Get-ConnectorRoute {
+    # One connector's route, worked out before YES from what the read found (-Read: Host, Ok, Data
+    # and Error, as Invoke-ConnectorDiscovery and Read-ConnectorWinRM return them, or $null), its
+    # fleet entry (-T) and the path data (-Data). It foretells the wrapper's version gate on the
+    # connector (the build contract, 4.1), for -ForceUninstallAndReinstall also the helper's two
+    # refusals (-SkipDomainCheck on Kerberos Auth, an unstated FIPS change), and the step a run takes
+    # (Get-StepChoice). The connector decides again with what it reads then. Pure.
+    param($Read, $T, [string]$HostName, $Data, $Steps = @(), [bool]$NoSteps, [bool]$ForceUninstallAndReinstall,
+        [bool]$RemoveJava, [bool]$ForceReinstall, [bool]$SkipDomainCheck, [bool]$SkipJavaPatch, [bool]$JavaPatchDir)
+    $tv = Get-GroupInstallerVersion -T $T
+    $target = $tv; $dvT = Get-DataVersionFor -Data $Data -Version $tv; if ($dvT) { $target = $dvT }
+    $r = [pscustomobject]@{ Host = $HostName; Tenant = [string]$T.Name; Read = $false; ReadError = ''; Installed = ''; ProductName = ''; Generation = ''
+        Target = $target; TargetFull = $tv; InstallerLeaf = ([string]$T.Installer -split '[\\/]')[-1]; Kind = ''; Rule = ''
+        Chain = @(); StepVersion = ''; StepFile = ''; StepFileVersion = ''; StepFileVersionGiven = $false; NextStep = ''; NextChain = @(); StepCount = 0
+        Substitute = $false; MissingStep = ''; FilesLine = @(); NoSteps = $NoSteps; Refusal = ''; RefusalText = ''; Stops = $false; RouteB = $false
+        EndVersion = ''; InstallsVersion = ''; HotfixLine = ''; PatchDue = $false; PatchApplied = $false; PatchWhy = ''; ServerLine = ''
+        Unproven = $false; InReinstallList = $null; ForceUninstallAndReinstall = $ForceUninstallAndReinstall; RemoveJava = $RemoveJava
+        ReadData = $null; Entry = $T; PathData = $Data; MarkerIgnored = $false }
+    $refuse = { param([string]$Code, [string]$Text) $r.Kind = 'refused'; $r.Refusal = $Code; $r.RefusalText = $Text; $r.Stops = $true }
+    # a time from the connector: the read's JSON gives it as a text, or PowerShell 7 makes it a date
+    $toTime = { param($v)
+        if ($null -eq $v -or [string]$v -eq '') { return $null }
+        if ($v -is [datetime]) { return [DateTimeOffset]$v }
+        if ($v -is [DateTimeOffset]) { return $v }
+        $o = [DateTimeOffset]::MinValue
+        if ([DateTimeOffset]::TryParse([string]$v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$o)) { return $o }
+        return $null }
+    $d = $null
+    if ($null -ne $Read -and $Read.Ok -and $null -ne $Read.Data) {
+        $d = $Read.Data
+        # a read that could not open the uninstall entries does not show what is installed
+        $blind = @(@($d.Errors) | Where-Object { [string]$_ -match '^(uninstall entries|registry Registry64)\b' })
+        if ($blind.Count) { $r.ReadError = ($blind -join ' / '); $d = $null }
+    }
+    elseif ($null -ne $Read) { $r.ReadError = [string]$Read.Error }
+    if ($null -eq $d) {
+        if (-not $r.ReadError) { $r.ReadError = 'no result' }
+        $r.Kind = 'notread'
+        if ($ForceUninstallAndReinstall) { $r.RouteB = $true; $r.Refusal = 'notread'; $r.RefusalText = 'its state could not be read, so it is not uninstalled (-ForceUninstallAndReinstall).'; $r.Stops = $true }
+        return $r
+    }
+    $r.Read = $true; $r.ReadData = $d
+    $instV = [string]$d.InstalledVersion; $prodN = [string]$d.ProductName; $gen = [string]$d.Generation
+    $r.Installed = $instV; $r.ProductName = $prodN; $r.Generation = $gen
+    $svcWant = @(([string]$T.Services) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $kerbWant = ($svcWant -contains 'KerberosAuthService')
+    $hasPfx = [bool]$T.Pfx
+    $nopfx = 'a Kerberos Auth connector is not uninstalled and installed fresh without a PFX in its fleet entry: the fresh install would serve a self-signed certificate that clients do not trust. Add Pfx to the fleet entry.'
+    # the wrapper's state file, used only when the read found it trusted as the wrapper trusts it
+    # (Locked: its folder locked to Administrators and SYSTEM, neither the folder nor the file a
+    # link); otherwise it is ignored here as there, and ROUTE says so (MarkerIgnored)
+    $mk = $d.Marker; $mWord = ''; $mReason = ''; $mRoute = ''
+    if ($null -ne $mk -and $mk.Locked -ne $true) { $r.MarkerIgnored = $true; $mk = $null }
+    if ($null -ne $mk) { $mWord = [string]$mk.Word; $mReason = [string]$mk.RestartReason; $mRoute = [string]$mk.Route }
+    if ($null -ne $Data -and $instV -and (ConvertTo-VersionParts $instV)) {
+        $r.Unproven = [bool]@(@($Data.Unproven.Versions) | Where-Object { $_ -and (Test-VersionCovers ([string]$_) $instV) }).Count
+        if ($null -ne $Data.ReinstallFrom) { $r.InReinstallList = [bool]@(@($Data.ReinstallFrom.Versions) | Where-Object { $_ -and (Test-VersionCovers ([string]$_) $instV) }).Count }
+    }
+    if (-not $prodN) {
+        # no connector product (gate rows 1a to 1f)
+        $unk = @(@($d.Unknown) | Where-Object { $null -ne $_ })
+        $leg = @(@($d.Legacy) | Where-Object { $null -ne $_ })
+        $rem = @(@(@($d.Services) + @($d.OtherServices)) | Where-Object { $null -ne $_ -and [string]$_.Name } | ForEach-Object { [string]$_.Name })
+        $boot = & $toTime $d.LastBoot; $mTime = $null; if ($null -ne $mk) { $mTime = & $toTime $mk.Time }
+        if ($unk.Count) { & $refuse 'unknown' "a connector-like product this tool does not know is installed: $($unk[0].Name) $($unk[0].Version) ($($unk[0].Publisher))." }
+        elseif ($leg.Count) { & $refuse 'legacy' "$($leg[0].Name) $($leg[0].Version) is another product (the legacy family), which no connector installer upgrades." }
+        elseif ($mWord -eq 'restart-needed' -and $mReason -in 'exit3010', 'exit1641' -and ($null -eq $boot -or $null -eq $mTime -or $boot -lt $mTime)) {
+            # the time as the wrapper prints it (Format-MarkerTime), in the connector's own clock: the
+            # read's TimeText, so that the two texts are the same; this machine's form of it only
+            # when that is missing ($mTime is kept for the comparison above)
+            $when = [string]$mk.TimeText
+            if (-not $when) { $when = $(if ($mTime) { $mTime.ToString('yyyy-MM-dd HH:mm:ss') } else { [string]$mk.Time }) }
+            & $refuse 'norestart' "the last run uninstalled the connector and stopped for a restart ($when), and the server has not restarted since. Restart the server, then run the same command again." }
+        elseif ($rem.Count) { & $refuse 'remnants' ('no connector product is registered, but connector services still are: ' + ($rem -join ', ') + '. A fresh install over them is not attempted. If an uninstall asked for a restart, restart the server; if they stay, remove them by hand.') }
+        elseif ($mRoute -eq 'uninstallreinstall' -and $mWord -in 'uninstalling', 'restart-needed', 'install-failed' -and $kerbWant -and -not $hasPfx) { & $refuse 'nopfx' $nopfx }
+        else { $r.Kind = 'fresh' }
+    }
+    else {
+        $In = ConvertTo-NormVersionText $instV
+        $Iv = $(if (ConvertTo-VersionParts $instV) { $instV } else { $In })
+        if (-not $tv) {
+            # -ForceUninstallAndReinstall with the path data: the connector would read the installer's
+            # version from the file's details and could uninstall this connector, which ROUTE, the YES
+            # text and the one-per-tenant stop would not show. So it is refused here, and the main run
+            # does not contact it ($script:PreStop).
+            if ($ForceUninstallAndReinstall -and $null -ne $Data) { $r.RouteB = $true; & $refuse 'noversion' "the installer's version could not be read from the fleet entry or the file name, so this connector is not uninstalled (-ForceUninstallAndReinstall); set InstallerVersion in the fleet entry." }
+            else { $r.Kind = 'unknowntarget' }
+        }
+        elseif (-not $In) {
+            if ($null -ne $Data) { & $refuse 'noversion' "the version of the installed $prodN could not be read ($instV), so the path data cannot be applied." } else { $r.Kind = 'unknowntarget' }
+        }
+        else {
+            $c = Compare-VersionText $tv $In
+            if ($c -lt 0) { $r.Kind = 'newer'; $r.Stops = $true }
+            elseif ($c -eq 0) { $r.Kind = $(if ($ForceReinstall) { 'forcereinstall' } else { 'same' }) }
+            elseif ($ForceUninstallAndReinstall) {
+                # route B: the helper's refusals first (B13, B9), then the wrapper's (gate row 2d)
+                $r.RouteB = $true
+                $genKeys = @(@($d.Services) | Where-Object { $null -ne $_ -and [string]$_.Generation -eq $gen } | ForEach-Object { [string]$_.Key })
+                $kerb = $kerbWant -or ($genKeys -contains 'KerberosAuthService')
+                $fips = $null
+                if ($null -ne $d.Properties -and $null -ne $d.Properties.FIPS_ENABLED) { $fips = [bool]([string]$d.Properties.FIPS_ENABLED -match '^\s*(?i)true') }
+                $fipsStated = [bool]($T -is [System.Collections.IDictionary] -and $T.Contains('EnableFips'))
+                $propsFile = ([string]$d.InstallRoot).TrimEnd('\') + '\Support\scripts\install.properties'
+                $entT = $null; foreach ($e in @($Data.Paths)) { if ($null -ne $e -and (Test-VersionCovers ([string]$e.Version) $tv)) { $entT = $e; break } }
+                $builds = @(); if ($null -ne $entT -and $null -ne $entT.Requires) { $builds = @(@($entT.Requires.WindowsBuilds) | ForEach-Object { [long]$_ }) }
+                $wb = [long]0; try { $wb = [long]$d.WindowsBuild } catch { }
+                $prods = @(@($d.Products) | Where-Object { $null -ne $_ })
+                $dropped = @(foreach ($k in $genKeys) { if ($svcWant -notcontains $k) { $k } })
+                if ($kerb -and $SkipDomainCheck) { & $refuse 'skipdomaincheck' '-SkipDomainCheck: a Kerberos Auth connector is not uninstalled and reinstalled without the domain sign-in; its keytab could not be rebuilt.' }
+                elseif (-not $fipsStated -and $null -eq $fips) { & $refuse 'fips' "the FIPS setting of the installed connector could not be read ($propsFile), and the fleet entry does not state EnableFips. A fresh install sets FIPS mode from the fleet entry, so state it: EnableFips = `$true or `$false." }
+                elseif (-not $fipsStated -and $fips -ne [bool]$T.EnableFips) { & $refuse 'fips' "the server's FIPS setting ($(if ($fips) { 'on' } else { 'off' })) differs from the fleet entry, which does not state EnableFips: a fresh install would change it. State it in the fleet entry: EnableFips = `$true or `$false." }
+                elseif ($prods.Count -gt 1) { & $refuse 'twoproducts' ('two connector products are registered (' + (@($prods | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', ') + '); remove the stale one by hand.') }
+                elseif ($d.KeyIsProductCode -ne $true) { & $refuse 'notproductcode' "the uninstall entry of $prodN is not a Windows Installer product code ($($d.ProductCode)), and this tool uninstalls only with msiexec /x <product code>." }
+                elseif ($builds.Count -and $wb -gt 0 -and $builds -notcontains $wb) { & $refuse 'requires' ("the installer of $target does not support this server (Windows build $wb; the path data lists " + ($builds -join ', ') + '): after the uninstall no connector could be installed.') }
+                elseif ($kerb -and -not $hasPfx) { & $refuse 'nopfx' $nopfx }
+                elseif ($dropped.Count) { & $refuse 'servicedropped' ("the fleet entry's Services leave out " + ($dropped -join ', ') + ', installed on this server: a fresh install would drop them. Add them to Services, or remove them later with -ForceReinstall and a changed Services.') }
+                else { $r.Kind = 'uninstallreinstall'; $r.Rule = Get-PathRule -Data $Data -Installed $Iv -Target $tv }
+            }
+            elseif ($null -eq $Data) { $r.Kind = 'nodataentry'; $r.Rule = 'nodata' }
+            else {
+                $sc = Get-StepChoice -Data $Data -Installed $Iv -Target $tv -Steps $Steps -NoSteps $NoSteps
+                foreach ($k in 'Kind', 'Rule', 'Chain', 'StepVersion', 'StepFile', 'StepFileVersion', 'StepFileVersionGiven', 'NextStep', 'NextChain', 'StepCount', 'Substitute', 'MissingStep', 'FilesLine') { $r.$k = $sc.$k }
+                if ($r.Kind -in 'nopath', 'below', 'nochain') {
+                    $r.Stops = $true; $r.Refusal = 'nopath'
+                    $r.RefusalText = $(if ($r.Kind -eq 'below') { "no step path is known from ${instV}: it is below every version the path data names. Uninstalling it and installing fresh (-ForceUninstallAndReinstall) is the only route offered, and it is not proven from this version." }
+                        else { "there is no listed direct upgrade from $instV to $target in the path data. Upgrade it step by step (the fleet file's StepInstallers), or uninstall it and install fresh (-ForceUninstallAndReinstall)." })
+                }
+            }
+        }
+    }
+    # the version this run installs, and the one the connector ends the run on
+    if ($r.Kind -in 'fresh', 'forcereinstall', 'direct', 'nodataentry', 'update', 'uninstallreinstall') { $r.InstallsVersion = $target; $r.EndVersion = $target }
+    elseif ($r.Kind -eq 'step') { $r.InstallsVersion = $r.StepVersion; $r.EndVersion = $r.StepVersion }
+    elseif ($r.Kind -eq 'same') { $r.EndVersion = $target }
+    elseif ($r.Kind -in 'newer', 'refused', 'nopath', 'below', 'nochain') { $r.EndVersion = $instV }
+    if ($null -eq $Data) { return $r }
+    # route A: a step of the path whose installer does not support this server's Windows build
+    $wbA = [long]0; try { $wbA = [long]$d.WindowsBuild } catch { }
+    if (-not $r.RouteB -and $wbA -gt 0 -and $r.Kind -in 'direct', 'nodataentry', 'update', 'step', 'nopath') {
+        $onPath = @($r.Chain); if (-not $onPath.Count -and $target) { $onPath = @($target) }
+        foreach ($v in $onPath) {
+            $en = $null; foreach ($e in @($Data.Paths)) { if ($null -ne $e -and (Test-VersionCovers ([string]$e.Version) $v)) { $en = $e; break } }
+            if ($null -eq $en -or $null -eq $en.Requires) { continue }
+            $bl = @(@($en.Requires.WindowsBuilds) | ForEach-Object { [long]$_ })
+            if ($bl.Count -and $bl -notcontains $wbA) { $r.ServerLine = "Windows build $wbA. The installer of $v on this path does not support it (the path data lists $($bl -join ', ')): this connector cannot reach $target on this server."; break }
+        }
+    }
+    # the hotfix: listed (Patch.AppliesTo) for the version this run installs, and applied or not
+    $hp = Get-HotfixPlan -Data $Data -Version ([string]$r.InstallsVersion) -Target $target -IsStep ($r.Kind -eq 'step') -SkipJavaPatch $SkipJavaPatch -JavaPatchDir $JavaPatchDir
+    $r.HotfixLine = $hp.Line; $r.PatchDue = $hp.Due; $r.PatchApplied = $hp.Applied; $r.PatchWhy = $hp.Why
+    return $r }
+function Get-HotfixPlan { param($Data, [string]$Version, [string]$Target, [bool]$IsStep, [bool]$SkipJavaPatch, [bool]$JavaPatchDir)
+    # What a run that installs $Version does about the hotfix (the build contract, 5.4.1): Line (the
+    # text after 'hotfix : '; '' when nothing is installed), Due (the path data lists the hotfix for
+    # $Version), Applied (and this run applies it: JavaPatchDir named, no -SkipJavaPatch) and Why
+    # (why it does not). $IsStep: $Version is an in-between step toward $Target. Pure.
+    $o = [pscustomobject]@{ Line = ''; Due = $false; Applied = $false; Why = '' }
+    if ($null -eq $Data -or -not $Version) { return $o }
+    $applies = @(@($Data.Patch.AppliesTo) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    $listed = { param([string]$x) [bool]@($applies | Where-Object { Test-VersionCovers $_ $x }).Count }
+    $why = $(if ($SkipJavaPatch) { '-SkipJavaPatch was given' } elseif (-not $JavaPatchDir) { 'the fleet file names no JavaPatchDir' } else { '' })
+    if (& $listed $Version) {
+        $o.Due = $true; $o.Applied = (-not $why); $o.Why = $why
+        $o.Line = $(if ($why) { "listed for $Version; THIS RUN WILL NOT APPLY IT: $why" } else { "listed for $Version; applied after the install (JavaPatchDir is named)." })
+    }
+    # a step: the run that installs the target applies it, unless that run will not either (the same
+    # command, with the same switches and fleet file)
+    elseif ($IsStep -and $Target -and (& $listed $Target)) { $o.Line = $(if ($why) { "listed for $Target; the run that installs it will not apply it either: $why" } else { "listed for $Target; applied by the run that installs it." }) }
+    else { $o.Line = "not listed for $Version (the path data lists it for $(if ($applies.Count) { $applies -join ', ' } else { 'no version' })); not applied by this run." }
+    return $o }
+function Get-FleetPlanRouteLines { param($T, $Data, $Steps = @(), [bool]$SkipJavaPatch, [bool]$JavaPatchDir)
+    # -Mode WinRM without -ForceUninstallAndReinstall reads no connector before YES (the build
+    # contract, 5.4.4), so ROUTE shows each group once, from the fleet file and the path data, in
+    # the layout of Get-RouteEntryLines. Pure.
+    $out = [System.Collections.Generic.List[string]]::new()
+    $lab = { param([string]$Label, [string]$Text) $out.Add(('      {0,-7}: {1}' -f $Label, $Text)) }
+    $out.Add(('  {0,-14} {1}' -f [string]$T.Name, '(installed versions are not read before YES in -Mode WinRM)'))
+    $Ts = Get-TargetDisplay -T $T -Data $Data
+    if ($Ts) { & $lab 'target' "$Ts (the group's installer)" }
+    else { & $lab 'target' ((([string]$T.Installer -split '[\\/]')[-1]) + ' (its version could not be read from the fleet entry or the file name; set InstallerVersion)') }
+    $hp = Get-HotfixPlan -Data $Data -Version $Ts -Target $Ts -IsStep $false -SkipJavaPatch $SkipJavaPatch -JavaPatchDir $JavaPatchDir
+    if ($hp.Line) { & $lab 'hotfix' $hp.Line }
+    $named = @(@($Steps) | Where-Object { $null -ne $_ })
+    if ($named.Count) { & $lab 'files' ('StepInstallers: ' + (@($named | ForEach-Object { $(if ($_.DataVersion) { [string]$_.DataVersion } else { [string]$_.Version }) + ' ' + ([string]$_.File -split '[\\/]')[-1] }) -join ', ')) }
+    & $lab 'route' "each connector's route is shown when its session opens; a -DryRun shows them all without changing anything."
+    return $out.ToArray() }
+function Get-RouteEntryLines { param($Route)
+    # One connector's ROUTE entry (the build contract, 5.4), as unwrapped lines: the header
+    # ('  <tenant> <host>'), label lines ('      <label>: <text>', the text at column 15), lines
+    # that go on under a label (at column 15), and the two ways on, 'A. ' and 'B. ' (at column 15;
+    # Write-RouteEntry continues them at column 18). Pure.
+    $rt = $Route; $d = $rt.ReadData; $data = $rt.PathData
+    $out = [System.Collections.Generic.List[string]]::new()
+    $lab = { param([string]$Label, [string]$Text) $out.Add(('      {0,-7}: {1}' -f $Label, $Text)) }
+    $cont = { param([string]$Text) $out.Add((' ' * 15) + $Text) }
+    $leafOf = { param([string]$Path) ([string]$Path -split '[\\/]')[-1] }
+    $stop = 'A real run STOPS at this connector. Connectors after it in this run are not attempted (as after any failure). Leave it out with -Connector, or settle it first.'
+    # a state file the read found but Get-ConnectorRoute did not trust (Locked false)
+    $ignored = 'state file ignored: its folder is not locked to Administrators and SYSTEM, or the file is a link.'
+    $T = [string]$rt.Target; if (-not $T) { $T = [string]$rt.InstallerLeaf }
+    $instV = [string]$rt.Installed; $prodN = [string]$rt.ProductName
+    $wayB = "B. Uninstall and install fresh: run with -ForceUninstallAndReinstall -Connector $($rt.Host). The old connector is uninstalled and $T is installed with the same configuration file. Nothing else of the old installation is kept. Add -RemoveJava to also uninstall a Java program installed in its folder."
+    $out.Add(('  {0,-14} {1}' -f $rt.Tenant, $rt.Host))
+    # has: what the read found
+    if (-not $rt.Read) { & $lab 'has' "NOT READ ($($rt.ReadError))" }
+    elseif ($prodN) {
+        $also = [System.Collections.Generic.List[string]]::new(); $self = $false
+        foreach ($p in @($d.Products)) {
+            if ($null -eq $p) { continue }
+            if (-not $self -and [string]$p.Name -eq $prodN -and [string]$p.Version -eq $instV) { $self = $true; continue }
+            $also.Add("$($p.Name) $($p.Version)")
+        }
+        & $lab 'has' ("$instV ($prodN)" + $(if ($also.Count) { '; also registered: ' + ($also -join ', ') } else { '' }))
+    }
+    else {
+        $unk = @(@($d.Unknown) | Where-Object { $null -ne $_ }); $leg = @(@($d.Legacy) | Where-Object { $null -ne $_ })
+        $rem = @(@(@($d.Services) + @($d.OtherServices)) | Where-Object { $null -ne $_ -and [string]$_.Name } | ForEach-Object { [string]$_.Name })
+        if ($unk.Count) { & $lab 'has' ((@($unk | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', ') + ' (a connector-like product this tool does not know)') }
+        elseif ($leg.Count) { & $lab 'has' ((@($leg | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', ') + ' (another product, not a connector this tool upgrades)') }
+        elseif ($rem.Count) { & $lab 'has' ('no connector product; services still registered: ' + ($rem -join ', ')) }
+        else { & $lab 'has' 'nothing installed' }
+    }
+    # route B: -ForceUninstallAndReinstall on a connector older than the group's installer
+    if ($rt.RouteB) {
+        if ($rt.Read -and $prodN) {
+            $short = @(@($d.Services) | Where-Object { $null -ne $_ -and [string]$_.Generation -eq [string]$rt.Generation } | ForEach-Object { ([string]$_.Key) -replace 'Service$', '' })
+            $fipsRaw = $null; if ($null -ne $d.Properties) { $fipsRaw = $d.Properties.FIPS_ENABLED }
+            $fips = $(if ($null -eq $fipsRaw) { 'not read' } elseif ([string]$fipsRaw -match '^\s*(?i)true') { 'on' } else { 'off' })
+            & $cont ('services: ' + $(if ($short.Count) { $short -join ', ' } else { 'none' }) + '      FIPS: ' + $fips)
+            & $cont ('folder  : ' + [string]$d.InstallRoot)
+            & $cont ('server  : Windows build ' + [string]$d.WindowsBuild + $(if ($d.RebootPending -eq $true) { '; a restart is pending (warning only)' } else { '' }))
+        }
+        if ($rt.MarkerIgnored) { & $lab 'note' $ignored }
+        if ($rt.Refusal) { & $lab 'route' ('REFUSED: ' + $rt.RefusalText); & $cont $stop; return $out.ToArray() }
+        & $lab 'route' "UNINSTALL, THEN FRESH INSTALL of $T (-ForceUninstallAndReinstall). Not an upgrade: nothing of the old installation is kept but the configuration file named in the fleet entry."
+        if ($rt.Rule -eq 'direct') { & $cont "An in-place upgrade to $T is listed for this version. Leave the switch off for this connector to upgrade in place." }
+        $java = @(@($d.JavaEntries) | Where-Object { $null -ne $_ })
+        $inside = @($java | Where-Object { $_.Inside -eq $true })
+        $jl = [System.Collections.Generic.List[string]]::new()
+        if (-not $inside.Count) { $jl.Add("no Java program entry was found in the connector's folder. Its OpenJDK folder is checked after the uninstall and reported if it is still there.") }
+        foreach ($j in $inside) {
+            $what = "$($j.Name) $($j.Version) in $($j.Location)"
+            if ($j.IsProductCode -ne $true) { $jl.Add("$what is not a Windows Installer product, so it is not removed; remove it by hand.") }
+            elseif ($rt.RemoveJava) { $jl.Add("$what will be uninstalled after the connector (-RemoveJava).") }
+            else { $jl.Add("$what is installed in the connector's folder. Add -RemoveJava to uninstall it after the connector.") }
+        }
+        foreach ($j in @($java | Where-Object { $_.Inside -ne $true })) { $jl.Add("$($j.Name) $($j.Version) in $(if ([string]$j.Location) { $j.Location } else { '(no location)' }) is outside the connector's folder and is left installed.") }
+        for ($i = 0; $i -lt $jl.Count; $i++) { if ($i -eq 0) { & $lab 'java' $jl[$i] } else { & $cont $jl[$i] } }
+        & $lab 'config' 'the configuration file of the fleet entry is reused. If the installer rejects it after the uninstall, no connector is installed until a new file is generated in the console; this tool cannot generate it.'
+        if ($rt.HotfixLine) { & $lab 'hotfix' $rt.HotfixLine }
+        & $lab 'applies' 'from the fleet entry - services, ports, proxy, syslog, trusted roots, PFX, FIPS, install folder.'
+        & $lab 'LOST' 'anything set by hand and not in the fleet entry - edited service .xml files (Java memory, JVM arguments), Citrix options, any other custom setting. Record them first; this tool does not restore them.'
+        if ($null -ne $rt.InReinstallList) { & $lab 'note' $(if ($rt.InReinstallList) { 'this starting version is in the list the procedure names for this route.' } else { 'this starting version is not in the list the procedure names for this route; not proven.' }) }
+        if ($rt.Unproven) { & $lab 'note' 'not proven from this version (upgrade-paths.psd1 lists it as Unproven).' }
+        return $out.ToArray()
+    }
+    # route A and plain runs
+    if ($rt.Target) { & $lab 'target' "$($rt.Target) (the group's installer)" }
+    else { & $lab 'target' "$($rt.InstallerLeaf) (its version could not be read from the fleet entry or the file name; set InstallerVersion)" }
+    $chain = @($rt.Chain)
+    if ($null -ne $data -and $rt.Kind -in 'direct', 'nodataentry', 'update', 'step', 'nopath', 'below', 'nochain') {
+        if ($rt.Kind -eq 'nodataentry') { & $lab 'path' "not checked: the path data has no entry for $T." }
+        elseif ($rt.Kind -eq 'update') { & $lab 'path' "not checked: $instV is not named in the path data; it is taken as a later update of a release that upgrades to $T." }
+        elseif ($rt.Kind -in 'below', 'nochain') { & $lab 'path' "none known from $instV to $T in upgrade-paths.psd1." }
+        else {
+            $runs = $chain; if (-not $runs.Count) { $runs = @($T) }
+            & $lab 'path' ("$instV -> " + ($runs -join ' -> ') + ". $($runs.Count) " + $(if ($runs.Count -eq 1) { 'run.' } else { 'runs.' }))
+            $entT = $null; foreach ($e in @($data.Paths)) { if ($null -ne $e -and (Test-VersionCovers ([string]$e.Version) ([string]$rt.TargetFull))) { $entT = $e; break } }
+            if ($null -ne $entT) { & $cont "(upgrade-paths.psd1; read $($entT.Read))" }
+            $last = [string]$data.OnPremises.LastVersion
+            if ($last -and @($runs | Where-Object { (ConvertTo-VersionParts $_) -and (Compare-VersionText $_ $last) -gt 0 -and -not (Test-VersionCovers $_ $last) }).Count) { & $cont "(on-premises Access: -> $last and stop)" }
+        }
+    }
+    if ($rt.HotfixLine) { & $lab 'hotfix' $rt.HotfixLine }
+    if ($rt.Kind -in 'step', 'nopath' -and $chain.Count) {
+        $w = 0; foreach ($v in $chain) { if (([string]$v).Length -gt $w) { $w = ([string]$v).Length } }
+        $fl = @($rt.FilesLine)
+        for ($i = 0; $i -lt $chain.Count; $i++) {
+            $v = ([string]$chain[$i]).PadRight($w + 1)
+            $it = $null; if ($i -lt $fl.Count) { $it = $fl[$i] }
+            if ($i -eq $chain.Count - 1) { $fileLine = $v + "the group's installer" }
+            elseif ($null -ne $it) { $fileLine = $v + (& $leafOf $it.File) + '  (StepInstallers)' }
+            elseif ($rt.Substitute -and [string]$chain[$i] -eq [string]$rt.MissingStep) { $fileLine = $v + "NOT NAMED - add it to StepInstallers (this run takes $($rt.StepVersion): $(& $leafOf $rt.StepFile))" }
+            else { $fileLine = $v + 'NOT NAMED - add it to StepInstallers' }
+            if ($i -eq 0) { & $lab 'files' $fileLine } else { & $cont $fileLine }
+        }
+    }
+    if ($rt.ServerLine) { & $lab 'server' $rt.ServerLine }
+    if ($rt.Unproven) { & $lab 'note' 'not proven from this version (upgrade-paths.psd1 lists it as Unproven).' }
+    if ($rt.MarkerIgnored) { & $lab 'note' $ignored }
+    $k = [string]$rt.Kind
+    if ($k -eq 'fresh') {
+        # the state file only where it is trusted (Locked), as in Get-ConnectorRoute
+        $mk = $null; if ($null -ne $d -and $null -ne $d.Marker -and $d.Marker.Locked -eq $true) { $mk = $d.Marker }
+        $word = ''; if ($null -ne $mk) { $word = [string]$mk.Word }
+        $when = ''
+        if ($null -ne $mk) {
+            # as the wrapper prints the time of the state file (Format-MarkerTime), in the connector's
+            # own clock: the read's TimeText; this machine's form of it only when that is missing
+            $when = [string]$mk.TimeText
+            if (-not $when) {
+                $t0 = $mk.Time
+                if ($t0 -is [datetime]) { $when = $t0.ToString('yyyy-MM-dd HH:mm:ss') }
+                else { $o = [DateTimeOffset]::MinValue; if ([DateTimeOffset]::TryParse([string]$t0, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$o)) { $when = $o.ToString('yyyy-MM-dd HH:mm:ss') } else { $when = [string]$t0 } }
+            }
+        }
+        $rv = ''; if ($null -ne $mk) { $rv = [string]$mk.RemovedVersion }
+        if ($word -eq 'restart-needed') { & $lab 'route' "no connector: the last run uninstalled $rv and stopped for a restart ($when). Fresh install of $T from the fleet entry." }
+        elseif ($word -eq 'install-failed') { & $lab 'route' "no connector: the last run uninstalled $rv and its install failed ($when). Fresh install of $T from the fleet entry." }
+        elseif ($word -eq 'uninstalling') { & $lab 'route' "no connector: the last run was uninstalling $rv and did not finish ($when). Fresh install of $T from the fleet entry." }
+        elseif ($word -eq 'upgrade-removed') { & $lab 'route' "no connector: the last run's upgrade removed $rv and failed ($when). Fresh install of $T from the fleet entry; nothing of the old installation is kept." }
+        else { & $lab 'route' "FRESH INSTALL of $T." }
+        if ($rt.ForceUninstallAndReinstall) { & $cont '-ForceUninstallAndReinstall has nothing to do here.' }
+    }
+    elseif ($k -eq 'same') {
+        & $lab 'route' "already on ${T}: nothing is installed."
+        if ($rt.ForceUninstallAndReinstall) { & $cont '-ForceUninstallAndReinstall acts only on an older connector; -ForceReinstall uninstalls and installs this one fresh.' }
+    }
+    elseif ($k -eq 'forcereinstall') { & $lab 'route' "UNINSTALL, THEN FRESH INSTALL of $T (-ForceReinstall, same version)." }
+    elseif ($k -eq 'newer') { & $lab 'route' "STOPPED: $instV is newer than the group's installer; it is not downgraded."; & $cont $stop }
+    elseif ($k -eq 'direct') { & $lab 'route' "UPGRADE IN PLACE to $T." }
+    elseif ($k -in 'nodataentry', 'update') { & $lab 'route' "UPGRADE IN PLACE to $T; the path is not checked (see path)." }
+    elseif ($k -eq 'step') {
+        $after = @($rt.NextChain)
+        $again = ''
+        if ($after.Count) { $again = ' Check the connector, then run the same command again for ' + $after[0] + (@($after | Select-Object -Skip 1 | ForEach-Object { ", and again for $_" }) -join '') + '.' }
+        & $lab 'route' "THIS RUN REACHES $($rt.StepVersion), NOT $T. There is no listed direct upgrade from $instV to $T. Two ways on:"
+        if ($rt.Substitute) { & $cont ("A. Step by step (this run): installs $($rt.StepVersion) in place ($($rt.MissingStep), the step the path names, is not named under StepInstallers)." + $again) }
+        else { & $cont ("A. Step by step (this run): installs $($rt.StepVersion) in place." + $again) }
+        & $cont $wayB
+    }
+    elseif ($k -eq 'nopath') {
+        $runs = "$($rt.StepCount) " + $(if ([int]$rt.StepCount -eq 1) { 'run' } else { 'runs' })
+        & $lab 'route' "NOT DONE AS THE RUN STANDS. There is no listed direct upgrade from $instV to $T. Two ways on:"
+        if ($rt.NoSteps) { & $cont "A. Step by step: run without -Parallel; each run takes one step ($runs)." }
+        else { & $cont "A. Step by step: name the installer of $($rt.MissingStep) under StepInstallers in the fleet file, then run the same command; each run takes one step ($runs)." }
+        & $cont $wayB
+        & $cont $stop
+    }
+    elseif ($k -in 'below', 'nochain') { & $lab 'route' "NOT DONE AS THE RUN STANDS. No step path is known to this tool from $instV. Uninstall-and-reinstall is the only route offered, and it is not proven from this version: run with -ForceUninstallAndReinstall -Connector $($rt.Host)."; & $cont $stop }
+    elseif ($k -eq 'refused') { & $lab 'route' ('REFUSED: ' + $rt.RefusalText); & $cont $stop }
+    elseif ($k -eq 'notread') { & $lab 'route' 'decided on the connector by the same rules (the path data and what it finds installed); a refusal there changes nothing.' }
+    elseif ($k -eq 'unknowntarget') { & $lab 'route' "decided on the connector: if it cannot read the installer's version either, the run is refused there (set InstallerVersion in the fleet entry)." }
+    return $out.ToArray() }
+function Write-RouteEntry { param($Route, [string[]]$Lines)
+    # Get-RouteEntryLines on the screen (or -Lines in that layout): each line masked, then wrapped
+    # (under the text of a label line, under the text of a way on, else under its own indent), in
+    # the text colour; the route lines of a connector a real run stops at in the warning colour.
+    $inRoute = $false
+    if (-not $Lines) { $Lines = @(Get-RouteEntryLines -Route $Route) }
+    foreach ($l in $Lines) {
+        $m = Protect-Text ([string]$l)
+        if ($m -match '^      \S') { $inRoute = ($m -match '^      route  :'); $hang = 15 }
+        elseif ($m -match '^ {15}[AB]\. ') { $hang = 18 }
+        else { $hang = $m.Length - $m.TrimStart().Length }
+        $c = $(if ($inRoute -and $Route.Stops) { $script:ui.Warn } else { $script:ui.Text })
+        foreach ($wl in (Get-HangingLines -Text $m -Hang $hang)) { Write-Host ($c + $wl + $script:ui.Reset) }
+    } }
+function Get-RouteNotes { param($Routes, $Data)
+    # The notes said once per run after the ROUTE entries (the build contract, 5.5), each a text
+    # that starts with 'Note', in the contract's order. Pure.
+    $out = [System.Collections.Generic.List[string]]::new()
+    $rs = @(@($Routes) | Where-Object { $null -ne $_ })
+    $steps = @($rs | Where-Object { $_.Kind -eq 'step' })
+    $routeB = @($rs | Where-Object { $_.Kind -eq 'uninstallreinstall' })
+    $svc = { param($Of) [string]$Of.Entry.Services }
+    if ($steps.Count) { $out.Add('Note: An in-place upgrade applies the settings of the fleet entry. A custom setting that is not in the fleet entry may be reset.') }
+    $seenS = [System.Collections.Generic.List[string]]::new()
+    foreach ($rt in $steps) {
+        $s = [string]$rt.StepVersion
+        if ($s -and -not $seenS.Contains($s)) { $seenS.Add($s); $out.Add("Note: A connector stepped to $s stays on $s until the next run. Whether $s works against your Access service in the meantime was not tested by this tool.") }
+    }
+    if ($null -ne $Data) {
+        $seenV = [System.Collections.Generic.List[string]]::new()
+        foreach ($rt in $rs) {
+            $v = [string]$rt.InstallsVersion
+            if (-not $v -or @($seenV | Where-Object { Test-VersionCovers $_ $v }).Count) { continue }
+            $seenV.Add($v)
+            foreach ($e in @($Data.Paths)) {
+                if ($null -eq $e -or -not (Test-VersionCovers ([string]$e.Version) $v)) { continue }
+                foreach ($n in @($e.Notes)) { if ($n) { $out.Add("Note ($v, from upgrade-paths.psd1): $n") } }
+                break
+            }
+        }
+    }
+    if (@($rs | Where-Object { $_.Kind -in 'step', 'direct', 'nodataentry', 'update' -and [string]$_.Generation -eq 'earlier' }).Count) {
+        $out.Add('Note: The existing configuration file is reused. The upgrade procedure limits the reuse of an old file (its password rules, and the release it was generated after); if the installer rejects the file, generate a new one in the Access console and run again. This tool does not generate it.') }
+    # route A: the selected User Auth connectors of one group end the run on different versions
+    $mixed = $false
+    foreach ($g in @($rs | Where-Object { $_.Kind -ne 'uninstallreinstall' -and [string]$_.EndVersion -and ((& $svc $_) -match 'UserAuthService') } | Group-Object -Property Tenant)) {
+        $ends = [System.Collections.Generic.List[string]]::new()
+        foreach ($rt in $g.Group) { $v = [string]$rt.EndVersion; if (-not @($ends | Where-Object { $_ -eq $v -or (Test-VersionCovers $_ $v) }).Count) { $ends.Add($v) } }
+        if ($ends.Count -gt 1) { $mixed = $true }
+    }
+    if ($mixed) { $out.Add('Note: Access does not support mixed versions of the User Auth service. Take all of them through the same step in the same change window.') }
+    if (@($routeB | Where-Object { (& $svc $_) -match 'UserAuthService' }).Count) { $out.Add('Note: Access does not support mixed versions of the User Auth service. Mixed versions are expected for a short time during the change; finish every User Auth connector within one change window.') }
+    if ($routeB.Count) { $out.Add('Note: The procedure this route follows restarts the server after the uninstall. This tool does not; it stops only when a restart is reported as needed.') }
+    if (@($routeB | Where-Object { (& $svc $_) -match 'KerberosAuthService|VirtualAppService' }).Count) { $out.Add('Note: The procedure this route follows says the service account for Kerberos Auth and Virtual App is in Domain Admins during the install and can be removed from it afterwards. Not tested with this tool''s silent install.') }
+    return $out.ToArray() }
+function Get-OnPremWarning { param($Data, [string[]]$Versions)
+    # The on-premises warning (the build contract, 5.6) for the highest of $Versions (what this run
+    # installs) above the path data's OnPremises.LastVersion, or '' when none is above it. A version
+    # the limit covers (a later update of that release) is not above it. Pure.
+    if ($null -eq $Data -or $null -eq $Data.OnPremises) { return '' }
+    $last = [string]$Data.OnPremises.LastVersion
+    if (-not (ConvertTo-VersionParts $last)) { return '' }
+    $top = ''
+    foreach ($v in @($Versions | Where-Object { $_ })) {
+        if (-not (ConvertTo-VersionParts $v) -or (Compare-VersionText $v $last) -le 0 -or (Test-VersionCovers $v $last)) { continue }
+        if (-not $top -or (Compare-VersionText $v $top) -gt 0) { $top = $v }
+    }
+    if (-not $top) { return '' }
+    return ("On-premises Access: this run installs $top. The path data says $last is the last connector version that supports $($Data.OnPremises.Access) (source: $($Data.OnPremises.Source)). " +
+        "If these connectors serve an on-premises Access appliance, stop at $last. This tool cannot tell whether a tenant is on-premises. Connectors of the cloud service are not concerned.") }
+function Get-RouteBTenantStops { param($Routes)
+    # The stop for -ForceUninstallAndReinstall: one connector of an Access tenant per run (the build
+    # contract, 5.8, B14). Of the routes that uninstall (Kind uninstallreinstall), two are of one
+    # tenant when they are of the same fleet entry, when their entries name the same ConfigFile
+    # (spaces around it, letter case and / against \ ignored), or when their reads found the same
+    # host in TENANT_URL (letter case ignored); and so on through any route two of them share. One
+    # STOP line for each tenant with more than one such connector, naming its fleet entries and their
+    # connectors, in plan order. Pure.
+    $rb = @(@($Routes) | Where-Object { $null -ne $_ -and [string]$_.Kind -eq 'uninstallreinstall' })
+    $n = $rb.Count
+    $keys = @(foreach ($x in $rb) {
+        $k = [System.Collections.Generic.List[string]]::new()
+        $nm = ([string]$x.Tenant).Trim().ToLowerInvariant(); if ($nm) { $k.Add("entry:$nm") }
+        $cf = ''; if ($null -ne $x.Entry) { $cf = ([string]$x.Entry.ConfigFile).Trim().Replace('/', '\').ToLowerInvariant() }
+        if ($cf) { $k.Add("config:$cf") }
+        $url = ''; if ($null -ne $x.ReadData -and $null -ne $x.ReadData.Properties) { $url = ([string]$x.ReadData.Properties.TENANT_URL).Trim() }
+        if ($url -match '^(?:[A-Za-z][A-Za-z0-9+.-]*://)?([^/:?#\s]+)') { $k.Add('host:' + $Matches[1].ToLowerInvariant()) }
+        , $k.ToArray() })
+    # each route's group: the lowest index it is joined to
+    $grp = [int[]]::new($n); for ($i = 0; $i -lt $n; $i++) { $grp[$i] = $i }
+    $top = { param([int]$i) while ($grp[$i] -ne $i) { $i = $grp[$i] }; $i }
+    for ($i = 0; $i -lt $n; $i++) {
+        for ($j = $i + 1; $j -lt $n; $j++) {
+            $ki = @($keys[$i]); $kj = @($keys[$j])
+            if (-not @($ki | Where-Object { $kj -contains $_ }).Count) { continue }
+            $a = & $top $i; $b = & $top $j
+            if ($a -ne $b) { $grp[[Math]::Max($a, $b)] = [Math]::Min($a, $b) }
+        }
+    }
+    $out = [System.Collections.Generic.List[string]]::new()
+    $done = @{}
+    for ($i = 0; $i -lt $n; $i++) {
+        $g = & $top $i
+        if ($done.ContainsKey($g)) { continue }
+        $done[$g] = $true
+        $members = @(for ($j = 0; $j -lt $n; $j++) { if ((& $top $j) -eq $g) { $rb[$j] } })
+        if ($members.Count -lt 2) { continue }
+        $names = [System.Collections.Generic.List[string]]::new()
+        foreach ($m in $members) { if (-not $names.Contains([string]$m.Tenant)) { $names.Add([string]$m.Tenant) } }
+        $parts = @(foreach ($nm in $names) { "${nm}: " + (@($members | Where-Object { [string]$_.Tenant -eq $nm } | ForEach-Object { [string]$_.Host }) -join ', ') })
+        $out.Add("STOP  -ForceUninstallAndReinstall: $($members.Count) connectors of one Access tenant would be uninstalled in one run (fleet $(if ($names.Count -eq 1) { 'entry' } else { 'entries' }) " + ($parts -join '; ') + '). Name one with -Connector; add it back and verify it before the next.')
+    }
+    return $out.ToArray() }
+function Get-RecommendedLines { param([bool]$RouteB, [bool]$KerberosStep, [bool]$HotfixApplied)
+    # The text under RECOMMENDED - not done by this tool (the build contract, 5.7), line by line as it
+    # is printed: the block for any in-place upgrade or step, the block for
+    # -ForceUninstallAndReinstall when $RouteB, and the Kerberos Auth notice when $KerberosStep (a
+    # Kerberos Auth group has a connector on an in-between step). $HotfixApplied: this run applies
+    # the hotfix on every connector it uninstalls and installs fresh, so item 11 may say that the new
+    # service files carry its line; otherwise item 11 says that this run does not apply it. Pure.
+    $l = [System.Collections.Generic.List[string]]::new()
+    foreach ($x in @(
+        '  Recommended before the run, so that sign-in and sync stay available:'
+        '  1. Move this connector out of the services it runs:'
+        '     - Directory Sync: Integrations > Directories > each directory >'
+        '       Sync Settings > Sync Host Service.'
+        '     - User Auth and Kerberos Auth: Integrations > Connector'
+        '       Authentication Methods > each method > Select Service Hosts.'
+        '     - Virtual App Collections: Resources > Virtual Apps Collections >'
+        '       each collection > Connector.'
+        '  Also, from the upgrade procedure:'
+        '  2. Take a snapshot of the connector''s virtual machine before each'
+        '     step.'
+        '  3. Check that another connector serves each service this one runs.'
+        '  4. Instead of moving it out, the procedure for an in-place upgrade'
+        '     suspends the connector''s services: Integrations > Connectors >'
+        '     the connector > Manage.'
+        '  5. Kerberos Auth behind a load balancer: take it out of the pool.'
+        '  6. Write down the order of every list before you change it, and put'
+        '     the connector back the same way after the run and your checks.'
+        '  Suspending the services is the vendor''s stated pre-check for an'
+        '  in-place upgrade. Moving the connector out of the lists is field'
+        '  practice from the upgrade guide, built on the vendor''s'
+        '  high-availability pages. Neither was tested with this tool; further'
+        '  testing is needed on what is possible.')) { $l.Add($x) }
+    if ($RouteB) {
+        $l.Add('')
+        # item 11: the hotfix line is in the new service files only where this run applies it
+        $item11 = $(if ($HotfixApplied) { @(
+            '     services (do not copy old files back: the hotfix line is in the'
+            '     new ones), then run -Mode Verify to see that the hotfix flag is'
+            '     still there; check the connector is active in the console; add'
+            '     it back to every list in the order you wrote down; return it to'
+            '     the load balancer pool.') } else { @(
+            '     services (do not copy old files back), then run -Mode Verify:'
+            '     this run does not apply the hotfix, so Verify shows its flag'
+            '     missing; check the connector is active in the console; add it'
+            '     back to every list in the order you wrote down; return it to the'
+            '     load balancer pool.') })
+        foreach ($x in @(
+            '  For the uninstall and reinstall, also from the procedure for this'
+            '  route (field practice, built from two vendor procedures):'
+            '  7. Take the snapshot before the run. Reverting it restores the'
+            '     server only, not changes made in the console.'
+            '  8. The procedure takes this connector out of every list, not only'
+            '     down the order. Directory Sync and Virtual Apps Collections: put'
+            '     another connector first AND remove this connector from the list,'
+            '     then save. Authentication methods (Kerberos included): clear it.'
+            '     Repeat for every directory, method and collection. The procedure'
+            '     then confirms that sync, each sign-in method and a virtual app'
+            '     work without it.'
+            '  9. The vendor''s uninstall procedure says to delete this connector''s'
+            '     services in the console before the uninstall: Integrations >'
+            '     Connectors > the connector > Manage > delete each service. The'
+            '     procedure says this cannot be undone and a snapshot does not'
+            '     bring the services back. This tool cannot check whether you did'
+            '     it and does not need it to run. What the console shows after a'
+            '     reinstall with or without this step was not tested with this'
+            '     tool; further testing is needed on what is possible.'
+            ' 10. Record what the reinstall loses (listed above per connector).'
+            ' 11. After the run, in the procedure''s order: apply your recorded'
+            '     edits to the service .xml files by hand and restart those') + $item11 + @(
+            ' 12. After the last connector: every connector that runs User Auth on'
+            '     the same version and the same patch.'
+            '  None of this was tested with this tool; further testing is needed.')) { $l.Add($x) }
+    }
+    if ($KerberosStep) {
+        $l.Add('')
+        foreach ($x in @(
+            '      Kerberos Auth: on a step that ends below the group''s installer'
+            '      this tool may not be able to put the PFX certificate back.'
+            '      Until the last step the connector may serve a certificate'
+            '      clients do not trust, and Kerberos sign-in through it may fail.'
+            '      Recommended: take it out of the Kerberos method''s service hosts'
+            '      and the load balancer pool first. Not tested with this tool;'
+            '      further testing is needed.')) { $l.Add($x) }
+    }
+    return $l.ToArray() }
+function Get-VerifyUpgradeLine { param($State, $T, $Data = $(if ($script:PathData) { $script:PathData.Data } else { $null }))
+    # -Mode Verify: the line under a connector's state that says what an upgrade to its group's
+    # installer takes (the build contract, 5.11); '' without the path data or without a known
+    # installer version. It never changes the colour of the connector's line. Pure.
+    if ($null -eq $Data -or $null -eq $State) { return '' }
+    $tv = Get-GroupInstallerVersion -T $T
+    if (-not $tv) { return '' }
+    $Ts = Get-DataVersionFor -Data $Data -Version $tv; if (-not $Ts) { $Ts = $tv }
+    $instV = [string]$State.InstalledVersion
+    if (-not $instV) {
+        if (@(@($State.Unknown) | Where-Object { $null -ne $_ }).Count) { return 'upgrade: refused (unknown connector-like product)' }
+        if (@(@($State.Legacy) | Where-Object { $null -ne $_ }).Count) { return 'upgrade: refused (legacy family)' }
+        if (@(@(@($State.Services) + @($State.OtherServices)) | Where-Object { $null -ne $_ }).Count) { return 'upgrade: refused (services without a product)' }
+        return "upgrade: nothing installed; a run installs $Ts fresh"
+    }
+    $In = ConvertTo-NormVersionText $instV
+    if (-not $In) { return '' }
+    $c = Compare-VersionText $tv $In
+    if ($c -lt 0) { return "upgrade: none (the installed version is newer than the group's installer, $Ts)" }
+    if ($c -eq 0) { return "upgrade: none needed (on the group's installer, $Ts)" }
+    $Iv = $(if (ConvertTo-VersionParts $instV) { $instV } else { $In })
+    $rule = Get-PathRule -Data $Data -Installed $Iv -Target $tv
+    # a path that is not checked goes straight to the group's installer: the on-premises suffix when
+    # that is above the limit (and not a later update of it), as on a chain below
+    $last = [string]$Data.OnPremises.LastVersion
+    $opT = ''; if ($last -and (ConvertTo-VersionParts $last) -and (ConvertTo-VersionParts $Ts) -and (Compare-VersionText $Ts $last) -gt 0 -and -not (Test-VersionCovers $Ts $last)) { $opT = " (on-premises Access: stop at $last; see upgrade-paths.psd1)" }
+    if ($rule -eq 'nodataentry') { return "upgrade: $instV -> ${Ts}: not checked (the path data has no entry for $Ts)$opT" }
+    if ($rule -eq 'update') { return "upgrade: $instV -> ${Ts}: not checked (a later update of a listed release)$opT" }
+    $chain = @(Get-UpgradeChain -Data $Data -Installed $Iv -Target $tv)
+    if (-not $chain.Count) {
+        $unproven = [bool]@(@($Data.Unproven.Versions) | Where-Object { $_ -and (Test-VersionCovers ([string]$_) $Iv) }).Count
+        return ("upgrade: $instV -> ${Ts}: no step path is known; only -ForceUninstallAndReinstall is offered" + $(if ($rule -eq 'below' -or $unproven) { ' (not proven from this version)' } else { '' }))
+    }
+    $line = "upgrade: $instV -> $Ts needs $($chain.Count) " + $(if ($chain.Count -eq 1) { 'step' } else { 'steps' }) + ' (' + ($chain -join ', ') + ')'
+    $last = [string]$Data.OnPremises.LastVersion
+    if ($last -and (ConvertTo-VersionParts $last) -and @($chain | Where-Object { (Compare-VersionText $_ $last) -gt 0 -and -not (Test-VersionCovers $_ $last) }).Count) { $line += " (on-premises Access: stop at $last; see upgrade-paths.psd1)" }
+    return $line }
+function Read-ConnectorWinRM { param($Session, [string]$HostName)
+    # The read of -Mode Discover over an open WinRM session (1.7.0): its script (DiscoverRemoteScript,
+    # read-only) runs in the session, and what it writes to the console is caught there, since a
+    # remote [Console]::Out does not reach this machine. Returns Host, Ok, Data and Error, as
+    # Invoke-ConnectorDiscovery does.
+    $res = [pscustomobject]@{ Host = $HostName; Ok = $false; Data = $null; Error = '' }
+    try {
+        $outText = Invoke-Command -Session $Session -ArgumentList $script:DiscoverRemoteScript -ErrorAction Stop -ScriptBlock { param($t)
+            $sw = New-Object System.IO.StringWriter; $old = [Console]::Out; [Console]::SetOut($sw)
+            try { & ([scriptblock]::Create($t)) } finally { [Console]::SetOut($old) }; $sw.ToString() }
+        $text = (@($outText) | ForEach-Object { [string]$_ }) -join "`n"
+        $cands = @(foreach ($line in ($text -split "`r?`n")) { $i = $line.IndexOf('DISCOVER_JSON:'); if ($i -ge 0) { $line.Substring($i + 14).Trim() } })
+        $data = $null
+        foreach ($j in $cands) { try { $data = $j | ConvertFrom-Json -ErrorAction Stop; if ($null -ne $data) { break } } catch { $data = $null } }
+        if ($null -ne $data) { $res.Ok = $true; $res.Data = $data }
+        elseif ($cands.Count) { $res.Error = 'the discovery result could not be read' }
+        else { $res.Error = 'the connector returned no discovery result' }
+    } catch { $res.Error = ((Protect-Text ([string]$_.Exception.Message)) -replace '\s+', ' ').Trim() }
+    return $res }
+function Get-WinRMCredentialFor { param($T)
+    # The WinRM sign-in for one tenant's connectors, asked once per run: -Credential, else the prompt
+    # the secrets loop has shown since 1.5. With -ForceUninstallAndReinstall it is asked before
+    # ROUTE and YES (1.7.0), so that each connector can be read first; the secrets loop then finds
+    # it in $creds and does not ask again.
+    $n = [string]$T.Name
+    if ($creds.ContainsKey($n)) { return $creds[$n] }
+    $c = if ($Credential) { $Credential } else { Read-UiCredential "Domain admin sign-in for tenant $n connectors:" }
+    # masked like every other password, should an error text ever echo it
+    Register-Secret $c.GetNetworkCredential().Password
+    Add-AuditAccount 'winrm' $c.UserName
+    $creds[$n] = $c
+    return $c }
+
+# >>> connector generations (the same text in the wrapper, the helper, the orchestrator and its Discover script)
+$ConnectorGenerations = @(
+    [pscustomobject]@{ Key = 'current'; Product = 'Access Connector'; Folder = 'Access Connector'; RegistryKey = 'SOFTWARE\Omnissa\Access Connector'; Services = [ordered]@{ DirectorySyncService = 'AccessDirectorySyncService'; UserAuthService = 'AccessUserAuthService'; KerberosAuthService = 'AccessKerberosAuthService'; VirtualAppService = 'AccessVirtualAppService' } }
+    [pscustomobject]@{ Key = 'earlier'; Product = 'Workspace ONE Access Connector'; Folder = 'Workspace ONE Access'; RegistryKey = 'SOFTWARE\VMware\Workspace ONE Access'; Services = [ordered]@{ DirectorySyncService = 'DirectorySyncService'; UserAuthService = 'UserAuthService'; KerberosAuthService = 'KerberosAuthService'; VirtualAppService = 'VirtualAppService' } }
+)
+$ConnectorLegacyProducts = @('VMware Identity Manager Connector')
+$ConnectorServiceFolders = [ordered]@{ DirectorySyncService = 'Directory Sync Service'; UserAuthService = 'User Auth Service'; KerberosAuthService = 'Kerberos Auth Service'; VirtualAppService = 'Virtual App Service' }
+# <<< connector generations
 $script:TenantKeys = @('Name','Installer','InstallerVersion','ExpectVersionPrefix','ConfigFile','TrustStore','Pfx','Services',
     'ServiceAccount','Syslog','ForceReinstall','Connectors','InstallDir','EnableFips','DirectorySyncPort','UserAuthPort',
     'KerberosAuthPort','VirtualAppPort','ProxyHost','ProxyPort','ProxyUser','NonProxyHosts')
@@ -2016,7 +3106,7 @@ function Get-FleetImportDefaults {
 
 function Get-FleetImportTopKeys {
     # The top-level settings an import carries from the existing fleet file into the new one.
-    return @('StagingRoot','StagingFolders','CentralLogRoot','InstallScript','JavaPatchDir') }
+    return @('StagingRoot','StagingFolders','CentralLogRoot','InstallScript','JavaPatchDir','StepInstallers') }
 
 function ConvertTo-FleetImportKey { param([string]$Name)
     # A hashtable key as data-file text: bare when it is a plain name, else quoted.
@@ -2048,10 +3138,10 @@ function ConvertTo-FleetImportLiteral { param($Value, [string]$Indent = '')
 
 function ConvertTo-FleetFileText { param($Tenants, $TopLevel, [string]$Source, [string]$Generator, [string]$Stamp)
     # The fleet file text for these entries, laid out as fleet.example.psd1, CRLF line ends.
-    # $TopLevel: the existing file's settings (of its keys, only StagingRoot, StagingFolders,
-    # CentralLogRoot, InstallScript and JavaPatchDir are carried over), or $null for a new file
-    # (CentralLogRoot and InstallScript defaults). StagingRoot, StagingFolders and JavaPatchDir are
-    # written as commented-out examples when not set. Only entry keys with values are written.
+    # $TopLevel: the existing file's settings (of its keys, only those Get-FleetImportTopKeys names
+    # are carried over), or $null for a new file (CentralLogRoot and InstallScript defaults).
+    # StagingRoot, StagingFolders, JavaPatchDir and StepInstallers are written as commented-out
+    # examples when not set. Only entry keys with values are written.
     $clean = { param($s) (([string]$s) -replace '[\x00-\x1F\x7F]', ' ').Trim() }
     $top = $TopLevel; if ($null -eq $top) { $top = Get-FleetImportDefaults }
     $carry = Get-FleetImportTopKeys
@@ -2093,6 +3183,20 @@ function ConvertTo-FleetFileText { param($Tenants, $TopLevel, [string]$Source, [
     $o.Add('    # for connector 26.05 and 26.10). Leave it out for versions that do not need it.')
     if ($topKeys -contains 'JavaPatchDir') { $o.Add('    JavaPatchDir   = ' + (ConvertTo-FleetImportLiteral $top['JavaPatchDir'] '    ')) }
     else { $o.Add("    # JavaPatchDir   = 'Installers\Java4shellPatch'") }
+    $o.Add('')
+    $o.Add('    # StepInstallers (optional): installers of in-between versions, for connectors whose')
+    $o.Add("    # version has no listed direct upgrade to their group's installer (the supported paths")
+    $o.Add('    # are in upgrade-paths.psd1 beside the scripts). Each run takes one step per connector')
+    $o.Add('    # and ends with RUN AGAIN; run the same command again. Paths are relative to the staging')
+    $o.Add('    # root; a file whose name carries no version is given as a table. Not used with')
+    $o.Add('    # -Mode Stage, and no step is taken with -Parallel.')
+    if ($topKeys -contains 'StepInstallers') { $o.Add('    StepInstallers = ' + (ConvertTo-FleetImportLiteral $top['StepInstallers'] '    ')) }
+    else {
+        $o.Add('    # StepInstallers = @(')
+        $o.Add("    #     'Installers\<installer of an in-between version>.exe'")
+        $o.Add("    #     @{ Installer = 'Installers\<installer>.exe'; InstallerVersion = '<its version>' }")
+        $o.Add('    # )')
+    }
     $o.Add('')
     $o.Add('    # Each entry below is a CONNECTOR GROUP: connectors that get the same installer,')
     $o.Add('    # configuration file, services and certificate. Usually that is every connector of')
@@ -2203,25 +3307,70 @@ $script:DiscoverRemoteScript = @'
 & {
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
-$d = [ordered]@{ Computer = $null; Fqdn = $null; InstalledVersion = $null; InstallLocation = $null; InstallRoot = $null; Services = @(); Registry = [ordered]@{}; Properties = [ordered]@{}; JavaFlag = $false; Cert = $null; Errors = @() }
+# >>> connector generations (the same text in the wrapper, the helper, the orchestrator and its Discover script)
+$ConnectorGenerations = @(
+    [pscustomobject]@{ Key = 'current'; Product = 'Access Connector'; Folder = 'Access Connector'; RegistryKey = 'SOFTWARE\Omnissa\Access Connector'; Services = [ordered]@{ DirectorySyncService = 'AccessDirectorySyncService'; UserAuthService = 'AccessUserAuthService'; KerberosAuthService = 'AccessKerberosAuthService'; VirtualAppService = 'AccessVirtualAppService' } }
+    [pscustomobject]@{ Key = 'earlier'; Product = 'Workspace ONE Access Connector'; Folder = 'Workspace ONE Access'; RegistryKey = 'SOFTWARE\VMware\Workspace ONE Access'; Services = [ordered]@{ DirectorySyncService = 'DirectorySyncService'; UserAuthService = 'UserAuthService'; KerberosAuthService = 'KerberosAuthService'; VirtualAppService = 'VirtualAppService' } }
+)
+$ConnectorLegacyProducts = @('VMware Identity Manager Connector')
+$ConnectorServiceFolders = [ordered]@{ DirectorySyncService = 'Directory Sync Service'; UserAuthService = 'User Auth Service'; KerberosAuthService = 'Kerberos Auth Service'; VirtualAppService = 'Virtual App Service' }
+# <<< connector generations
+$d = [ordered]@{ Computer = $null; Fqdn = $null; InstalledVersion = $null; InstallLocation = $null; InstallRoot = $null; Services = @(); Registry = [ordered]@{}; Properties = [ordered]@{}; JavaFlag = $false; Cert = $null; Errors = @(); Generation = ''; ProductName = ''; ProductCode = ''; KeyIsProductCode = $false; Products = @(); Legacy = @(); Unknown = @(); OtherServices = @(); JavaEntries = @(); WindowsBuild = 0; LastBoot = ''; RebootPending = $false; Marker = $null }
 $fail = { param([string]$Where, $Err)
     $m = ''
     try { $m = ([string]$Err.Exception.Message -replace '\s+', ' ').Trim() } catch { }
     if ($m.Length -gt 200) { $m = $m.Substring(0, 200) }
     $d.Errors += ($Where + ': ' + $m) }
+# a version text as its numbers ($null when it is not one), and whether one version text is
+# higher than another (one that is not a version is lower than any that is)
+$vparts = { param([string]$t)
+    $t = ([string]$t).Trim()
+    if ($t -notmatch '^\d+(\.\d+)+$') { return $null }
+    $o = @(); foreach ($p in $t.Split('.')) { $o += [int]$p }
+    return ,$o }
+$vhigher = { param([string]$a, [string]$b)
+    $x = & $vparts $a; $y = & $vparts $b
+    if ($null -eq $x) { return $false }
+    if ($null -eq $y) { return $true }
+    $n = [Math]::Max($x.Count, $y.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        $p = 0; if ($i -lt $x.Count) { $p = $x[$i] }
+        $q = 0; if ($i -lt $y.Count) { $q = $y[$i] }
+        if ($p -gt $q) { return $true }
+        if ($p -lt $q) { return $false }
+    }
+    return $false }
+$codeRx = '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$'
+$cur = $null; foreach ($g in $ConnectorGenerations) { if ($g.Key -eq 'current') { $cur = $g } }
 try {
     # ---- this server
     try { $d.Computer = [string]$env:COMPUTERNAME } catch { }
     try { if ($env:COMPUTERNAME) { $d.Fqdn = ([string]([System.Net.Dns]::GetHostEntry($env:COMPUTERNAME)).HostName).ToLower() } } catch { & $fail 'dns' $_ }
+    try { $d.LastBoot = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime.ToString('o') } catch { }
+    try { $d.RebootPending = [bool](Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') } catch { }
     # ---- the 64-bit and 32-bit views of HKLM (opened read-only)
     $hives = @()
     foreach ($rv in @('Registry64', 'Registry32')) {
         try { $hives += [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]$rv) } catch { & $fail ('registry ' + $rv) $_ }
     }
-    # ---- version and folder from the uninstall entry named Access Connector (three values only)
-    $hit = $false
+    # ---- the Windows build: CurrentBuildNumber in the registry first, then CIM, then .NET
+    # ([Environment]::OSVersion depends on the manifest of the program it runs in, over WinRM
+    # wsmprovhost.exe)
     foreach ($hv in $hives) {
-        if ($hit) { break }
+        if ($d.WindowsBuild -gt 0) { break }
+        $wk = $null
+        try {
+            $wk = $hv.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion')
+            if ($wk) { $bn = [string]$wk.GetValue('CurrentBuildNumber'); if ($bn -match '^\d+$') { $d.WindowsBuild = [int]$bn } }
+        } catch { } finally { if ($wk) { $wk.Close() } }
+    }
+    if ($d.WindowsBuild -le 0) { try { $bn = [string](Get-CimInstance -ClassName Win32_OperatingSystem).BuildNumber; if ($bn -match '^\d+$') { $d.WindowsBuild = [int]$bn } } catch { } }
+    if ($d.WindowsBuild -le 0) { try { $d.WindowsBuild = [int][Environment]::OSVersion.Version.Build } catch { } }
+    # ---- uninstall entries of both views: the connector products of the two generations, the
+    # legacy family, other connector-like products of the two vendors, and Java programs. Name,
+    # version, folder, publisher and key name only; the uninstall string is never read.
+    $prods = @(); $java = @(); $keysSeen = @{}
+    foreach ($hv in $hives) {
         $un = $null
         try {
             $un = $hv.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
@@ -2230,23 +3379,46 @@ try {
                     $ek = $null
                     try {
                         $ek = $un.OpenSubKey($sub)
-                        if ($ek -and ([string]$ek.GetValue('DisplayName') -eq 'Access Connector')) {
-                            $d.InstalledVersion = [string]$ek.GetValue('DisplayVersion')
-                            $d.InstallLocation = [string]$ek.GetValue('InstallLocation')
-                            $hit = $true
+                        if ($ek) {
+                            $dn = [string]$ek.GetValue('DisplayName')
+                            $row = $null
+                            foreach ($g in $ConnectorGenerations) { if ($dn -and $dn -eq $g.Product) { $row = $g } }
+                            if ($row) {
+                                if (-not $keysSeen.ContainsKey($sub)) { $keysSeen[$sub] = $true; $prods += [pscustomobject]@{ Name = $dn; Version = [string]$ek.GetValue('DisplayVersion'); Generation = $row.Key; IsProductCode = [bool]($sub -match $codeRx); Key = $sub; Location = [string]$ek.GetValue('InstallLocation') } }
+                            }
+                            elseif ($dn -and $ConnectorLegacyProducts -contains $dn) { $d.Legacy += [pscustomobject]@{ Name = $dn; Version = [string]$ek.GetValue('DisplayVersion') } }
+                            else {
+                                $other = $false
+                                if ($dn -match '(?i)connector') {
+                                    $pub = [string]$ek.GetValue('Publisher')
+                                    if ($pub -match '^(?i)\s*(VMware|Omnissa)\b') { $other = $true; $d.Unknown += [pscustomobject]@{ Name = $dn; Version = [string]$ek.GetValue('DisplayVersion'); Publisher = $pub } }
+                                }
+                                if ((-not $other) -and ($dn -match '(?i)\b(Java|JRE|OpenJDK|JDK)\b')) { $java += [pscustomobject]@{ Name = $dn; Version = [string]$ek.GetValue('DisplayVersion'); Location = [string]$ek.GetValue('InstallLocation'); IsProductCode = [bool]($sub -match $codeRx) } }
+                            }
                         }
                     } catch { } finally { if ($ek) { $ek.Close() } }
-                    if ($hit) { break }
                 }
             }
         } catch { & $fail 'uninstall entries' $_ } finally { if ($un) { $un.Close() } }
     }
-    # ---- the connector's own registry key: these value names only, each read by name
+    # ---- the connector: the product of the table with the highest version (its generation counts)
+    $top = $null
+    foreach ($p in $prods) { if ($null -eq $top -or (& $vhigher $p.Version $top.Version)) { $top = $p } }
+    $gen = $null
+    if ($top) {
+        $d.InstalledVersion = $top.Version; $d.InstallLocation = $top.Location
+        $d.Generation = $top.Generation; $d.ProductName = $top.Name; $d.ProductCode = $top.Key; $d.KeyIsProductCode = $top.IsProductCode
+        foreach ($g in $ConnectorGenerations) { if ($g.Key -eq $top.Generation) { $gen = $g } }
+        $d.Products += [pscustomobject]@{ Name = $top.Name; Version = $top.Version; Generation = $top.Generation; IsProductCode = $top.IsProductCode }
+    }
+    foreach ($p in $prods) { if (-not [object]::ReferenceEquals($p, $top)) { $d.Products += [pscustomobject]@{ Name = $p.Name; Version = $p.Version; Generation = $p.Generation; IsProductCode = $p.IsProductCode } } }
+    $regRow = $gen; if (-not $regRow) { $regRow = $cur }
+    # ---- the connector's own registry key (of its generation): these value names only, each read by name
     $allowR = @('WS1_SYSLOG_HOSTNAME', 'IS_NET_API_LOGON_USERNAME', 'InstallDir', 'WS1_INSTALLED_SERVICES')
     foreach ($hv in $hives) {
         $ak = $null
         try {
-            $ak = $hv.OpenSubKey('SOFTWARE\Omnissa\Access Connector')
+            $ak = $hv.OpenSubKey($regRow.RegistryKey)
             if ($ak) {
                 foreach ($vn in $allowR) {
                     if ($vn -match 'PASS') { continue }
@@ -2257,26 +3429,49 @@ try {
         } catch { & $fail 'connector registry' $_ } finally { if ($ak) { $ak.Close() } }
         if ($d.Registry.Count) { break }
     }
-    # ---- the four connector services: state and the account each runs as
-    $svcMap = [ordered]@{ DirectorySyncService = 'AccessDirectorySyncService'; UserAuthService = 'AccessUserAuthService'; KerberosAuthService = 'AccessKerberosAuthService'; VirtualAppService = 'AccessVirtualAppService' }
-    $folderMap = @{ DirectorySyncService = 'Directory Sync Service'; UserAuthService = 'User Auth Service'; KerberosAuthService = 'Kerberos Auth Service'; VirtualAppService = 'Virtual App Service' }
-    $svcList = @(); $imagePaths = @()
-    foreach ($key in $svcMap.Keys) {
-        $sName = $svcMap[$key]; $state = $null; $account = $null
-        try {
-            $ci = Get-CimInstance -ClassName Win32_Service -Filter ("Name='" + $sName + "'")
-            if ($ci) { $state = [string]$ci.State; $account = [string]$ci.StartName; if ($ci.PathName) { $imagePaths += [string]$ci.PathName } }
-        } catch { & $fail ('service ' + $sName) $_ }
-        if (-not $state) { try { $gs = Get-Service -Name $sName; if ($gs) { $state = [string]$gs.Status } } catch { } }
-        if ($state) { $svcList += [pscustomobject]@{ Key = $key; Name = $sName; Status = $state; StartName = $account } }
+    # ---- the connector services of both generations: state, the account each runs as, its program
+    $svcList = @(); $svcPaths = @(); $tableNames = @()
+    foreach ($g in $ConnectorGenerations) {
+        foreach ($key in $g.Services.Keys) {
+            $sName = $g.Services[$key]; $tableNames += $sName; $state = $null; $account = $null
+            try {
+                $ci = Get-CimInstance -ClassName Win32_Service -Filter ("Name='" + $sName + "'")
+                if ($ci) { $state = [string]$ci.State; $account = [string]$ci.StartName; if ($ci.PathName) { $svcPaths += [pscustomobject]@{ Generation = $g.Key; Path = [string]$ci.PathName } } }
+            } catch { & $fail ('service ' + $sName) $_ }
+            if (-not $state) { try { $gs = Get-Service -Name $sName; if ($gs) { $state = [string]$gs.Status } } catch { } }
+            if ($state) { $svcList += [pscustomobject]@{ Key = $key; Name = $sName; Status = $state; StartName = $account; Generation = $g.Key } }
+        }
     }
     $d.Services = $svcList
-    # ---- the install folder: the uninstall entry, a service's program path, else the default
+    # ---- other services that run from a connector folder: name, state and that folder
+    $folderRx = ''
+    foreach ($g in $ConnectorGenerations) { if ($folderRx) { $folderRx += '|' }; $folderRx += [regex]::Escape($g.Folder) }
+    try {
+        foreach ($s in @(Get-CimInstance -ClassName Win32_Service | Where-Object { $_.PathName -and ([string]$_.PathName -match ('(?i)\\(' + $folderRx + ')\\')) })) {
+            if ($tableNames -contains [string]$s.Name) { continue }
+            $folder = ''
+            if ([string]$s.PathName -match ('(?i)^"?(.*?\\(' + $folderRx + '))\\')) { $folder = $Matches[1] }
+            $d.OtherServices += [pscustomobject]@{ Name = [string]$s.Name; Status = [string]$s.State; Folder = $folder }
+        }
+    } catch { & $fail 'other services' $_ }
+    # ---- the install folder of the connector's generation: from a program path of one of its
+    # services, else its uninstall entry's folder (when that holds Support), else the usual place;
+    # with no connector installed, the usual place of the current generation
     $root = 'C:\Program Files\Access Connector'
-    $cands = @()
-    if ($d.InstallLocation) { $cands += (Join-Path $d.InstallLocation 'Access Connector'); $cands += ([string]$d.InstallLocation).TrimEnd('\') }
-    foreach ($ip in $imagePaths) { if ($ip -match '^"?(.*?\\Access Connector)\\') { $cands += $Matches[1] } }
-    foreach ($c in $cands) { try { if ($c -and ($c -match '\\Access Connector$') -and (Test-Path -LiteralPath (Join-Path $c 'Support'))) { $root = $c; break } } catch { } }
+    if ($gen) {
+        $found = $null
+        foreach ($sp in $svcPaths) {
+            if ($found -or $sp.Generation -ne $gen.Key) { continue }
+            if ([string]$sp.Path -match ('^"?(.*?\\' + [regex]::Escape($gen.Folder) + ')\\')) { $cand = $Matches[1]; try { if (Test-Path -LiteralPath $cand -PathType Container) { $found = $cand } } catch { } }
+        }
+        if ((-not $found) -and $d.InstallLocation) {
+            $il = ([string]$d.InstallLocation).TrimEnd('\')
+            $cand = $il; if ($il -notmatch ('\\' + [regex]::Escape($gen.Folder) + '$')) { $cand = Join-Path $il $gen.Folder }
+            try { if (Test-Path -LiteralPath (Join-Path $cand 'Support')) { $found = $cand } } catch { }
+        }
+        if (-not $found) { $found = Join-Path 'C:\Program Files' $gen.Folder }
+        $root = $found
+    }
     $d.InstallRoot = $root
     # ---- install.properties: a line is kept only when its NAME is one of these
     $allowP = @('INSTALL_DIR', 'TENANT_URL', 'TRUST_CERTS', 'SYSLOG_CONFIGURATIONS', 'PROXY_HOST', 'PROXY_PORT', 'PROXY_USER', 'NON_PROXY_HOSTS', 'FIPS_ENABLED', 'DIRECTORY_SYNC_SVC_PORT', 'USER_AUTH_SVC_PORT', 'KERBEROS_AUTH_SVC_PORT', 'VIRTUAL_APP_SYNC_SVC_PORT')
@@ -2294,14 +3489,65 @@ try {
         }
     } catch { & $fail 'install.properties' $_ }
     # ---- the Java4Shell patch flag in the service settings files
-    foreach ($key in $folderMap.Keys) {
+    foreach ($key in $ConnectorServiceFolders.Keys) {
         try {
-            $xf = Join-Path (Join-Path $root $folderMap[$key]) ($key + '.xml')
+            $xf = Join-Path (Join-Path $root $ConnectorServiceFolders[$key]) ($key + '.xml')
             if ((Test-Path -LiteralPath $xf -PathType Leaf) -and (Select-String -LiteralPath $xf -Pattern 'UseBASE64Intrinsics' -SimpleMatch -Quiet)) { $d.JavaFlag = $true }
         } catch { & $fail ($key + '.xml') $_ }
     }
+    # ---- Java programs, and whether each is installed inside the connector's folder (a path with a
+    # '.' or '..' part counts as outside it, as in the installer script's Test-InsideFolder)
+    $rootN = ([string]$root).Trim().Trim('"').TrimEnd('\') + '\'
+    $dotRx = '(^|\\)\.{1,2}(\\|$)'
+    foreach ($j in $java) {
+        $loc = ([string]$j.Location).Trim().Trim('"')
+        $inside = $false
+        if ($loc -and ($loc -notmatch $dotRx) -and ($rootN -notmatch $dotRx)) { $inside = ($loc.TrimEnd('\') + '\').StartsWith($rootN, [StringComparison]::OrdinalIgnoreCase) }
+        $d.JavaEntries += [pscustomobject]@{ Name = $j.Name; Version = $j.Version; Location = [string]$j.Location; IsProductCode = $j.IsProductCode; Inside = $inside }
+    }
+    # ---- what the last run of this tool on this server noted (the installer script's state file):
+    # these fields only; TimeText, its time as that script prints it (this server's clock); Locked,
+    # whether that script trusts the file: its folder no link, owned by Administrators or SYSTEM, with
+    # inheritance off and only Allow entries for those two, and the file no link (read from the
+    # attributes and the folder's ACL only). A link, the folder or the file, is never followed: the
+    # file is then not read, and only Locked (false) is sent with the fields empty.
+    if ($env:ProgramData) {
+        try {
+            $sd = Join-Path $env:ProgramData 'AccessConnectorUpgradeState'
+            $mf = Join-Path $sd 'last-change.json'
+            if (Test-Path -LiteralPath $mf -PathType Leaf) {
+                $rpa = [IO.FileAttributes]::ReparsePoint
+                $isLink = $true
+                try { $isLink = ((((New-Object System.IO.DirectoryInfo $sd).Attributes -band $rpa) -ne 0) -or (((New-Object System.IO.FileInfo $mf).Attributes -band $rpa) -ne 0)) } catch { }
+                $mo = $null
+                if (-not $isLink) { $mo = ConvertFrom-Json -InputObject ([string](Get-Content -LiteralPath $mf -Raw)) }
+                if ($isLink -or $null -ne $mo) {
+                    $mk = [ordered]@{}
+                    foreach ($mn in @('Word', 'Time', 'Route', 'RemovedVersion', 'RemovedGeneration', 'RestartReason', 'UninstallExit', 'JavaLeft')) {
+                        $mp = $null; if ($null -ne $mo) { $mp = $mo.PSObject.Properties[$mn] }
+                        if ($mp) { $mk[$mn] = $mp.Value } else { $mk[$mn] = $null }
+                    }
+                    $mk['TimeText'] = ''
+                    if ([string]$mk['Time']) { try { $mk['TimeText'] = ([datetime]$mk['Time']).ToString('yyyy-MM-dd HH:mm:ss') } catch { } }
+                    $lk = $false
+                    if (-not $isLink) {
+                        try {
+                            $acl = Get-Acl -LiteralPath $sd
+                            $two = @('S-1-5-32-544', 'S-1-5-18')
+                            $lk = (($two -contains [string]$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) -and [bool]$acl.AreAccessRulesProtected)
+                            foreach ($ar in @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))) {
+                                if (($two -notcontains [string]$ar.IdentityReference.Value) -or ([string]$ar.AccessControlType -ne 'Allow')) { $lk = $false }
+                            }
+                        } catch { $lk = $false }
+                    }
+                    $mk['Locked'] = $lk
+                    $d.Marker = $mk
+                }
+            }
+        } catch { & $fail 'state file' $_ }
+    }
     # ---- the certificate Kerberos Auth serves (only while it runs): its own TLS 1.2 handshake
-    if (@($svcList | Where-Object { $_.Key -eq 'KerberosAuthService' -and $_.Status -eq 'Running' }).Count) {
+    if (@($svcList | Where-Object { $_.Key -eq 'KerberosAuthService' -and $_.Status -eq 'Running' -and $_.Generation -eq $regRow.Key }).Count) {
         $port = 443
         try {
             $ap = Join-Path $root 'Kerberos Auth Service\conf\application.properties'
@@ -2563,7 +3809,7 @@ function ConvertTo-DiscoveredRows { param($Results, [string]$StagingRoot, [strin
         if (-not $dir) { $dir = & $str $reg 'InstallDir' }
         if (-not $dir) { $dir = & $str $data 'InstallLocation' }
         if ($dir -match '\\\\|\\:') { $dir = ($dir -replace '\\\\', '\') -replace '\\:', ':' }
-        $dir = ($dir.TrimEnd('\', '/') -replace '(?i)[\\/]+Access Connector$', '').TrimEnd('\', '/')
+        $dir = ($dir.TrimEnd('\', '/') -replace '(?i)[\\/]+(Access Connector|Workspace ONE Access)$', '').TrimEnd('\', '/')
         if ($dir -match '^[A-Za-z]:$') { $dir += '\' }
         if ($dir -ieq 'C:\Program Files') { $dir = '' }
         $row['InstallDir'] = $dir
@@ -2603,7 +3849,16 @@ function ConvertTo-DiscoveredRows { param($Results, [string]$StagingRoot, [strin
         $nDiff = 0
         $notes = [System.Collections.Generic.List[string]]::new()
         $ver = & $str $data 'InstalledVersion'
-        if ($ver) { $notes.Add("installed $ver") } elseif (-not $svc.Count) { $notes.Add('no Access Connector found') }
+        # 1.7.0: the earlier generation shows its product name; with no connector product, a product
+        # of the legacy family, an unknown connector-like product, or services left without a product
+        $legacyL = @(@(& $get $data 'Legacy') | Where-Object { $null -ne $_ })
+        $unknownL = @(@(& $get $data 'Unknown') | Where-Object { $null -ne $_ })
+        $leftSvc = @(@(@(& $get $data 'Services') + @(& $get $data 'OtherServices')) | Where-Object { $null -ne $_ } | ForEach-Object { & $str $_ 'Name' } | Where-Object { $_ })
+        if ($ver) { $notes.Add("installed $ver" + $(if ((& $str $data 'Generation') -eq 'earlier' -and (& $str $data 'ProductName')) { ' (' + (& $str $data 'ProductName') + ')' } else { '' })) }
+        elseif ($legacyL.Count) { $notes.Add((& $str $legacyL[0] 'Name') + ' ' + (& $str $legacyL[0] 'Version') + ' found: another product, not a connector this tool upgrades') }
+        elseif (-not $svc.Count -and -not $unknownL.Count -and -not $leftSvc.Count) { $notes.Add('no Access Connector found') }
+        if (-not $ver -and $unknownL.Count) { $notes.Add('a connector-like product this tool does not know is installed: ' + (& $str $unknownL[0] 'Name') + ' ' + (& $str $unknownL[0] 'Version')) }
+        if (-not $ver -and $leftSvc.Count) { $notes.Add('connector services are registered but no connector product: ' + ($leftSvc -join ', ')) }
         if ($tenantHost) { $notes.Add("tenant $tenantHost") }
         $fill = @(foreach ($k in 'Installer','ConfigFile','Services') { if (-not $row[$k]) { $k } })
         if ($needAcct -and -not $row['ServiceAccount']) { $fill += 'ServiceAccount' }
@@ -2722,7 +3977,7 @@ function Export-DiscoveredCsv { param($Rows, [string]$Path)
 function Invoke-FleetImport {
     # -ImportFleet: spreadsheet (csv, txt, tsv, xlsx) -> checked -> fleet file. Contacts no connector.
     $src = $ImportFleet
-    foreach ($n in 'Mode','Tenant','Connector','ForceReinstall','Reapply','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','SshUser','SshKey','RemoteStageDir','Credential','RunAsCredential','Authentication','Parallel','ParallelTenants','ContinueOtherTenants','ExportCsv') {
+    foreach ($n in 'Mode','Tenant','Connector','ForceReinstall','ForceUninstallAndReinstall','RemoveJava','Reapply','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','SshUser','SshKey','RemoteStageDir','Credential','RunAsCredential','Authentication','Parallel','ParallelTenants','ContinueOtherTenants','ExportCsv') {
         if ($script:Supplied.Contains($n)) { Say "[ignored] -$n has no effect with -ImportFleet." 'WARN' } }
     if ($Fleet -and $script:Supplied.Contains('FleetConfig')) { Say '[ignored] -Fleet: -FleetConfig names the file directly.' 'WARN' }
     if ($DryRun -and $script:Supplied.Contains('Yes')) { Say '[ignored] -Yes: -DryRun writes nothing, so there is nothing to confirm.' 'WARN' }
@@ -2753,8 +4008,9 @@ function Invoke-FleetImport {
         $top = [ordered]@{}
         $oldNames = @(@($old.Tenants) | ForEach-Object { [string]$_.Name } | Where-Object { $_ })
         $oldByName = @{}; foreach ($ot in @($old.Tenants)) { if ($ot.Name) { $oldByName[[string]$ot.Name] = $ot } }
-        foreach ($k in 'StagingRoot','StagingFolders','CentralLogRoot','InstallScript','JavaPatchDir') { if ($old.ContainsKey($k)) { $top[$k] = $old[$k] } }
-        $drop = @($old.Keys | Where-Object { $_ -notin 'StagingRoot','StagingFolders','CentralLogRoot','InstallScript','JavaPatchDir','Tenants' })
+        $carry = @(Get-FleetImportTopKeys)
+        foreach ($k in $carry) { if ($old.ContainsKey($k)) { $top[$k] = $old[$k] } }
+        $drop = @($old.Keys | Where-Object { $_ -notin @($carry + 'Tenants') })
         if ($drop.Count) { Say ("[note] The existing fleet file has setting(s) the tool does not use, which the new file leaves out: " + ($drop -join ', ')) 'WARN' }
     }
     $root = if ($top -and $top.StagingRoot) { [string]$top.StagingRoot } else { Split-Path -Parent $script:Here }
@@ -2915,7 +4171,13 @@ function Invoke-FleetDiscover { param([string]$FleetFile, [string]$FleetWhy)
             $svc = @(@($d.Services) | ForEach-Object { ([string]$_.Key) -replace 'Service$', '' }) -join ','
             $tenantHost = ''; try { if ($d.Properties.TENANT_URL) { $tenantHost = ([uri][string]$d.Properties.TENANT_URL).Host } } catch { }
             $acct = [string]$d.Registry.IS_NET_API_LOGON_USERNAME
-            $parts = @(if ($d.InstalledVersion) { "v$($d.InstalledVersion)" }; if ($svc) { $svc } else { 'no Access Connector found' })
+            # 1.7.0: as the draft's notes, for the earlier generation and when no connector product is there
+            $legacyD = @(@($d.Legacy) | Where-Object { $null -ne $_ }); $unknownD = @(@($d.Unknown) | Where-Object { $null -ne $_ })
+            $leftD = @(@(@($d.Services) + @($d.OtherServices)) | Where-Object { $null -ne $_ -and [string]$_.Name } | ForEach-Object { [string]$_.Name })
+            $parts = @(if ($d.InstalledVersion) { "v$($d.InstalledVersion)" + $(if ([string]$d.Generation -eq 'earlier' -and [string]$d.ProductName) { " ($($d.ProductName))" } else { '' }) }
+                if ($svc) { $svc } elseif (-not $d.InstalledVersion -and $legacyD.Count) { "$($legacyD[0].Name) $($legacyD[0].Version) found: another product, not a connector this tool upgrades" } elseif (-not ($unknownD.Count -or $leftD.Count)) { 'no Access Connector found' })
+            if (-not $d.InstalledVersion -and $unknownD.Count) { $parts += "a connector-like product this tool does not know is installed: $($unknownD[0].Name) $($unknownD[0].Version)" }
+            if (-not $d.InstalledVersion -and $leftD.Count) { $parts += 'connector services are registered but no connector product: ' + ($leftD -join ', ') }
             if ($tenantHost) { $parts += "tenant $tenantHost" }; if ($acct) { $parts += "account $acct" }
             $errs = @(@($d.Errors) | Where-Object { $_ })
             if ($errs.Count) { Say ("{0}`n{1}`nnot read: {2}" -f $x.Host, ($parts -join ' | '), ($errs -join ' / ')) 'WARN' }
@@ -2948,7 +4210,7 @@ function Invoke-FleetDiscover { param([string]$FleetFile, [string]$FleetWhy)
         # (staging root, patch folder ...) and no groups; the import carries those settings over.
         $srcFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($FleetFile)
         $newFile = Join-Path (Split-Path -Parent $srcFull) ("fleet.discovered_{0}.psd1" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
-        $topKeys = [ordered]@{}; foreach ($k in 'StagingRoot','StagingFolders','CentralLogRoot','InstallScript','JavaPatchDir') { if ($script:FleetData.ContainsKey($k)) { $topKeys[$k] = $script:FleetData[$k] } }
+        $topKeys = [ordered]@{}; foreach ($k in @(Get-FleetImportTopKeys)) { if ($script:FleetData.ContainsKey($k)) { $topKeys[$k] = $script:FleetData[$k] } }
         try {
             $skel = ConvertTo-FleetFileText -Tenants @() -TopLevel $topKeys -Source (Split-Path -Leaf $srcFull) -Generator "$($script:Name) $($script:Version)" -Stamp (Get-Date -Format 'yyyy-MM-dd HH:mm')
             [IO.File]::WriteAllText($newFile, $skel, [Text.UTF8Encoding]::new($false))
@@ -2998,6 +4260,9 @@ $Mode = $canon[0]
 $canon = @($script:AuthNames | Where-Object { $_ -eq $Authentication })
 if (-not $canon.Count) { Stop-Run ("-Authentication $Authentication is not one of: " + ($script:AuthNames -join ', ') + '. Nothing was contacted.') 'args' }
 $Authentication = $canon[0]
+# -RemoveJava acts only in the uninstall -ForceUninstallAndReinstall makes (1.7.0): alone it stops
+# every mode, -ImportFleet included, before anything is read or contacted.
+if ($RemoveJava -and -not $ForceUninstallAndReinstall) { Stop-Run 'STOP  -RemoveJava is only valid together with -ForceUninstallAndReinstall. Nothing was contacted.' 'args' }
 
 # A spreadsheet to turn into a fleet file: no connector is contacted, nothing else runs.
 if ($script:Supplied.Contains('ImportFleet')) {
@@ -3038,8 +4303,8 @@ if ($FleetConfig -and -not (Test-Path -LiteralPath $FleetConfig -PathType Leaf))
 $warn = [System.Collections.Generic.List[string]]::new()
 if ($Mode -notin 'WinRM','RepairKeytab') { foreach ($n in 'Credential','Authentication') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n applies only to -Mode WinRM.") } } }
 if ($Mode -ne 'RepairCertificate' -and $script:Supplied.Contains('Reapply')) { $warn.Add('[ignored] -Reapply applies only to -Mode RepairCertificate.') }
-if ($Mode -eq 'RepairCertificate') { foreach ($n in 'ForceReinstall','SkipJavaPatch','SkipDomainCheck','Parallel','ParallelTenants','RunAsCredential') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode RepairCertificate.") } } }
-if ($Mode -eq 'RepairKeytab') { foreach ($n in 'ForceReinstall','SkipJavaPatch','SkipDomainCheck','Parallel','ParallelTenants','Credential','Authentication') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode RepairKeytab.") } } }
+if ($Mode -eq 'RepairCertificate') { foreach ($n in 'ForceReinstall','ForceUninstallAndReinstall','RemoveJava','SkipJavaPatch','SkipDomainCheck','Parallel','ParallelTenants','RunAsCredential') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode RepairCertificate.") } } }
+if ($Mode -eq 'RepairKeytab') { foreach ($n in 'ForceReinstall','ForceUninstallAndReinstall','RemoveJava','SkipJavaPatch','SkipDomainCheck','Parallel','ParallelTenants','Credential','Authentication') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode RepairKeytab.") } } }
 if ($Mode -eq 'WinRM')  { foreach ($n in 'SshUser','SshKey') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n applies only to SSH, Stage and Verify modes.") } } }
 if ($Mode -in 'Verify','Stage') { if ($script:Supplied.Contains('RunAsCredential')) { $warn.Add("[ignored] -RunAsCredential has no effect with -Mode $Mode.") } }
 # Only an upgrade can skip the run-as task (RepairKeytab always uses it and ignores -SkipDomainCheck,
@@ -3049,7 +4314,7 @@ if (($Mode -in 'SSH','WinRM') -and $script:Supplied.Contains('RunAsCredential'))
     elseif ($Mode -eq 'WinRM' -and $Authentication -eq 'CredSSP') { $warn.Add('[ignored] -RunAsCredential: with -Authentication CredSSP the upgrade runs in the WinRM session itself, not as a task.') }
 }
 if ($DryRun -and ($Mode -in 'SSH','WinRM','RepairKeytab','RepairCertificate') -and $script:Supplied.Contains('Yes')) { $warn.Add('[ignored] -Yes: a dry run asks no confirmation.') }
-if ($Mode -eq 'Verify') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','Yes','ContinueOtherTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Verify.") } } }
+if ($Mode -eq 'Verify') { foreach ($n in 'DryRun','ForceReinstall','ForceUninstallAndReinstall','RemoveJava','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','Yes','ContinueOtherTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Verify.") } } }
 if ($Mode -eq 'Stage')  { foreach ($n in 'Yes','ContinueOtherTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Stage.") } }
     if ($DryRun) { $warn.Add('[note] -DryRun with -Mode Stage writes a dry-run job; Run-Upgrade.cmd will then only pre-flight.') } }
 if ($Mode -in 'Verify','Stage') { foreach ($n in 'Parallel','ParallelTenants') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode $Mode.") } } }
@@ -3059,11 +4324,41 @@ if ($Parallel -and $ParallelTenants) { $warn.Add('[ignored] -ParallelTenants: -P
 # -ContinueOtherTenants: the line above names -Parallel as ignored there)
 if ($Parallel -and $ContinueOtherTenants -and $Mode -notin 'RepairKeytab','RepairCertificate') { $warn.Add('[ignored] -ContinueOtherTenants: with -Parallel everything starts together, so there is nothing left to stop; a WinRM sign-in that a connector refuses, or a domain admin account that cannot start the task, stops every connector not yet started.') }
 if ($DryRun -and $ForceReinstall) { $warn.Add('[note] -ForceReinstall with -DryRun only changes the planned action shown; nothing is uninstalled.') }
-if ($Mode -eq 'Discover') { foreach ($n in 'DryRun','ForceReinstall','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','Yes','ContinueOtherTenants','Parallel','ParallelTenants','RunAsCredential','RemoteStageDir') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Discover.") } } }
+if ($Mode -eq 'Discover') { foreach ($n in 'DryRun','ForceReinstall','ForceUninstallAndReinstall','RemoveJava','SkipJavaPatch','SkipDomainCheck','AllowPasswordsInEventLog','Yes','ContinueOtherTenants','Parallel','ParallelTenants','RunAsCredential','RemoteStageDir') { if ($script:Supplied.Contains($n)) { $warn.Add("[ignored] -$n has no effect with -Mode Discover.") } } }
 if ($Mode -ne 'Discover' -and $script:Supplied.Contains('ExportCsv')) { $warn.Add('[ignored] -ExportCsv applies only to -Mode Discover.') }
 if ($Mode -ne 'Discover' -and ($RemoteStageDir -split '\\')[-1] -ne 'AccessConnectorUpdate') { $warn.Add("[note] -RemoteStageDir: only a folder named AccessConnectorUpdate is locked to Administrators and SYSTEM, so $RemoteStageDir keeps the permissions it inherits. Make sure only administrators can read or change it.") }
 if ($SkipJavaPatch -and -not $DryRun -and $Mode -notin 'Verify','Discover') { $warn.Add('[note] -SkipJavaPatch: an upgrade may reset the service XML files, leaving the connector without the Java4Shell patch.') }
+# -ForceUninstallAndReinstall (1.7.0): its STOPs before any line above is said, joined into one;
+# then what it means with the other switches given (SSH and WinRM)
+$routeStops = [System.Collections.Generic.List[string]]::new()
+if ($ForceUninstallAndReinstall -and $Mode -in 'SSH','WinRM') {
+    if ($Parallel -or $ParallelTenants) { $routeStops.Add('STOP  -ForceUninstallAndReinstall cannot be used with -Parallel or -ParallelTenants: connectors are uninstalled and installed one at a time. Nothing was contacted.') }
+    if (-not (Test-Path -LiteralPath (Join-Path $script:Here 'upgrade-paths.psd1') -PathType Leaf)) { $routeStops.Add('STOP  -ForceUninstallAndReinstall needs the path data file upgrade-paths.psd1 beside this script. Nothing was contacted.') }
+}
+if ($ForceUninstallAndReinstall -and $Mode -eq 'Stage') { $routeStops.Add('STOP  -ForceUninstallAndReinstall is not offered with -Mode Stage: a staged job is not confirmed and the connector is not read first. Use -Mode SSH or -Mode WinRM. Nothing was contacted.') }
+if ($routeStops.Count) { Stop-Run ($routeStops -join "`n") 'args' }
+if ($Mode -in 'SSH','WinRM') {
+    if ($ForceUninstallAndReinstall -and $DryRun) { $warn.Add('[note] -ForceUninstallAndReinstall with -DryRun only changes the route shown; nothing is uninstalled.') }
+    if ($RemoveJava -and $DryRun) { $warn.Add('[note] -RemoveJava with -DryRun: the Java entries that would be uninstalled are listed; nothing is uninstalled.') }
+    if ($ForceUninstallAndReinstall -and $ForceReinstall) { $warn.Add('[note] -ForceUninstallAndReinstall and -ForceReinstall: the first acts on connectors older than the installer, the second on connectors already on its version. -RemoveJava acts only with the first.') }
+    if ($ForceUninstallAndReinstall -and $SkipJavaPatch) { $warn.Add('[note] -SkipJavaPatch with -ForceUninstallAndReinstall: the fresh installation will not have the hotfix.') }
+    if ($ForceUninstallAndReinstall -and $Yes -and -not $DryRun) { $warn.Add('[note] -Yes with -ForceUninstallAndReinstall: the uninstall is not asked about again. Read ROUTE of a dry run first.') }
+    if ($ForceUninstallAndReinstall -and $ContinueOtherTenants) { $warn.Add('[note] -ContinueOtherTenants with -ForceUninstallAndReinstall: after a stop in one tenant the run goes on to uninstall in the next.') }
+}
 foreach ($w in $warn) { Say $w 'WARN' }
+
+# ---- the supported upgrade paths (1.7.0): upgrade-paths.psd1 beside this script, read once for the
+# modes that install or report (a fault in it stops the run here); every audit line from here on
+# says which data was in force
+if ($Mode -in 'SSH','WinRM','Stage','Verify') {
+    $script:PathData = Read-UpgradePaths
+    if ($script:PathData) { $script:PathsAudit = "paths=$($script:PathData.ReadNewest)/$($script:PathData.Sha12)" }
+    else {
+        $script:PathsAudit = 'paths=none'
+        if ($Mode -eq 'Verify') { Say '[note] No path data file beside this script (upgrade-paths.psd1): Verify shows no upgrade path.' 'WARN' }
+        else { Say '[note] No path data file beside this script (upgrade-paths.psd1): upgrade paths are not checked, and the hotfix is applied after every install of the current generation (never on the earlier generation), as in earlier releases of this tool.' 'WARN' }
+    }
+}
 
 # ---- load and validate the fleet
 if ($FleetConfig) { try { $script:FleetData = Import-PowerShellDataFile -LiteralPath $FleetConfig } catch { Stop-Run ("Fleet file could not be read: " + $_.Exception.Message) 'fleet' } }
@@ -3093,6 +4388,19 @@ $script:StagingRoot = if ($script:FleetData.StagingRoot) { $script:FleetData.Sta
 $centralLog = if ($script:FleetData.CentralLogRoot) { $script:FleetData.CentralLogRoot } else { Join-Path $script:Here 'FleetLogs' }
 if (-not [IO.Path]::IsPathRooted($centralLog) -and $centralLog -notmatch '^\\\\') { $centralLog = Join-Path $script:StagingRoot $centralLog }
 if (-not (Test-Path -LiteralPath $script:StagingRoot)) { Stop-Run "Staging root not found: $($script:StagingRoot)" 'fleet' }
+# StepInstallers (1.7.0): installers of in-between versions, a top-level key of the fleet file. SSH
+# and WinRM use them, only with the path data; Stage says it does not; Verify, Discover and the
+# repair modes pass them over.
+$stepsNamed = ($script:FleetData -is [System.Collections.IDictionary]) -and $script:FleetData.Contains('StepInstallers') -and ($null -ne $script:FleetData['StepInstallers'])
+if ($stepsNamed -and $Mode -in 'SSH','WinRM') {
+    if (-not $script:PathData) { Stop-Run 'STOP  StepInstallers needs the path data file upgrade-paths.psd1 beside this script. Nothing was contacted.' 'args' }
+    $stepList = Get-StepInstallerList -Value $script:FleetData['StepInstallers'] -Data $script:PathData.Data
+    if (@($stepList.Problems).Count) { Stop-Run ("StepInstallers in the fleet file cannot be used. Nothing was contacted:`n" + ((@($stepList.Problems) | ForEach-Object { "  $_" }) -join "`n")) 'fleet' }
+    foreach ($sn in @($stepList.Notes)) { Say $sn 'WARN' }
+    $script:Steps = @($stepList.Items)
+    if ($Mode -eq 'WinRM' -and $Parallel) { Say '[note] StepInstallers is not used with -Parallel: an in-between step is not taken with every connector started at once. A connector without a listed direct upgrade to its group''s installer is refused there, with nothing changed.' 'WARN' }
+}
+elseif ($stepsNamed -and $Mode -eq 'Stage') { Say '[note] StepInstallers is not used with -Mode Stage: the staged job holds the group''s installer only.' 'WARN' }
 
 # Read the settings of existing connectors into a draft spreadsheet; nothing else runs.
 if ($Mode -eq 'Discover') { Invoke-FleetDiscover -FleetFile $FleetConfig -FleetWhy $fleetWhy }
@@ -3193,6 +4501,8 @@ if ($Mode -notin 'Verify','RepairKeytab') {
     elseif (-not $script:FleetData.InstallScript -or -not (Test-Path -LiteralPath (Join-Path $script:StagingRoot $script:FleetData.InstallScript))) { $missing.Add("InstallScript: $($script:FleetData.InstallScript)") }
     if (-not (Test-Path -LiteralPath (Join-Path $script:Here 'Invoke-ConnectorUpgradeLocal.ps1'))) { $missing.Add('Invoke-ConnectorUpgradeLocal.ps1 (beside this script)') }
     if (-not $certOnly -and -not $SkipJavaPatch -and $script:FleetData.JavaPatchDir -and -not (Test-Path -LiteralPath (Join-Path $script:StagingRoot $script:FleetData.JavaPatchDir 'Java4shellPatch.bat'))) { $missing.Add("JavaPatchDir: $($script:FleetData.JavaPatchDir)\Java4shellPatch.bat") }
+    # every file named under StepInstallers, as for a missing installer (SSH and WinRM, 1.7.0)
+    if ($Mode -in 'SSH','WinRM') { foreach ($si in @($script:Steps)) { if (-not (Test-Path -LiteralPath (Join-Path $script:StagingRoot $si.File))) { $missing.Add("StepInstallers: $($si.File)") } } }
     $shared = $missing.Count      # items every tenant needs
     $short = [System.Collections.Generic.List[object]]::new()
     foreach ($t in $planTenants) {
@@ -3266,6 +4576,8 @@ if (($Mode -in 'SSH','WinRM') -and ($plan.Tenant.Services -match 'KerberosAuthSe
 
 # the SSH accounts of the connectors this run reaches, for the audit line (WinRM names its own)
 if ($Mode -ne 'WinRM') { foreach ($x in $plan) { Add-AuditAccount 'ssh' $x.SshUser } }
+# the connectors whose routes the audit line names (SSH and WinRM with the path data, 1.7.0)
+if ($script:PathData -and $Mode -in 'SSH','WinRM') { $script:RoutePlan = @($plan) }
 
 # ---- show the plan
 Write-UiSection ("PLAN - mode $Mode" + $(if ($DryRun) { ' (DRY RUN)' } else { '' }))
@@ -3292,6 +4604,13 @@ for ($i = 0; $i -lt $plan.Count; $i++) {
     $row = '  {0,-14} {1}' -f $x.Tenant.Name, $x.Host
     if ($same.Count -gt 1 -and $doing[$i]) { $row = '  {0,-14} {1,-30} {2}' -f $x.Tenant.Name, $x.Host, $doing[$i] }
     foreach ($l in (Get-HangingLines -Text $row -Hang 17)) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) } }
+# On-premises Access (1.7.0): where no route is worked out before YES (Stage, and WinRM without
+# -ForceUninstallAndReinstall), the last line of the plan warns when a group's installer is above
+# the path data's on-premises limit; elsewhere it follows ROUTE.
+if ($script:PathData -and ($Mode -eq 'Stage' -or ($Mode -eq 'WinRM' -and -not $ForceUninstallAndReinstall))) {
+    $onPrem = Get-OnPremWarning -Data $script:PathData.Data -Versions @($planTenants | ForEach-Object { Get-TargetDisplay -T $_ -Data $script:PathData.Data })
+    if ($onPrem) { Say $onPrem 'WARN' }
+}
 Write-UiBlank
 
 # =================================================================== VERIFY
@@ -3306,8 +4625,12 @@ if ($Mode -eq 'Verify') {
                 # Pfx) the certificate is wrong; yellow when nothing is installed or a Java process
                 # lacks the patch flag; green otherwise. A red line makes the exit code 1.
                 $vs = $r.Result.State
-                $v = Get-VerifyVerdict -State $vs -HasPfx ([bool]$x.Tenant.Pfx)
-                Say ("{0,-14} {1}`n{2}" -f $x.Tenant.Name, $x.Host, (Format-State $vs)) $v.Level
+                # with the path data (1.7.0): the flag counts only where the hotfix is listed, and
+                # one more line says what an upgrade to the group's installer takes
+                $pd = $(if ($script:PathData) { $script:PathData.Data } else { $null })
+                $v = Get-VerifyVerdict -State $vs -HasPfx ([bool]$x.Tenant.Pfx) -Data $pd
+                $up = ''; if ($null -ne $pd) { $up = Get-VerifyUpgradeLine -State $vs -T $x.Tenant -Data $pd }
+                Say ("{0,-14} {1}`n{2}" -f $x.Tenant.Name, $x.Host, ((Format-State $vs) + $(if ($up) { "`n" + $up } else { '' }))) $v.Level
                 if ($v.Level -eq 'ERROR') { $redCount++; Write-ErrorEntry ("$($x.Host) ($($x.Tenant.Name)): red in Verify: " + (@($v.Red) -join '; ')) 'verify' -LogOnly }
             } else { $bad++; Write-ErrorEntry "$($x.Host): no result returned" 'verify' }
         } catch { $bad++; Write-ErrorEntry "$($x.Host): $($_.Exception.Message)" 'verify' $_ }
@@ -3351,6 +4674,107 @@ if (Test-SshSignInCheckNeeded $Mode) {
     }
     Say "SSH sign-in checked on $($plan.Count) connector(s)." 'OK'
 }
+# ---- ROUTE (1.7.0), with the path data and before YES. Over SSH every selected connector is read
+# first (read-only: the read of -Mode Discover); over WinRM with -ForceUninstallAndReinstall the
+# sign-in is asked first and each connector is read in a session of its own. Then each connector's
+# route, the notes, the on-premises warning, the stops a real run makes here, and what the upgrade
+# procedure recommends. Over WinRM without the switch the fleet plan is shown instead, and each
+# connector is read once its session opens (Start-ConnectorRun).
+$creds = @{}
+$routes = [System.Collections.Generic.List[object]]::new()
+$hotfixSkipped = [System.Collections.Generic.List[object]]::new()   # V and Why of a listed hotfix this run does not apply
+if ($script:PathData -and ($Mode -eq 'SSH' -or ($Mode -eq 'WinRM' -and $ForceUninstallAndReinstall))) {
+    if ($Mode -eq 'WinRM') {
+        foreach ($t in $planTenants) { Write-UiBlank; $null = Get-WinRMCredentialFor -T $t }
+        Say "Reading what is installed on $($plan.Count) connector(s), read-only, over WinRM..."
+    } else { Say "Reading what is installed on $($plan.Count) connector(s), read-only..." }
+    foreach ($x in $plan) {
+        $hk = ([string]$x.Host).ToLowerInvariant(); $rd = $null
+        if ($Mode -eq 'WinRM') {
+            $cred = $creds[$x.Tenant.Name]; $rsn = $null
+            try { $rsn = New-PSSession -ComputerName $x.Host -Credential $cred -Authentication $Authentication -ErrorAction Stop }
+            catch {
+                Write-WinRMFailureDetail -Failure $_ -HostName $x.Host -Authentication $Authentication
+                $why = ([string](Get-WinRMSignInReason $_)).TrimEnd().TrimEnd('.')
+                if (Test-WinRMSignInRefused $_) { Stop-Run "Could not sign in to $($x.Host) over WinRM as $($cred.UserName) while reading the connectors before YES: $why. Nothing was changed." 'read' }
+                $rd = [pscustomobject]@{ Host = $x.Host; Ok = $false; Data = $null; Error = $why }
+            }
+            if ($rsn) { try { $rd = Read-ConnectorWinRM -Session $rsn -HostName $x.Host } finally { Remove-PSSession $rsn -ErrorAction SilentlyContinue } }
+        } else { $rd = Invoke-ConnectorDiscovery -Conn $x }
+        $rt = Get-ConnectorRoute -Read $rd -T $x.Tenant -HostName $x.Host -Data $script:PathData.Data -Steps $script:Steps -NoSteps $false `
+            -ForceUninstallAndReinstall ([bool]$ForceUninstallAndReinstall) -RemoveJava ([bool]$RemoveJava) -ForceReinstall ([bool]($ForceReinstall -or $x.Tenant.ForceReinstall)) `
+            -SkipDomainCheck ([bool]$SkipDomainCheck) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir)
+        $routes.Add($rt); $script:RouteOf[$hk] = $rt
+        if (-not $rt.Read) {
+            Say "$($x.Host): not read: $($rt.ReadError)" 'WARN'
+            # not read means not uninstalled: that connector is not contacted for this run
+            if ($ForceUninstallAndReinstall) { $script:PreStop[$hk] = [string]$rt.RefusalText }
+        }
+        # nor is a connector whose group's installer version this run cannot read: the connector would
+        # read it from the file's details and could uninstall it, unseen in ROUTE, YES and B14
+        elseif ($ForceUninstallAndReinstall -and $rt.RouteB -and [string]$rt.Refusal -eq 'noversion' -and -not [string]$rt.TargetFull) { $script:PreStop[$hk] = [string]$rt.RefusalText }
+    }
+    $readCount = @($routes | Where-Object { $_.Read }).Count
+    Say "Read $readCount of $($plan.Count) connector(s)." $(if ($readCount -eq $plan.Count) { 'OK' } else { 'WARN' })
+    Write-UiSection ('ROUTE' + $(if ($DryRun) { ' (DRY RUN)' } else { '' }))
+    $firstEntry = $true
+    foreach ($rt in $routes) { if (-not $firstEntry) { Write-Host '' }; $firstEntry = $false; Write-RouteEntry -Route $rt }
+    $routeNotes = @(Get-RouteNotes -Routes $routes -Data $script:PathData.Data)
+    if ($routeNotes.Count) { Write-Host ''; foreach ($rn in $routeNotes) { foreach ($l in (Get-HangingLines -Text ('  ' + $rn) -Hang 8)) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) } } }
+    # a route A connector whose read failed is staged with the group's installer and may get it on
+    # the connector, so its version counts for the on-premises warning and the hotfix lines at YES,
+    # as in the fleet plan of -Mode WinRM
+    $mayInstall = { param($Rt) if ([string]$Rt.Kind -eq 'notread' -and -not $Rt.RouteB) { [string]$Rt.Target } else { [string]$Rt.InstallsVersion } }
+    $onPrem = Get-OnPremWarning -Data $script:PathData.Data -Versions @($routes | ForEach-Object { & $mayInstall $_ })
+    if ($onPrem) { Say $onPrem 'WARN' }
+    foreach ($rt in $routes) {
+        $hv = [string]$rt.InstallsVersion; $hDue = [bool]$rt.PatchDue; $hApplied = [bool]$rt.PatchApplied; $hWhy = [string]$rt.PatchWhy
+        if ([string]$rt.Kind -eq 'notread' -and -not $rt.RouteB -and [string]$rt.Target) {
+            $hv = [string]$rt.Target
+            $hp = Get-HotfixPlan -Data $script:PathData.Data -Version $hv -Target $hv -IsStep $false -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir)
+            $hDue = [bool]$hp.Due; $hApplied = [bool]$hp.Applied; $hWhy = [string]$hp.Why
+        }
+        if ($hDue -and -not $hApplied -and -not @($hotfixSkipped | Where-Object { Test-VersionCovers $_.V $hv }).Count) { $hotfixSkipped.Add([pscustomobject]@{ V = $hv; Why = $hWhy }) }
+    }
+    # the stops known only now: a real run ends here, a dry run says so and goes on
+    $routeStop = [System.Collections.Generic.List[string]]::new()
+    # one connector of an Access tenant per run: fleet entries of one configuration file or tenant
+    # URL are one tenant (Get-RouteBTenantStops)
+    if ($ForceUninstallAndReinstall) { foreach ($tStop in @(Get-RouteBTenantStops -Routes $routes)) { $routeStop.Add([string]$tStop) } }
+    if ($Mode -eq 'SSH' -and $Parallel) {
+        foreach ($g in @($routes | Where-Object { $_.Kind -eq 'step' } | Group-Object -Property Target)) {
+            $routeStop.Add("STOP  A step toward $($g.Name) is not taken with -Parallel: " + (@($g.Group | ForEach-Object { $_.Host }) -join ', ') + '. Nothing was changed.')
+        }
+    }
+    if ($routeStop.Count -and -not $DryRun) { Stop-Run ($routeStop -join "`n") 'route' }
+    foreach ($rs in $routeStop) { $rsText = $rs -replace '^STOP  ', ''; Say ('[note] A real run would stop here: ' + $rsText) 'WARN' }
+    if (@($routes | Where-Object { $_.Kind -in 'direct', 'nodataentry', 'update', 'step', 'uninstallreinstall' }).Count) {
+        $anyB = [bool]@($routes | Where-Object { $_.Kind -eq 'uninstallreinstall' }).Count
+        $kerbStep = [bool]@($routes | Where-Object { $_.Kind -eq 'step' -and ([string]$_.Entry.Services -match 'KerberosAuthService') }).Count
+        # item 11 of the route B block says the new files carry the hotfix line only when this run
+        # applies the hotfix on every connector it uninstalls
+        $hfApplied = -not [bool]@($routes | Where-Object { $_.Kind -eq 'uninstallreinstall' -and -not $_.PatchApplied }).Count
+        Write-UiSection 'RECOMMENDED - not done by this tool (Access console and server)'
+        foreach ($l in @(Get-RecommendedLines -RouteB $anyB -KerberosStep $kerbStep -HotfixApplied $hfApplied)) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) }
+    }
+    Write-UiBlank
+}
+elseif ($script:PathData -and $Mode -eq 'WinRM') {
+    Write-UiSection ('ROUTE' + $(if ($DryRun) { ' (DRY RUN)' } else { '' }))
+    $firstEntry = $true
+    foreach ($t in $planTenants) {
+        if (-not $firstEntry) { Write-Host '' }; $firstEntry = $false
+        Write-RouteEntry -Lines @(Get-FleetPlanRouteLines -T $t -Data $script:PathData.Data -Steps $(if ($Parallel) { @() } else { $script:Steps }) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir))
+        $hp = Get-HotfixPlan -Data $script:PathData.Data -Version (Get-TargetDisplay -T $t -Data $script:PathData.Data) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir)
+        if ($hp.Due -and -not $hp.Applied -and -not @($hotfixSkipped | Where-Object { Test-VersionCovers $_.V (Get-TargetDisplay -T $t -Data $script:PathData.Data) }).Count) { $hotfixSkipped.Add([pscustomobject]@{ V = (Get-TargetDisplay -T $t -Data $script:PathData.Data); Why = $hp.Why }) }
+    }
+    # the Kerberos Auth notice where a connector of a selected Kerberos Auth group may take a step
+    # (StepInstallers, without -Parallel): its route is known only once its session opens
+    $kerbStepW = [bool](-not $Parallel -and @($script:Steps).Count -and @($planTenants | Where-Object { [string]$_.Services -match 'KerberosAuthService' }).Count)
+    Write-UiSection 'RECOMMENDED - not done by this tool (Access console and server)'
+    foreach ($l in @(Get-RecommendedLines -RouteB $false -KerberosStep $kerbStepW)) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) }
+    Write-UiBlank
+}
 $interactive = $true
 try { if ([Console]::IsInputRedirected) { $interactive = $false } } catch { }
 if (-not $DryRun -and -not $Yes) {
@@ -3364,12 +4788,19 @@ if (-not $DryRun -and -not $Yes) {
     else { Write-UiWarn 'Each connector''s services stop for roughly 10 minutes while it upgrades.' }
     if ($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate') { Write-UiWarn '-Parallel: ALL selected connectors upgrade at the same time. Each tenant is fully offline until its connectors finish, and one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task. The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped domain admin password is tried once.' }
     if ($script:AllowPasswordsKept) { Write-UiWarn '-AllowPasswordsInEventLog: a connector whose event log would keep the passwords (module logging, or process command lines in event 4688) is not refused. The passwords then stay in that log, and are often forwarded to a central log: change them after the run.' }
+    # 1.7.0: the connectors ROUTE showed are uninstalled (-ForceUninstallAndReinstall), and a hotfix
+    # the path data lists that this run will not apply
+    $toUninstall = @($routes | Where-Object { $_.Kind -eq 'uninstallreinstall' }).Count
+    if ($toUninstall -eq 1) { Write-UiWarn '-ForceUninstallAndReinstall: 1 connector will be UNINSTALLED and installed fresh. Its services are down from the uninstall until the install has finished, longer than during an upgrade. If the uninstall asks for a restart the run stops there and the connector stays uninstalled until you restart the server and run again. This tool has no rollback. The only ways back are the install, or reverting a snapshot of the virtual machine that you took before this run. A snapshot does not restore services deleted in the console.' }
+    elseif ($toUninstall -gt 1) { Write-UiWarn "-ForceUninstallAndReinstall: $toUninstall connectors will be UNINSTALLED and installed fresh. Their services are down from the uninstall until the install has finished, longer than during an upgrade. If an uninstall asks for a restart the run stops there and that connector stays uninstalled until you restart its server and run again. This tool has no rollback. The only ways back are the install, or reverting a snapshot of the virtual machine that you took before this run. A snapshot does not restore services deleted in the console." }
+    foreach ($hx in $hotfixSkipped) { Write-UiWarn "The path data lists a hotfix for $($hx.V), and this run will not apply it: $($hx.Why)." }
     $a = Read-UiConfirm '  Type YES to continue'
     if ($a -cne 'YES') { Stop-Run 'Not confirmed. Nothing was changed.' 'confirm' }
 }
 
-# secrets, once per tenant
-$secrets = @{}; $creds = @{}; $runAs = @{}
+# secrets, once per tenant ($creds is set before ROUTE: with -ForceUninstallAndReinstall over WinRM
+# the sign-in was asked there, and is not asked again here)
+$secrets = @{}; $runAs = @{}
 foreach ($t in $planTenants) {
     Write-UiBlank
     $s = @{}
@@ -3394,7 +4825,7 @@ foreach ($t in $planTenants) {
         foreach ($k in @($s.Keys)) { if ($s[$k].Length -eq 0) { Stop-Run "Empty $($names[$k]) password for $($t.Name). Nothing was changed." 'secrets' } }
     }
     $secrets[$t.Name] = $s
-    if ($Mode -eq 'WinRM') {
+    if ($Mode -eq 'WinRM' -and -not $creds.ContainsKey($t.Name)) {
         $creds[$t.Name] = if ($Credential) { $Credential } else { Read-UiCredential "Domain admin sign-in for tenant $($t.Name) connectors:" }
         # masked like every other password, should an error text ever echo it
         Register-Secret $creds[$t.Name].GetNetworkCredential().Password
@@ -3449,8 +4880,12 @@ function Send-PayloadWinRM { param($Session, $T, $X)
     foreach ($sub in $payload.Keys) { foreach ($f in $payload[$sub]) {
         $d = if ($sub) { Join-Path $RemoteStageDir $sub } else { $RemoteStageDir }
         Copy-Item -ToSession $Session -Force -LiteralPath $f -Destination (Join-Path $d (Split-Path $f -Leaf)) } }
-    # installer: large, so skip the copy when the same file is already there
-    $inst = Join-Path $script:StagingRoot $T.Installer
+    # installer: large, so skip the copy when the same file is already there. A connector whose route
+    # takes an in-between step gets that step's installer (1.7.0: Get-EffectiveTenant).
+    $route = $null
+    if ($script:RouteOf) { $route = $script:RouteOf[([string]$X.Host).ToLowerInvariant()] }
+    $eff = $T; if ($null -ne $route) { $eff = Get-EffectiveTenant -T $T -Route $route }
+    $inst = Join-Path $script:StagingRoot $eff.Installer
     $leaf = Split-Path $inst -Leaf
     $remoteInst = Join-Path $RemoteStageDir $leaf
     if (-not $script:HashCache.ContainsKey($inst)) { Say "Hashing $leaf..."; $script:HashCache[$inst] = (Get-FileHash -LiteralPath $inst -Algorithm SHA256).Hash }
@@ -3464,7 +4899,7 @@ function Send-PayloadWinRM { param($Session, $T, $X)
         $have = Invoke-Command -Session $Session -ArgumentList $remoteInst -ScriptBlock $hashBlock
         if ($have -ne $want) { throw "installer hash mismatch on $($X.Host) after copy" }
     }
-    $job = New-JobJson $T
+    $job = New-JobJson -T $eff -Route $route
     try { Copy-Item -ToSession $Session -Force -LiteralPath $job -Destination (Join-Path $RemoteStageDir 'job.json') } finally { Remove-Item -LiteralPath $job -Force -ErrorAction SilentlyContinue }
 }
 
@@ -3690,6 +5125,18 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
         throw
     }
     try {
+        # With the path data and without -ForceUninstallAndReinstall, nothing was read before YES over
+        # WinRM (1.7.0): the connector is read now, read-only, and its route decides which installer
+        # is staged (no in-between step with -Parallel).
+        if ($script:PathData -and -not $ForceUninstallAndReinstall) {
+            Say "Reading what is installed on $($X.Host), read-only..."
+            $rd = Read-ConnectorWinRM -Session $session -HostName $X.Host
+            $rt = Get-ConnectorRoute -Read $rd -T $t -HostName $X.Host -Data $script:PathData.Data -Steps $script:Steps -NoSteps ([bool]$Parallel) `
+                -ForceUninstallAndReinstall $false -RemoveJava $false -ForceReinstall ([bool]($ForceReinstall -or $t.ForceReinstall)) `
+                -SkipDomainCheck ([bool]$SkipDomainCheck) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir)
+            $script:RouteOf[([string]$X.Host).ToLowerInvariant()] = $rt
+            Write-RouteEntry -Route $rt
+        }
         Send-PayloadWinRM -Session $session -T $t -X $X
         $ra = $runAs[$t.Name]; $raUser = $null; $raPw = $null
         if ($ra) { $raUser = [string]$ra.User; $raPw = $ra.Password }
@@ -3750,6 +5197,9 @@ function Complete-ConnectorRun { param($H)
 
 # Batches: connectors in one batch run together; batches run one after another.
 $batches = [System.Collections.Generic.List[object]]::new()
+# 1.7.0, by the row (as $stopKind below): the next step a connector's result names after an
+# in-between step (SUMMARY shows it), and its result (for a listed hotfix it did not apply)
+$nextOf = @{}; $resultOf = @{}
 # connectors that -AllowPasswordsInEventLog let go on where an event log keeps the passwords
 $passwordsKept = [System.Collections.Generic.List[object]]::new()
 # -Parallel as this run uses it: the repair modes ignore it (and say so) and run one connector at
@@ -3795,6 +5245,15 @@ foreach ($batch in $batches) {
         $row = [pscustomobject]@{ Tenant=$t.Name; Connector=$x.Host; Status='Skipped'; From=''; To=''; InstallerExit=''; PatchExit=''; Message='' }
         $rows.Add($row)
         if ($haltAll -or $haltedTenants.ContainsKey($t.Name)) { $row.Message = 'not attempted - an earlier connector failed'; continue }
+        # -ForceUninstallAndReinstall (1.7.0): a connector whose state could not be read before YES is
+        # not contacted for this run. It ends Blocked (DryRunFailed in a dry run), and the health
+        # gate takes it as any connector that failed.
+        if ($script:PreStop -and $script:PreStop.ContainsKey(([string]$x.Host).ToLowerInvariant())) {
+            $begunAt[$x] = $true
+            $row.Status = $(if ($DryRun) { 'DryRunFailed' } else { 'Blocked' }); $row.Message = [string]$script:PreStop[([string]$x.Host).ToLowerInvariant()]
+            Write-ErrorEntry "$($x.Host): $($row.Status) - $($row.Message)" 'upgrade'
+            continue
+        }
         $begunAt[$x] = $true
         Write-UiSection "$($t.Name) / $($x.Host)"
         $raKey = ''; if ($runAs[$t.Name]) { $raKey = [string]$runAs[$t.Name].Key }
@@ -3835,6 +5294,8 @@ foreach ($batch in $batches) {
             if (-not $r) { throw 'the connector returned no result (see the output above)' }
             # masked here too: this row goes to the summary CSV as it is
             $row.Status = $r.Status; $row.InstallerExit = $r.InstallerExit; $row.PatchExit = $r.PatchExit; $row.Message = Protect-Text ([string]$r.Message)
+            $resultOf[$row] = $r
+            if ([string]$r.NextStep) { $nextOf[$row] = [string]$r.NextStep }
             # the account or password itself (the run-as task not started, the service account
             # refused by the domain): from the result's own fields (Get-AccountStopKind)
             $accountStop = Get-AccountStopKind $r
@@ -3846,8 +5307,13 @@ foreach ($batch in $batches) {
             if ($r.Status -in 'Success','DryRunPassed') {
                 Say ("$($x.Host): $($r.Status). " + (Format-State $r.After)) 'OK'
                 if ($r.Status -eq 'DryRunPassed' -and $r.Message) { Say ("$($x.Host): note - " + $r.Message) 'WARN' }
+                # an in-between step (1.7.0): its message starts with RUN AGAIN
+                if ($r.Status -eq 'Success' -and [string]$r.NextStep) { Say "$($x.Host): $($r.Message)" 'WARN' }
             }
-            else { Write-ErrorEntry "$($x.Host): $($r.Status) - $($r.Message)" 'upgrade' }
+            else {
+                Write-ErrorEntry "$($x.Host): $($r.Status) - $($r.Message)" 'upgrade'
+                if ($r.Status -eq 'RestartNeeded') { Say "To go on with $($x.Host): restart that server, then run the same command again with -Connector $($x.Host)." 'WARN' }
+            }
         } catch {
             $row.Status = 'Error'; $row.Message = Protect-Text $_.Exception.Message
             Write-ErrorEntry "$($x.Host): $($_.Exception.Message)" 'upgrade' $_
@@ -3936,11 +5402,26 @@ foreach ($pt in $planTenants) {
         $c = if ($row.Status -in 'Success','DryRunPassed') { $script:ui.Ok } elseif ($row.Status -eq 'Skipped') { $script:ui.Caution } else { $script:ui.Warn }
         $ver = if ($row.From -or $row.To) { "$($row.From) -> $($row.To)" } else { '' }
         $line = '    {0}  {1}  {2}' -f ([string]$row.Connector).PadRight($hw), ([string]$row.Status).PadRight($sw), $ver
+        # the next step after an in-between step (1.7.0; on screen only, the CSV keeps its columns)
+        if ($nextOf -and $nextOf.ContainsKey($row)) { $line += "  next $($nextOf[$row])" }
         foreach ($l in (Get-HangingLines -Text $line -Hang 6)) { Write-Host ($c + $l + $script:ui.Reset) }
         if ($row.Message) { foreach ($l in (Get-HangingLines -Text ('      ' + (Protect-Text ([string]$row.Message))) -Hang 6)) { Write-Host ($c + $l + $script:ui.Reset) } }
     }
 }
 Write-Host ''
+# 1.7.0: each connector this run took to an in-between step, and each where the path data lists a
+# hotfix for the version installed that the run did not apply (a dry run: will not apply)
+$noPatchWhy = $(if ($SkipJavaPatch) { '-SkipJavaPatch was given' } elseif (-not $script:FleetData.JavaPatchDir) { 'the fleet file names no JavaPatchDir' } else { '' })
+foreach ($row in $results) {
+    $rt = $null; if ($script:RouteOf) { $rt = $script:RouteOf[([string]$row.Connector).ToLowerInvariant()] }
+    if ($rt -and [string]$rt.Kind -eq 'step' -and $row.Status -in 'Success','DryRunPassed') { Say "$($row.Connector): THIS RUN REACHES $($rt.StepVersion), NOT $($rt.Target). Run the same command again for $($rt.NextStep)." 'WARN' }
+    $res = $null; if ($resultOf) { $res = $resultOf[$row] }
+    if ($row.Status -eq 'Success' -and $res -and $res.PatchDue -eq $true -and $res.PatchApplied -ne $true -and $noPatchWhy) {
+        $pv = $(if ($res.After -and [string]$res.After.InstalledVersion) { [string]$res.After.InstalledVersion } elseif ($rt) { [string]$rt.InstallsVersion } else { '' })
+        Say "$($row.Connector): the path data lists a hotfix for $pv; this run did not apply it: $noPatchWhy." 'WARN'
+    }
+    elseif ($DryRun -and $row.Status -eq 'DryRunPassed' -and $rt -and $rt.PatchDue -and -not $rt.PatchApplied) { Say "$($row.Connector): the path data lists a hotfix for $($rt.InstallsVersion); a real run will not apply it: $($rt.PatchWhy)." 'WARN' }
+}
 try {
     if (-not (Test-Path -LiteralPath $centralLog)) { $null = New-Item -ItemType Directory -Path $centralLog -Force }
     $csv = Join-Path $centralLog "ConnectorUpgrade_$stamp.csv"
