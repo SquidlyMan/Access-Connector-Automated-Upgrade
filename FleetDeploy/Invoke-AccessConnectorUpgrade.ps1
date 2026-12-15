@@ -435,6 +435,7 @@ function Show-Help {
     Write-UiParam 'docs/Fleet-File-Reference.md' 'Every fleet file setting and spreadsheet column.'
     Write-UiParam 'docs/Troubleshooting.md' 'Messages, causes and fixes.'
     Write-UiParam 'docs/Security.md' 'Passwords, logs and what never to attach to a report.'
+    Write-UiParam 'docs/AI-Guide.md' 'All of the documents in short, for an AI assistant that helps you run the tool.'
     Write-UiText 'Omnissa (https://www.omnissa.com/): the Access Connector installation guide (silent mode chapter), KB 6001878 and advisory OMSA-2026-0003. Report a vulnerability in the connector itself to Omnissa Security Response:'
     Write-UiCmd 'https://www.omnissa.com/omnissa-security-response'
     Write-Host ''

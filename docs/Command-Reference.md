@@ -4,7 +4,7 @@ Everything here can also be shown on screen with `-Help`.
 
 ## Invoke-AccessConnectorUpgrade.ps1
 
-The script you run, from the `FleetDeploy` folder, with PowerShell 7 or later. Under Windows PowerShell 5.1 it stops at once and says to use `pwsh`. Since 1.7.0 it reads `upgrade-paths.psd1` beside it, the supported upgrade paths as data (Fleet File Reference, "The upgrade path data"); keep that file with the two `FleetDeploy` scripts. 1.7.0 has not run on a connector yet: what this page says of it comes from its code and its offline tests.
+The script you run, from the `FleetDeploy` folder, with PowerShell 7 or later. Under Windows PowerShell 5.1 it stops at once and says to use `pwsh`. Since 1.7.0 it reads `upgrade-paths.psd1` beside it, the supported upgrade paths as data (Fleet File Reference, "The upgrade path data"); keep that file with the two `FleetDeploy` scripts. 1.7.0 has run on lab connectors only to read and in dry runs (2026-12-14, Validation Record): what this page says of it comes from its code and its offline tests.
 
 ```powershell
 pwsh ./Invoke-AccessConnectorUpgrade.ps1 [-Mode <mode>] [-Tenant <names>] [-Connector <hosts>] [options]
@@ -151,7 +151,7 @@ Its stops (`-Parallel` or `-ParallelTenants`, `-Mode Stage`, no path data file) 
 
 ### Older connectors: ROUTE and RECOMMENDED (1.7.0)
 
-Built and tested offline only: none of this has run on a connector yet ([Validation Record](Validation-Record.md)).
+Built and tested offline. On 2026-12-14 ROUTE and RECOMMENDED ran before `YES` in dry runs on lab connectors of the earlier generation: the refusals of an older connector, a first step, and `-ForceUninstallAndReinstall` (also with `-RemoveJava` and `-SkipJavaPatch`, and refused for a service left out of `Services`), and a command without `-DryRun`, with a step and `-Parallel`, stopped before `YES` ([Validation Record](Validation-Record.md)); no real run has gone past them yet.
 
 **The path data.** `-Mode SSH`, `WinRM`, `Stage` and `Verify` read `upgrade-paths.psd1` beside the script, after the switch lines and before the fleet file. A file that cannot be used stops the run before anything is contacted (`stage=paths`); a missing one gives a `[note]`, and the run then checks no paths, shows no ROUTE, and stops when `-ForceUninstallAndReinstall` or `StepInstallers` is used (Fleet File Reference, "The upgrade path data").
 
@@ -180,9 +180,9 @@ Built and tested offline only: none of this has run on a connector yet ([Validat
 |---|---|
 | `has` | What the read found: the version and product, with any other connector product registered (`also registered: ...`); `NOT READ (<reason>)`; `nothing installed`; or a product the tool does not upgrade (the legacy family, an unknown connector-like product, services without a product) |
 | `target` | The group's installer version, as `upgrade-paths.psd1` writes it; or the file name with `its version could not be read from the fleet entry or the file name; set InstallerVersion` |
-| `path` | The versions in between and how many runs it takes, with the `Read` date of the target's entry; `not checked: ...` (no entry for the target, or a later update of a listed release); `none known from <installed> to <target> in upgrade-paths.psd1.`; and `(on-premises Access: -> <last version> and stop)` when the path goes above `OnPremises.LastVersion` |
+| `path` | The versions in between and how many runs it takes (the shortest chain of listed upgrades; of chains equally short, the one whose version is higher at the first place they differ, whatever the order of the file's entries or of `StepInstallers`), with the `Read` date of the target's entry; `not checked: ...` (no entry for the target, or a later update of a listed release); `none known from <installed> to <target> in upgrade-paths.psd1.`; and `(on-premises Access: -> <last version> and stop)` when the path goes above `OnPremises.LastVersion` |
 | `hotfix` | Whether the path data lists the hotfix for the version this run installs, and whether this run applies it (`THIS RUN WILL NOT APPLY IT: -SkipJavaPatch was given`, or `... the fleet file names no JavaPatchDir`) |
-| `files` | For a step-by-step path: each version with the `StepInstallers` file that installs it, or `NOT NAMED - add it to StepInstallers` |
+| `files` | For a step-by-step path: each version with the `StepInstallers` file that installs it, or `NOT NAMED - add it to StepInstallers`, followed by `(this run takes <version>: <file>)` when the run takes another named installer instead (a substitute step; with the file as shipped, from 22.09.1.x toward 26.10, 23.09.0.0 when 24.07 is not named and 23.09.0.0 is) |
 | `server` | The Windows build, when an installer on the path does not support it (`Requires` in the path data) |
 | `note` | `not proven from this version (upgrade-paths.psd1 lists it as Unproven).`; `state file ignored: its folder is not locked to Administrators and SYSTEM, or the file is a link.` |
 | `route` | What a real run does there (next table) |
@@ -194,9 +194,9 @@ Built and tested offline only: none of this has run on a connector yet ([Validat
 | `UNINSTALL, THEN FRESH INSTALL of <target> (-ForceReinstall, same version).` | `-ForceReinstall` |
 | `UPGRADE IN PLACE to <target>.` | A listed direct upgrade |
 | `UPGRADE IN PLACE to <target>; the path is not checked (see path).` | The path data has no entry for the target, or the installed version is a later update of a listed release |
-| `THIS RUN REACHES <step>, NOT <target>. ... Two ways on:` | No direct upgrade; this run installs the next step (way A), or use way B |
+| `THIS RUN REACHES <step>, NOT <target>. ... Two ways on:` | No direct upgrade; this run installs the next step (way A), or use way B. For a substitute step way A adds `(<version>, the step the path names, is not named under StepInstallers)` |
 | `NOT DONE AS THE RUN STANDS. There is no listed direct upgrade from <installed> to <target>. Two ways on:` | No direct upgrade, and no step can be taken: its installer is not named under `StepInstallers` (way A says which to add), or `-Parallel` is given (`A. Step by step: run without -Parallel; ...`) |
-| `NOT DONE AS THE RUN STANDS. No step path is known to this tool from <installed>. Uninstall-and-reinstall is the only route offered, and it is not proven from this version: ...` | Below every version the path data names |
+| `NOT DONE AS THE RUN STANDS. No step path is known to this tool from <installed>. Uninstall-and-reinstall is the only route offered, and it is not proven from this version: ...` | Below every version the path data names, or no chain of listed upgrades reaches the group's installer from the installed version (with the file as shipped, for example a made-up 23.05.0.0, from which no listed upgrade starts) |
 | `STOPPED: <installed> is newer than the group's installer; it is not downgraded.` | As before |
 | `REFUSED: <reason>` | Refused, with nothing touched (Troubleshooting, "Older connectors") |
 | `UNINSTALL, THEN FRESH INSTALL of <target> (-ForceUninstallAndReinstall). Not an upgrade: ...` | `-ForceUninstallAndReinstall`; see below |
@@ -294,7 +294,7 @@ The helper. It runs on the connector under Windows PowerShell 5.1, elevated. The
 | `-AuditLog`, `-ErrorLog` | Default: `Logs\connector-upgrade-audit.log` and `Logs\connector-upgrade-errors.log` beside the script; a folder given gets those names. The audit log has a header line written once, and a run refused for its switches gives its reason in the line's detail (since 1.5.5). Where an error was caught (reading the secrets, starting the run-as task, a `-Schedule` step, the wrapper throwing), the error log also gets its line, statement and call stack (`[TRACE]`), masked, and a message of several lines is written as one (since 1.5.5). When given, a task this script registers (the run-as task, `-Schedule`) passes them on to its run as full paths. |
 | `-SecretsFromStdin`, `-SecretsFile`, `-RunAsTask`, the four `-...Password` parameters | Used by the main script and by the tasks it registers to hand over passwords. Not for hand use. `-SecretsFromStdin` reads four base64 lines (configuration, PFX, service account, proxy; empty where not needed), then with `-RunAsTask` two more (account and password for the task). `-RunAsTask` without `-SecretsFromStdin` stops the run before anything is asked (since 1.5.5): `-RunAsTask reads the account from standard input and needs -SecretsFromStdin; by hand, use -RunAsUser.` The main script always sends both. `-SecretsFile`: the file written by `-Schedule` or by the run-as task, deleted when read; one written by `-Schedule` of 1.5.1 (encrypted for the user) is still read. |
 
-Since 1.7.0 (built and tested offline only; not yet run on a connector):
+Since 1.7.0 (built and tested offline; on lab connectors so far only in Verify and dry runs):
 
 - `job.json` also carries `UpgradePaths` (the path data), `TargetVersion`, `StepVersion`, `NextStep`, `StepCount`, `ForceUninstallAndReinstall`, `RemoveJava`, `FipsStated` and `SkipJavaPatch`. The helper passes the path data, the target of a step and the two switches to `Install-AccessConnector.ps1`, which decides again with what it reads on the server.
 - Before it calls the wrapper, the helper refuses, with nothing touched (`Blocked`; `DryRunFailed` in a dry run, with `A real run would STOP here: ...`): a job with `RemoveJava` but not `ForceUninstallAndReinstall`; with `ForceUninstallAndReinstall`, a Kerberos Auth connector under `-SkipDomainCheck`, and a FIPS setting the fresh install would change while the fleet entry does not state `EnableFips`; and a job that needs what a staged `Install-AccessConnector.ps1` of an earlier release cannot take: `Install-AccessConnector.ps1 in <folder> is from an earlier release: it does not take -<parameter>. Stage the 'Silent Install' folder of the same release as the FleetDeploy scripts.`
@@ -343,7 +343,7 @@ Parameters the fleet tool sets from the fleet file: `-InstallerPath`, `-ConfigFi
 
 Parameters only for running the wrapper by hand: `-ShowInstallerUI`, `-SkipKeytab`, `-ExtraMsiProperties`, `-AuditLog`, `-ErrorLog`.
 
-**Older connectors (1.7.0; built and tested offline only, not yet run on a connector).** The wrapper recognises both generations of the connector by their exact product names, `Access Connector` (services `AccessDirectorySyncService`, `AccessUserAuthService`, `AccessKerberosAuthService`, `AccessVirtualAppService`) and the earlier `Workspace ONE Access Connector` (services `DirectorySyncService`, `UserAuthService`, `KerberosAuthService`, `VirtualAppService`, in the folder `Workspace ONE Access`). It stops the services of both before the installer runs, and starts and checks those of the connector installed after it.
+**Older connectors (1.7.0; built and tested offline; on lab connectors so far only in dry runs, which found the earlier generation and refused or planned as below).** The wrapper recognises both generations of the connector by their exact product names, `Access Connector` (services `AccessDirectorySyncService`, `AccessUserAuthService`, `AccessKerberosAuthService`, `AccessVirtualAppService`) and the earlier `Workspace ONE Access Connector` (services `DirectorySyncService`, `UserAuthService`, `KerberosAuthService`, `VirtualAppService`, in the folder `Workspace ONE Access`). It stops the services of both before the installer runs, and starts and checks those of the connector installed after it.
 
 | Parameter | Meaning |
 |---|---|

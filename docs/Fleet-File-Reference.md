@@ -37,7 +37,7 @@ All relative paths use the staging root. Backslashes are fine on every platform.
 
 ## StepInstallers: installers of in-between versions
 
-Since 1.7.0. When the version installed on a connector has no listed direct upgrade to its group's installer in `upgrade-paths.psd1` ([below](#the-upgrade-path-data-upgrade-pathspsd1)), the connector can be taken there step by step: one listed in-place upgrade per run. `StepInstallers` names the installers of the versions in between. It is a top-level setting, beside `JavaPatchDir`, shared by every group. 1.7.0 has not run on a connector yet: what follows comes from its code and its offline tests.
+Since 1.7.0. When the version installed on a connector has no listed direct upgrade to its group's installer in `upgrade-paths.psd1` ([below](#the-upgrade-path-data-upgrade-pathspsd1)), the connector can be taken there step by step: one listed in-place upgrade per run. `StepInstallers` names the installers of the versions in between. It is a top-level setting, beside `JavaPatchDir`, shared by every group. 1.7.0 has run on lab connectors only to read and in dry runs, a step's first dry run among them, and in a command without `-DryRun` that stopped before `YES` for a step with `-Parallel` (2026-12-14, Validation Record): what follows comes from its code and its offline tests, apart from the stop over SSH of a step with `-Parallel` and its dry-run note, which ran then.
 
 ```powershell
 StepInstallers = @(
@@ -169,7 +169,7 @@ A tenant that installs Kerberos Auth without a `Pfx` gets a note that the instal
 
 ## The upgrade path data (upgrade-paths.psd1)
 
-Since 1.7.0 the supported upgrade paths of the connector are data, in `FleetDeploy/upgrade-paths.psd1`, beside the two `FleetDeploy` scripts. The tool's code holds no connector version: this file is the one place versions live. It is read on the admin machine only (by `-Mode SSH`, `WinRM`, `Stage` and `Verify`; not by Discover, the repair modes or `-ImportFleet`), checked before anything is contacted, and sent to each connector inside `job.json`, where the helper and `Install-AccessConnector.ps1` decide again with what they find on the server. It holds no site details and no secret. 1.7.0 has not run on a connector yet: this section comes from its code and its offline tests.
+Since 1.7.0 the supported upgrade paths of the connector are data, in `FleetDeploy/upgrade-paths.psd1`, beside the two `FleetDeploy` scripts. The tool's code holds no connector version: this file is the one place versions live. It is read on the admin machine only (by `-Mode SSH`, `WinRM`, `Stage` and `Verify`; not by Discover, the repair modes or `-ImportFleet`), checked before anything is contacted, and sent to each connector inside `job.json`, where the helper and `Install-AccessConnector.ps1` decide again with what they find on the server. It holds no site details and no secret. 1.7.0 has run on lab connectors only to read and in dry runs (2026-12-14, Validation Record), with the file as it stood before the 23.09.0.0 entry: this section comes from its code and its offline tests.
 
 **Copy it with the scripts.** When you put a release on a share, copy `upgrade-paths.psd1` into the same `FleetDeploy` folder as `Invoke-AccessConnectorUpgrade.ps1` and `Invoke-ConnectorUpgradeLocal.ps1`. Without it the tool still runs, but checks no paths ([below](#without-the-file)).
 
@@ -181,10 +181,10 @@ Since 1.7.0 the supported upgrade paths of the connector are data, in `FleetDepl
 | `Paths` | Yes | One table per installer version: `Version` (the version that installer installs), `From` (the installed versions it upgrades in place), `Product` (the product name it registers: `Access Connector` or `Workspace ONE Access Connector`), `Source` (where the entry was taken from) and `Read` (when). Optional: `Requires`, a table of `WindowsBuilds` (the Windows build numbers the installer supports), `Source` and `Read`; and `Notes`, texts printed after ROUTE for a run that installs that version. |
 | `Patch` | Yes | `AppliesTo` (the versions the hotfix in `JavaPatchDir` is for; it may be empty), `Source` and `Read`. The hotfix is applied only to a connector of the current generation that ends the run on one of these versions. |
 | `OnPremises` | Yes | `LastVersion` (the last connector version an on-premises Access release supports), `Access` (that release), `Source` and `Read`. A run that installs a version above it, or a path that goes above it, gets a warning for connectors of an on-premises Access appliance. It never stops a run: the tool cannot tell whether a tenant is on-premises. |
-| `Unproven` | No | `Versions` (starting versions from which no installer was read), `Source` and `Read`. They follow the same rules, and ROUTE and Verify mark them `not proven from this version`. |
+| `Unproven` | No | `Versions` (starting versions from which no installer was read), `Source` and `Read`. They follow the same rules. ROUTE marks them `not proven from this version`; Verify does so only where no step path is known from them (where there is one, its `upgrade:` line names the steps without the mark). |
 | `ReinstallFrom` | No | `Versions` (the starting versions the upgrade procedure names for uninstalling and installing fresh), `Source` and `Read`. ROUTE says whether a connector's version is in the list; a version that is not is still allowed, and marked not proven. |
 
-The file of 1.7.0 was taken from an upgrade guide of December 2026 (each entry names its source and the date it was read): its `Paths` have entries for the installers from 24.07 to 26.10, `Patch.AppliesTo` lists 26.05 and 26.10, and `OnPremises.LastVersion` is 26.05. These are the data of that day, not properties of the tool: the file decides.
+The file of 1.7.0 was taken from an upgrade guide of December 2026 and from the owner's word of 2026-12-14 (each entry names its source and the date it was read; for 24.12.1.0 and 26.10 the two Omnissa pages the owner quoted, for 26.05 his statement): its `Paths` have entries for the installers of 23.09.0.0 (from 21.08, 22.05 and 22.09, on the owner's word, with no vendor page named) and of 24.07 to 26.10, `Patch.AppliesTo` lists 26.05 and 26.10, and `OnPremises.LastVersion` is 26.05. These are the data of that day, not properties of the tool: the file decides.
 
 ### How a path is judged
 
@@ -195,9 +195,9 @@ Versions are compared by their first three numbers: a version of two numbers (`2
 | The installed version is in the `From` list of the entry for the installer's version | Upgrades it in place. |
 | No entry covers the installer's version | Upgrades it, with a warning that the path is not checked (a newer installer than the file knows still runs). |
 | The installed version is named nowhere in the file, and shares its first two numbers with an item of that entry's `From` | Takes it as a later update of a listed release and upgrades it, with a warning that the path is not checked. |
-| Anything else | Refuses it, with nothing touched, and names the two ways on: step by step (`StepInstallers`, above) or uninstall and install fresh (`-ForceUninstallAndReinstall`). A version below every version the file names has no step path; only the uninstall and fresh install is offered, marked not proven. |
+| Anything else | Refuses it, with nothing touched, and names the two ways on: step by step (`StepInstallers`, above) or uninstall and install fresh (`-ForceUninstallAndReinstall`). A version below every version the file names has no step path, and neither has a version from which no chain of listed upgrades reaches the installer's version (with the file as shipped, for example a made-up 23.05.0.0, from which no listed upgrade starts). For both, ROUTE offers only the uninstall and fresh install, marked not proven; for the second, the refusal the connector gives names both ways. |
 
-The same file gives the path a step-by-step upgrade follows: the shortest chain of listed in-place upgrades from the installed version to the group's installer.
+The same file gives the path a step-by-step upgrade follows: the shortest chain of listed in-place upgrades from the installed version to the group's installer, and of chains equally short the one whose version is higher at the first place they differ. With the file as shipped, from 22.05 or 22.09.x both 23.09.0.0 and 24.07 begin a chain of three runs to 26.10; the one through 24.07 is taken, and 23.09.0.0 only when 24.07 is not named under `StepInstallers` and 23.09.0.0 is.
 
 ### Editing it
 

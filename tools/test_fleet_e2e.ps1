@@ -4839,14 +4839,27 @@ Invoke-TestCase '1.7.0 (contract 7, case 1): upgrade-paths.psd1 of the repositor
     $d = Get-PathData
     Assert-Equal (@(Get-UpgradePathProblems -Data $d) -join ' | ') '' 'problems'
     Assert-Equal $d.FormatVersion 1 'FormatVersion'
-    Assert-Equal (@($d.Paths | ForEach-Object { $_.Version }) -join ',') '24.07,24.12.0.0,24.12.1.0,26.05,26.10' 'the Versions of Paths'
-    Assert-Equal (@($d.Paths[0].From) -join ',') '22.05,22.09.0.0,22.09.1.0,23.09.0.0' 'From of 24.07'
-    Assert-Equal (@($d.Paths[4].From) -join ',') '24.12.0.0,24.12.1.0,26.05' 'From of 26.10'
-    Assert-Equal (@($d.Paths | ForEach-Object { $_.Product }) -join ',') 'Workspace ONE Access Connector,Access Connector,Access Connector,Access Connector,Access Connector' 'Product of each'
-    Assert-Equal (@($d.Paths[4].Requires.WindowsBuilds) -join ',') '14393,17763,20348,26100' 'Requires of 26.10'
+    Assert-Equal (@($d.Paths | ForEach-Object { $_.Version }) -join ',') '23.09.0.0,24.07,24.12.0.0,24.12.1.0,26.05,26.10' 'the Versions of Paths'
+    # 21.08, 22.05 and 22.09 to 23.09.0.0: the owner's word of 2026-12-14 (no vendor page named for these
+    # steps); '22.09', two numbers, covers 22.09.0.0 and every 22.09.1.x
+    Assert-Equal "$(@($d.Paths[0].From) -join ',')|$($d.Paths[0].Read)" '21.08,22.05,22.09|2026-12-14' 'From and Read of 23.09.0.0'
+    Assert-True ($d.Paths[0].Source -like 'the owner, 2026-12-14*' -and $d.Paths[0].Source.Contains('also upgrades from 22.05 and 22.09')) "Source of 23.09.0.0: $($d.Paths[0].Source)"
+    Assert-Equal (@($d.Paths[1].From) -join ',') '22.05,22.09.0.0,22.09.1.0,23.09.0.0' 'From of 24.07'
+    Assert-Equal (@($d.Paths[5].From) -join ',') '24.12.0.0,24.12.1.0,26.05' 'From of 26.10'
+    # the two vendor pages the owner quoted on 2026-12-14, beside the guide each entry was first taken from
+    Assert-True ($d.Paths[3].Source.Contains('https://docs.omnissa.com/workspaceoneaccess_connector_upgrade-V24.12/UpgradingtoWorkspaceONEAccessConnector/') -and $d.Paths[3].Source.Contains('upgrade guide of December 2026, p.2') -and $d.Paths[3].Read -eq '2026-12-14') "Source and Read of 24.12.1.0: $($d.Paths[3].Source) $($d.Paths[3].Read)"
+    Assert-True ($d.Paths[5].Source.Contains('https://docs.omnissa.com/access-connector-release-notes-V26.05/access-connector-release-notes/') -and $d.Paths[5].Source.Contains('upgrade guide of December 2026, p.2') -and $d.Paths[5].Read -eq '2026-12-14') "Source and Read of 26.10: $($d.Paths[5].Source) $($d.Paths[5].Read)"
+    # 26.05: the owner's statement of 2026-12-14 (24.12.1.0 to 26.05 or 26.10, no vendor page named) beside the
+    # guide's reference; its From is unchanged
+    Assert-True ($d.Paths[4].Source.StartsWith('the owner, 2026-12-14: 24.12.1.0 to 26.05 or 26.10') -and $d.Paths[4].Source.Contains('Omnissa Access Connector 26.05 Release Notes, as reported in the upgrade guide of December 2026, p.2') -and $d.Paths[4].Read -eq '2026-12-14') "Source and Read of 26.05: $($d.Paths[4].Source) $($d.Paths[4].Read)"
+    Assert-Equal "$($d.Paths[4].Version)|$(@($d.Paths[4].From) -join ',')" '26.05|24.12.0.0,24.12.1.0' 'Version and From of 26.05'
+    Assert-Equal (@($d.Paths | ForEach-Object { $_.Product }) -join ',') 'Workspace ONE Access Connector,Workspace ONE Access Connector,Access Connector,Access Connector,Access Connector,Access Connector' 'Product of each'
+    Assert-Equal (@($d.Paths[5].Requires.WindowsBuilds) -join ',') '14393,17763,20348,26100' 'Requires of 26.10'
     Assert-Equal (@($d.Patch.AppliesTo) -join ',') '26.05,26.10' 'Patch.AppliesTo'
     Assert-Equal $d.OnPremises.LastVersion '26.05' 'OnPremises.LastVersion'
+    # 21.08 stays Unproven (no 21.08 package was read), now with a step path
     Assert-Equal (@($d.Unproven.Versions) -join ',') '21.08,22.05,22.09.0.0' 'Unproven'
+    Assert-True ($d.Unproven.Source -notmatch 'has no step path' -and $d.Unproven.Source.Contains('21.08 upgrades to 23.09.0.0 (owner 2026-12-14)')) "Unproven Source: $($d.Unproven.Source)"
     Assert-Equal (@($d.ReinstallFrom.Versions) -join ',') '22.05,22.09,23.09,24.12' 'ReinstallFrom'
     $raw = [IO.File]::ReadAllBytes($script:PathsFile)
     Assert-Equal @($raw | Where-Object { $_ -gt 127 }).Count 0 'non-ASCII bytes in upgrade-paths.psd1'
@@ -4860,13 +4873,15 @@ Invoke-TestCase '1.7.0 (contract 7, case 2): each format rule of upgrade-paths.p
     $cases = @(
         @{ What = 'an unknown top-level key'; Do = { param($d) $d['Extra'] = 'x' }; Want = 'upgrade-paths.psd1: top level: unknown key Extra' },
         @{ What = 'FormatVersion 2'; Do = { param($d) $d['FormatVersion'] = 2 }; Want = "upgrade-paths.psd1: top level: FormatVersion is '2', not the number 1" },
-        @{ What = 'a Version of one number'; Do = { param($d) $d.Paths[0]['Version'] = '24' }; Want = "upgrade-paths.psd1: Paths[1] (24): Version '24' is not two to four numbers separated by dots" },
-        @{ What = 'Version 24.12 beside 24.12.1.0'; Do = { param($d) $d.Paths[1]['Version'] = '24.12' }; Want = 'upgrade-paths.psd1: Paths[3] (24.12.1.0): Version 24.12.1.0 and the Version of Paths[2] (24.12) cover each other (versions are compared by their first three numbers)' },
-        @{ What = 'a From not below its Version'; Do = { param($d) $d.Paths[0]['From'] = @('22.05', '24.07.0.0') }; Want = 'upgrade-paths.psd1: Paths[1] (24.07): From item 24.07.0.0 is not below the Version 24.07' },
-        @{ What = 'an unknown Product'; Do = { param($d) $d.Paths[2]['Product'] = 'Omnissa Foo Connector' }; Want = "upgrade-paths.psd1: Paths[3] (24.12.1.0): Product 'Omnissa Foo Connector' is not a connector product this tool knows (Access Connector, Workspace ONE Access Connector)" },
-        @{ What = 'Read 2026-13-01'; Do = { param($d) $d.Paths[3]['Read'] = '2026-13-01' }; Want = "upgrade-paths.psd1: Paths[4] (26.05): Read '2026-13-01' is not a date written yyyy-MM-dd" },
-        @{ What = 'Requires without Source'; Do = { param($d) $d.Paths[4].Requires.Remove('Source') }; Want = 'upgrade-paths.psd1: Paths[5] (26.10): Requires: missing Source' },
-        @{ What = 'a Source that is not ASCII'; Do = { param($d) $d.Paths[0]['Source'] = 'upgrade guide, p.2 ' + [char]0x2013 + ' read by hand' }; Want = 'upgrade-paths.psd1: Paths[1] (24.07): Source holds a character that is not printable ASCII' },
+        @{ What = 'a Version of one number'; Do = { param($d) $d.Paths[1]['Version'] = '24' }; Want = "upgrade-paths.psd1: Paths[2] (24): Version '24' is not two to four numbers separated by dots" },
+        @{ What = 'Version 24.12 beside 24.12.1.0'; Do = { param($d) $d.Paths[2]['Version'] = '24.12' }; Want = 'upgrade-paths.psd1: Paths[4] (24.12.1.0): Version 24.12.1.0 and the Version of Paths[3] (24.12) cover each other (versions are compared by their first three numbers)' },
+        @{ What = 'a From not below its Version'; Do = { param($d) $d.Paths[1]['From'] = @('22.05', '24.07.0.0') }; Want = 'upgrade-paths.psd1: Paths[2] (24.07): From item 24.07.0.0 is not below the Version 24.07' },
+        @{ What = 'an unknown Product'; Do = { param($d) $d.Paths[3]['Product'] = 'Omnissa Foo Connector' }; Want = "upgrade-paths.psd1: Paths[4] (24.12.1.0): Product 'Omnissa Foo Connector' is not a connector product this tool knows (Access Connector, Workspace ONE Access Connector)" },
+        @{ What = 'Read 2026-13-01'; Do = { param($d) $d.Paths[4]['Read'] = '2026-13-01' }; Want = "upgrade-paths.psd1: Paths[5] (26.05): Read '2026-13-01' is not a date written yyyy-MM-dd" },
+        @{ What = 'Requires without Source'; Do = { param($d) $d.Paths[5].Requires.Remove('Source') }; Want = 'upgrade-paths.psd1: Paths[6] (26.10): Requires: missing Source' },
+        @{ What = 'a Source that is not ASCII'; Do = { param($d) $d.Paths[1]['Source'] = 'upgrade guide, p.2 ' + [char]0x2013 + ' read by hand' }; Want = 'upgrade-paths.psd1: Paths[2] (24.07): Source holds a character that is not printable ASCII' },
+        @{ What = 'a From of 23.09.0.0 not below it'; Do = { param($d) $d.Paths[0]['From'] = @('21.08', '23.09') }; Want = 'upgrade-paths.psd1: Paths[1] (23.09.0.0): From item 23.09 is not below the Version 23.09.0.0' },
+        @{ What = 'From items that cover each other (22.09 covers 22.09.1.0)'; Do = { param($d) $d.Paths[0]['From'] = @('21.08', '22.09', '22.09.1.0') }; Want = 'upgrade-paths.psd1: Paths[1] (23.09.0.0): From items 22.09 and 22.09.1.0 cover each other' },
         @{ What = 'Patch without Read'; Do = { param($d) $d.Patch.Remove('Read') }; Want = 'upgrade-paths.psd1: Patch: missing Read' },
         @{ What = 'Unproven Versions empty'; Do = { param($d) $d.Unproven['Versions'] = @() }; Want = 'upgrade-paths.psd1: Unproven: Versions is not a non-empty list of versions' },
         @{ What = 'OnPremises LastVersion not a version'; Do = { param($d) $d.OnPremises['LastVersion'] = 'latest' }; Want = "upgrade-paths.psd1: OnPremises: LastVersion 'latest' is not two to four numbers separated by dots" })
@@ -4901,8 +4916,17 @@ Invoke-TestCase '1.7.0 (contract 7, case 4): the version functions of the orches
     }
 }
 Invoke-TestCase '1.7.0 (contract 7, case 5): Get-PathRule of the orchestrator and of the wrapper (which gets the path data through JSON) gives the same words: direct, nopath, update, below, nodataentry' {
-    $want = [ordered]@{ '24.12.1.0>26.10' = 'direct'; '22.09.1.25>26.10' = 'nopath'; '24.12.2.0>26.10' = 'update'; '21.8.0.0>26.10' = 'below'; '24.7.0.0>27.1' = 'nodataentry'; '26.5.0.0>26.10' = 'direct'
-        '24.12.0.0>26.10.0.0' = 'direct'; '23.09.0.0.111>26.10.0.0' = 'nopath'; '22.05>24.7.0.0' = 'direct'; '24.7.0.0>24.12.1.0' = 'direct' }
+    # (since 2026-12-14 the data names 21.08, as the From of 23.09.0.0: 21.08 is no longer below
+    # every version it names, so the below case is 20.10.0.0, a version under 21.08 that the data does not name)
+    # the 23.09.0.0 entry lists 21.08, 22.05 and 22.09 (the owner's word of 2026-12-14): 22.05 and every
+    # 22.09.x upgrade in place to it; before that entry such an upgrade was nodataentry (upgraded with the
+    # path not checked). '22.09.2.0' is made up: a 22.09 release the 24.07 entry does not name was an
+    # update into 24.07 (upgraded, not checked) until '22.09' was named; now it is nopath (its chain is
+    # 23.09.0.0 -> 24.07)
+    $want =[ordered]@{ '24.12.1.0>26.10' = 'direct'; '22.09.1.25>26.10' = 'nopath'; '24.12.2.0>26.10' = 'update'; '20.10.0.0>26.10' = 'below'; '24.7.0.0>27.1' = 'nodataentry'; '26.5.0.0>26.10' = 'direct'
+        '24.12.0.0>26.10.0.0' = 'direct'; '23.09.0.0.111>26.10.0.0' = 'nopath'; '22.05>24.7.0.0' = 'direct'; '24.7.0.0>24.12.1.0' = 'direct'
+        '21.08.0.1>26.10' = 'nopath'; '21.8.0.0>26.10' = 'nopath'; '21.08.0.1>26.05' = 'nopath'; '21.08.0.1>23.09.0.0' = 'direct'; '21.08.0.0>23.9.0.0' = 'direct'; '22.09.1.25>23.09.0.0' = 'direct'
+        '22.05>23.09.0.0' = 'direct'; '22.05.0.0>23.9.0.0' = 'direct'; '22.09.0.0>23.09.0.0' = 'direct'; '22.09.1.0>23.9.0.0' = 'direct'; '22.09.2.0>24.7.0.0' = 'nopath' }
     foreach ($of in 'orch', 'wrapper') {
         & {
             . ([scriptblock]::Create((Get-FnText $of ($script:VerFns + 'Get-PathRule'))))
@@ -4917,10 +4941,21 @@ Invoke-TestCase '1.7.0 (contract 7, case 6): Get-UpgradeChain gives the rows of 
     . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
     . ([scriptblock]::Create((Get-GenTable $orchText)[0]))
     $d = Get-PathData
+    # from 22.05 and 22.09.x two chains of three reach 26.10 since 2026-12-14 (through 23.09.0.0 and through
+    # 24.07); the higher first step, 24.07, is taken (the tie-break case below)
     $rows = [ordered]@{ '22.05' = '24.07,24.12.1.0,26.10'; '22.09.0.0' = '24.07,24.12.1.0,26.10'; '22.09.1.0' = '24.07,24.12.1.0,26.10'; '22.09.1.25' = '24.07,24.12.1.0,26.10'
         '23.09.0.0' = '24.12.1.0,26.10'; '23.09.0.0.111' = '24.12.1.0,26.10'; '24.07.0.0' = '24.12.1.0,26.10'; '24.7.0.0' = '24.12.1.0,26.10'
-        '24.12.0.0' = '26.10'; '24.12.1.0' = '26.10'; '26.05' = '26.10'; '26.5.0.0' = '26.10'; '21.08' = ''; '21.8.0.0' = '' }
+        '24.12.0.0' = '26.10'; '24.12.1.0' = '26.10'; '26.05' = '26.10'; '26.5.0.0' = '26.10'
+        # 21.08 to 23.09.0.0 (owner 2026-12-14), then as from 23.09 (the tie to 24.12.1.0); below 21.08 no chain
+        '21.08' = '23.09.0.0,24.12.1.0,26.10'; '21.08.0.0' = '23.09.0.0,24.12.1.0,26.10'; '21.08.0.1' = '23.09.0.0,24.12.1.0,26.10'; '21.8.0.0' = '23.09.0.0,24.12.1.0,26.10'; '20.10.0.0' = ''
+        # a made-up 22.09 release the 24.07 entry does not name: only 23.09.0.0 lists it ('22.09')
+        '22.09.2.0' = '23.09.0.0,24.12.1.0,26.10' }
     foreach ($i in $rows.Keys) { Assert-Equal (@(Get-UpgradeChain -Data $d -Installed $i -Target '26.10.0.0') -join ',') $rows[$i] "chain from $i to 26.10" }
+    Assert-Equal (@(Get-UpgradeChain -Data $d -Installed '21.08.0.1' -Target '26.05') -join ',') '23.09.0.0,24.12.1.0,26.05' 'chain from 21.08.0.1 to 26.05'
+    Assert-Equal (@(Get-UpgradeChain -Data $d -Installed '21.08.0.1' -Target '24.12.1.0') -join ',') '23.09.0.0,24.12.1.0' 'chain from 21.08.0.1 to 24.12.1.0'
+    Assert-Equal (@(Get-UpgradeChain -Data $d -Installed '21.08.0.1' -Target '23.09.0.0') -join ',') '23.09.0.0' 'chain from 21.08.0.1 to 23.09.0.0 (one listed step)'
+    Assert-Equal (Get-PathRule -Data $d -Installed '20.10.0.0' -Target '26.10.0.0') 'below' 'below 21.08: Get-PathRule'
+    Assert-Equal (Get-StepChoice -Data $d -Installed '20.10.0.0' -Target '26.10.0.0').Kind 'below' 'below 21.08: Get-StepChoice'
     # the tie: from 23.09 both 24.12.0.0 and 24.12.1.0 reach 26.10 in two steps; the higher is taken
     Assert-Equal (@(Get-UpgradeChain -Data $d -Installed '23.09.0.0' -Target '26.10')[0]) '24.12.1.0' 'the tie from 23.09'
     Assert-Equal (@(Get-UpgradeChain -Data $d -Installed '22.09.1.25' -Target '26.05') -join ',') '24.07,24.12.1.0,26.05' 'chain from 22.09.1.25 to 26.05'
@@ -5153,8 +5188,12 @@ Invoke-TestCase '1.7.0 (contract 7, case 10): every row of the wrapper''s gate (
         @{ Row = '2d update'; P = @{ Installed = @(, @('Access Connector', '24.12.2.0', $g1)) }; A = @{ Paths = $w }; Want = 'upgrade|||Upgrade (24.12.2.0 -> 26.10.0.0)'; Check = 'update' },
         @{ Row = '2d nopath (C1)'; P = @{ Installed = @(, @('Workspace ONE Access Connector', '22.09.1.25', $g1)) }; A = @{ Paths = $w }
            Want = "nopath|nopath|there is no listed direct upgrade from 22.09.1.25 to 26.10.0.0 in the path data. Upgrade it step by step (the fleet file's StepInstallers), or uninstall it and install fresh (-ForceUninstallAndReinstall).|REFUSED - no listed direct upgrade from 22.9.1.25 to 26.10.0.0" },
-        @{ Row = '2d below'; P = @{ Installed = @(, @('Workspace ONE Access Connector', '21.8.0.0', $g1)) }; A = @{ Paths = $w }
-           Want = 'nopath|nopath|no step path is known from 21.8.0.0: it is below every version the path data names. Uninstalling it and installing fresh (-ForceUninstallAndReinstall) is the only route offered, and it is not proven from this version.|REFUSED - no listed direct upgrade from 21.8.0.0 to 26.10.0.0'; Below = $true })
+        # 21.08 (owner 2026-12-14): its listed step is 23.09.0.0; straight to 26.10 is refused as nopath, no longer as below
+        @{ Row = '2d step from 21.08 to 23.09.0.0'; P = @{ Installed = @(, @('Workspace ONE Access Connector', '21.08.0.1', $g1)) }; A = @{ Paths = $w; InstallerVersion = [version]'23.9.0.0'; TargetVersion = '26.10' }; Want = 'step|||Step upgrade (21.8.0.1 -> 23.9.0.0, toward 26.10)'; Check = 'direct' },
+        @{ Row = '2d nopath from 21.08'; P = @{ Installed = @(, @('Workspace ONE Access Connector', '21.08.0.1', $g1)) }; A = @{ Paths = $w }
+           Want = "nopath|nopath|there is no listed direct upgrade from 21.08.0.1 to 26.10.0.0 in the path data. Upgrade it step by step (the fleet file's StepInstallers), or uninstall it and install fresh (-ForceUninstallAndReinstall).|REFUSED - no listed direct upgrade from 21.8.0.1 to 26.10.0.0" },
+        @{ Row = '2d below'; P = @{ Installed = @(, @('Workspace ONE Access Connector', '20.10.0.0', $g1)) }; A = @{ Paths = $w }
+           Want = 'nopath|nopath|no step path is known from 20.10.0.0: it is below every version the path data names. Uninstalling it and installing fresh (-ForceUninstallAndReinstall) is the only route offered, and it is not proven from this version.|REFUSED - no listed direct upgrade from 20.10.0.0 to 26.10.0.0'; Below = $true })
     foreach ($r in $rows) {
         $pp = $r.P; $p = New-GateProducts @pp
         $a = @{ Products = $p; InstallerVersion = [version]'26.10.0.0'; Services = $two; WindowsBuild = 20348 }
@@ -5434,7 +5473,7 @@ Invoke-TestCase '1.7.0 (contract 7, case 16): ROUTE of a connector on 22.09.1.25
         '      has    : 22.09.1.25 (Workspace ONE Access Connector)'
         "      target : 26.10 (the group's installer)"
         '      path   : 22.09.1.25 -> 24.07 -> 24.12.1.0 -> 26.10. 3 runs.'
-        '               (upgrade-paths.psd1; read 2026-12-04)'
+        '               (upgrade-paths.psd1; read 2026-12-14)'
         '               (on-premises Access: -> 26.05 and stop)'
         '      files  : 24.07     NOT NAMED - add it to StepInstallers'
         '               24.12.1.0 NOT NAMED - add it to StepInstallers'
@@ -5469,7 +5508,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 17 and 19): with StepInstallers naming
         '      has    : 22.09.1.25 (Workspace ONE Access Connector)'
         "      target : 26.10 (the group's installer)"
         '      path   : 22.09.1.25 -> 24.07 -> 24.12.1.0 -> 26.10. 3 runs.'
-        '               (upgrade-paths.psd1; read 2026-12-04)'
+        '               (upgrade-paths.psd1; read 2026-12-14)'
         '               (on-premises Access: -> 26.05 and stop)'
         '      hotfix : listed for 26.10; applied by the run that installs it.'
         '      files  : 24.07     Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe  (StepInstallers)'
@@ -5497,6 +5536,212 @@ Invoke-TestCase '1.7.0 (contract 7, cases 17 and 19): with StepInstallers naming
     Assert-True ($l -ccontains "               26.10     the group's installer") 'case 19: the last files line'
     Assert-True ($l -ccontains '               A. Step by step (this run): installs 24.12.0.0 in place (24.12.1.0, the step the path names, is not named under StepInstallers). Check the connector, then run the same command again for 26.10.') "case 19: way A: $($l -join ' | ')"
     Assert-True ($l -ccontains '      route  : THIS RUN REACHES 24.12.0.0, NOT 26.10. There is no listed direct upgrade from 24.07.0.0 to 26.10. Two ways on:') 'case 19: the route line'
+}
+Invoke-TestCase '1.7.0 (owner 2026-12-14): a 21.08 connector goes 21.08 -> 23.09.0.0 -> 24.12.1.0 -> the group''s installer (26.10 or 26.05, 3 runs): with StepInstallers naming 23.09.0.0 and 24.12.1.0 each run takes the next step and the wrapper takes 23.09.0.0 as a step; without the 23.09.0.0 installer named the run is not done and names it (a step path, no longer below every version); 22.09.1.25 keeps its chain through 24.07 and, with 24.07 not named, takes 23.09.0.0 as a substitute; a group on 23.09.0.0 upgrades 22.05 and 22.09.x in place; a version the data names with no chain to the group''s installer gets only the uninstall; an installer with no entry is still not checked' {
+    . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
+    . ([scriptblock]::Create((Get-GenTable $orchText)[0]))
+    $d = Get-PathData
+    $f2309 = 'Installers\Workspace-ONE-Access-Connector-Installer-23.09.0.0.exe'; $f2412 = 'Installers\Access-Connector-Installer-24.12.1.0.exe'
+    $sl = Get-StepInstallerList -Value @($f2309, $f2412) -Data $d
+    Assert-Equal "$(@($sl.Items | ForEach-Object { $_.DataVersion }) -join ',')|$(@($sl.Problems).Count)|$(@($sl.Notes).Count)" '23.09.0.0,24.12.1.0|0|0' 'the two step installers: versions the path data lists (no note)'
+    $steps = @($sl.Items)
+    # (the Read of both entries is 2026-12-14: the owner's word of that day is in the Source of each)
+    foreach ($tg in @(@{ V = '26.10'; I = 'Installers\Access-Connector-Installer-26.10.0.0.exe'; Read = '2026-12-14'; OnPrem = $true }, @{ V = '26.05'; I = 'Installers\Access-Connector-Installer-26.05.0.0.exe'; Read = '2026-12-14'; OnPrem = $false })) {
+        $T = New-RouteEntry -Installer $tg.I
+        # run 1: 21.08.0.1 -> 23.09.0.0
+        $rt = Get-Route -Read (New-RouteRead -Version '21.08.0.1') -T $T -Steps $steps
+        Assert-Equal "$($rt.Kind)|$($rt.Rule)|$(@($rt.Chain) -join ',')|$($rt.StepVersion)|$($rt.StepFile)|$($rt.NextStep)|$($rt.StepCount)|$($rt.Substitute)|$($rt.InstallsVersion)|$($rt.EndVersion)|$($rt.Stops)|$($rt.Unproven)" "step|nopath|23.09.0.0,24.12.1.0,$($tg.V)|23.09.0.0|$f2309|24.12.1.0|3|False|23.09.0.0|23.09.0.0|False|True" "run 1 toward $($tg.V): the route"
+        $want = @(
+            '  TENANT1        connector1.example.local'
+            '      has    : 21.08.0.1 (Workspace ONE Access Connector)'
+            "      target : $($tg.V) (the group's installer)"
+            "      path   : 21.08.0.1 -> 23.09.0.0 -> 24.12.1.0 -> $($tg.V). 3 runs."
+            "               (upgrade-paths.psd1; read $($tg.Read))")
+        if ($tg.OnPrem) { $want += '               (on-premises Access: -> 26.05 and stop)' }
+        $want += @(
+            "      hotfix : listed for $($tg.V); applied by the run that installs it."
+            '      files  : 23.09.0.0 Workspace-ONE-Access-Connector-Installer-23.09.0.0.exe  (StepInstallers)'
+            '               24.12.1.0 Access-Connector-Installer-24.12.1.0.exe  (StepInstallers)'
+            ("               {0,-9} the group's installer" -f $tg.V)
+            '      note   : not proven from this version (upgrade-paths.psd1 lists it as Unproven).'
+            "      route  : THIS RUN REACHES 23.09.0.0, NOT $($tg.V). There is no listed direct upgrade from 21.08.0.1 to $($tg.V). Two ways on:"
+            "               A. Step by step (this run): installs 23.09.0.0 in place. Check the connector, then run the same command again for 24.12.1.0, and again for $($tg.V)."
+            ('               ' + ($script:WayB -replace '26\.10', $tg.V)))
+        Assert-Equal ((Get-RouteEntryLines -Route $rt) -join "`n") ($want -join "`n") "run 1 toward $($tg.V): the ROUTE entry"
+        Assert-Equal (Get-EffectiveTenant -T $T -Route $rt).Installer $f2309 "run 1 toward $($tg.V): staged with the 23.09.0.0 installer"
+        # run 2: the connector on 23.09.0.0 (which registers 23.09.0.0.111) -> 24.12.1.0
+        $r2 = Get-Route -Read (New-RouteRead -Version '23.09.0.0.111') -T $T -Steps $steps
+        Assert-Equal "$($r2.Kind)|$(@($r2.Chain) -join ',')|$($r2.StepVersion)|$($r2.StepFile)|$($r2.NextStep)|$($r2.StepCount)|$($r2.Unproven)" "step|24.12.1.0,$($tg.V)|24.12.1.0|$f2412|$($tg.V)|2|False" "run 2 toward $($tg.V)"
+        # run 3: 24.12.1.0 -> the group's installer, in place
+        $r3 = Get-Route -Read (New-RouteRead -Version '24.12.1.0' -Generation 'current') -T $T -Steps $steps
+        Assert-Equal "$($r3.Kind)|$($r3.InstallsVersion)|$($r3.Stops)" "direct|$($tg.V)|False" "run 3 toward $($tg.V)"
+        # on the connector the wrapper takes run 1 as a step: 23.09.0.0 lists 21.08
+        & {
+            . ([scriptblock]::Create((Get-FnText wrapper $script:WrapGateFns)))
+            $p = New-GateProducts -Installed @(, @('Workspace ONE Access Connector', '21.08.0.1', $script:Guid1))
+            $g = Get-GateDecision -Products $p -InstallerVersion ([version]'23.9.0.0') -InstallerVersionText '23.9.0.0' -Paths (ConvertTo-WireData $d) -TargetVersion $tg.V -Services @('DirectorySyncService')
+            Assert-Equal "$($g.Action)|$($g.PathCheck)|$($g.Refusal)|$($g.InstallAction)" "step|direct||Step upgrade (21.8.0.1 -> 23.9.0.0, toward $($tg.V))" "the wrapper, run 1 toward $($tg.V)"
+        }
+    }
+    # without the 23.09.0.0 installer named (none named, or only 24.12.1.0): not done as the run stands, naming 23.09.0.0;
+    # 24.12.1.0 is no substitute, as it does not list 21.08
+    foreach ($c in @(@{ What = 'no StepInstallers'; S = @(); Second = '               24.12.1.0 NOT NAMED - add it to StepInstallers' },
+            @{ What = 'only 24.12.1.0 named'; S = @((Get-StepInstallerList -Value @($f2412) -Data $d).Items); Second = '               24.12.1.0 Access-Connector-Installer-24.12.1.0.exe  (StepInstallers)' })) {
+        $rt = Get-Route -Read (New-RouteRead -Version '21.08.0.1') -Steps $c.S
+        Assert-Equal "$($rt.Kind)|$($rt.Refusal)|$($rt.Stops)|$(@($rt.Chain) -join ',')|$($rt.MissingStep)|$($rt.StepCount)|$($rt.Substitute)|$($rt.InstallsVersion)|$($rt.EndVersion)" 'nopath|nopath|True|23.09.0.0,24.12.1.0,26.10|23.09.0.0|3|False||21.08.0.1' "$($c.What): the route"
+        Assert-Equal $rt.RefusalText "there is no listed direct upgrade from 21.08.0.1 to 26.10 in the path data. Upgrade it step by step (the fleet file's StepInstallers), or uninstall it and install fresh (-ForceUninstallAndReinstall)." "$($c.What): the refusal"
+        $want = @(
+            '  TENANT1        connector1.example.local'
+            '      has    : 21.08.0.1 (Workspace ONE Access Connector)'
+            "      target : 26.10 (the group's installer)"
+            '      path   : 21.08.0.1 -> 23.09.0.0 -> 24.12.1.0 -> 26.10. 3 runs.'
+            '               (upgrade-paths.psd1; read 2026-12-14)'
+            '               (on-premises Access: -> 26.05 and stop)'
+            '      files  : 23.09.0.0 NOT NAMED - add it to StepInstallers'
+            $c.Second
+            "               26.10     the group's installer"
+            '      note   : not proven from this version (upgrade-paths.psd1 lists it as Unproven).'
+            '      route  : NOT DONE AS THE RUN STANDS. There is no listed direct upgrade from 21.08.0.1 to 26.10. Two ways on:'
+            '               A. Step by step: name the installer of 23.09.0.0 under StepInstallers in the fleet file, then run the same command; each run takes one step (3 runs).'
+            ('               ' + $script:WayB)
+            ('               ' + $script:StopSentence))
+        Assert-Equal ((Get-RouteEntryLines -Route $rt) -join "`n") ($want -join "`n") "$($c.What): the ROUTE entry"
+    }
+    # 22.09.1.25 keeps its chain through 24.07 (the tie to the higher first step; the tie-break case below);
+    # with 23.09.0.0 and 24.12.1.0 named and not 24.07, 23.09.0.0, which lists 22.09 since the owner's word of
+    # 2026-12-14, is taken as a substitute step (while it listed 21.08 only, the run was not done as it stood)
+    $r = Get-Route -Read (New-RouteRead -Version '22.09.1.25') -Steps $steps
+    Assert-Equal "$($r.Kind)|$(@($r.Chain) -join ',')|$($r.StepVersion)|$($r.StepFile)|$($r.NextStep)|$($r.MissingStep)|$($r.StepCount)|$($r.Substitute)" "step|24.07,24.12.1.0,26.10|23.09.0.0|$f2309|24.12.1.0|24.07|3|True" '22.09.1.25 with 23.09.0.0 and 24.12.1.0 named: the chain unchanged, 23.09.0.0 taken as a substitute'
+    $r = Get-Route -Read (New-RouteRead -Version '22.09.1.25') -Steps @(@((Get-StepInstallerList -Value @('Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe') -Data $d).Items) + $steps)
+    Assert-Equal "$($r.Kind)|$($r.StepVersion)|$($r.NextStep)|$($r.StepCount)" 'step|24.07|24.12.1.0|3' '22.09.1.25 with 24.07 named as well: its step is 24.07'
+    # a group installer the path data has no entry for (27.1.0.0, made up) is still not checked; 23.09.0.0 has an entry now
+    $r = Get-Route -Read (New-RouteRead -Version '21.08.0.1') -T (New-RouteEntry -Installer 'Installers\Access-Connector-Installer-27.1.0.0.exe')
+    Assert-Equal "$($r.Kind)|$($r.InstallsVersion)" 'nodataentry|27.1.0.0' 'an installer with no entry: not checked'
+    $r = Get-Route -Read (New-RouteRead -Version '21.08.0.1') -T (New-RouteEntry -Installer $f2309)
+    Assert-Equal "$($r.Kind)|$($r.Target)|$($r.InstallsVersion)|$($r.Unproven)" 'direct|23.09.0.0|23.09.0.0|True' 'a group on 23.09.0.0: an upgrade in place from 21.08, not proven from it'
+    # a group on 23.09.0.0 upgrades 22.05 and 22.09.x in place: the entry lists 21.08, 22.05 and 22.09 (the
+    # owner's word of 2026-12-14; before the entry: not checked, upgraded; with the entry listing 21.08 only:
+    # refused). 22.05 and 22.09.0.0 are Unproven, 22.09.1.25 is not
+    foreach ($v in @(@('22.05.0.0', $true), @('22.09.0.0', $true), @('22.09.1.25', $false))) {
+        $r = Get-Route -Read (New-RouteRead -Version $v[0]) -T (New-RouteEntry -Installer $f2309)
+        Assert-Equal "$($r.Kind)|$($r.Rule)|$($r.Refusal)|$($r.Stops)|$($r.InstallsVersion)|$($r.Unproven)" "direct|direct||False|23.09.0.0|$($v[1])" "$($v[0]) in a group on 23.09.0.0: an upgrade in place"
+        Assert-True (@(Get-RouteEntryLines -Route $r) -ccontains '      route  : UPGRADE IN PLACE to 23.09.0.0.') "$($v[0]): ROUTE"
+    }
+    # a version the data names from which no chain of listed upgrades reaches the group's installer (Kind
+    # nochain): with a data file without the two 24.12 entries, 24.07.0.0 in a group on 26.10. ROUTE offers
+    # only the uninstall; the refusal text, which the connector gives too, names both ways
+    $gap = Get-PathData; $gap['Paths'] = @($gap.Paths | Where-Object { $_.Version -notlike '24.12*' })
+    $r = Get-Route -Read (New-RouteRead -Version '24.07.0.0') -Data $gap
+    Assert-Equal "$($r.Kind)|$($r.Rule)|$($r.Refusal)|$($r.Stops)|$(@($r.Chain).Count)" 'nochain|nopath|nopath|True|0' '24.07.0.0 with no chain to 26.10: a real run stops'
+    Assert-True (@(Get-RouteEntryLines -Route $r) -ccontains '      route  : NOT DONE AS THE RUN STANDS. No step path is known to this tool from 24.07.0.0. Uninstall-and-reinstall is the only route offered, and it is not proven from this version: run with -ForceUninstallAndReinstall -Connector connector1.example.local.') '24.07.0.0 with no chain: ROUTE offers only the uninstall'
+    Assert-True (@(Get-RouteEntryLines -Route $r) -ccontains '      path   : none known from 24.07.0.0 to 26.10 in upgrade-paths.psd1.') '24.07.0.0 with no chain: the path line'
+    Assert-Equal $r.RefusalText "there is no listed direct upgrade from 24.07.0.0 to 26.10 in the path data. Upgrade it step by step (the fleet file's StepInstallers), or uninstall it and install fresh (-ForceUninstallAndReinstall)." '24.07.0.0 with no chain: the refusal names both ways'
+}
+Invoke-TestCase '1.7.0 (owner 2026-12-14, the tie-break): since 23.09.0.0 lists 22.05 and 22.09, a 22.09.1.25 connector in a group on 26.10 has two chains of three runs, through 23.09.0.0 and through 24.07; Get-UpgradeChain takes the one whose version is higher at the first place they differ, 24.07, whatever the order of the path data''s entries or of StepInstallers; with 23.09.0.0, 24.07 and 24.12.1.0 named the run takes 24.07, and ROUTE, Verify and the wrapper say what they say with 24.07 and 24.12.1.0 alone; with 24.07 not named the run takes 23.09.0.0 as a substitute, which the wrapper accepts, while Verify still names the chain through 24.07; 21.08.0.1 still goes through 23.09.0.0; 22.05.0.0 in a group on 23.09.0.0 is an upgrade in place' {
+    . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
+    . ([scriptblock]::Create((Get-GenTable $orchText)[0]))
+    $d = Get-PathData
+    $f2309 = 'Installers\Workspace-ONE-Access-Connector-Installer-23.09.0.0.exe'; $f2407 = 'Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe'; $f2412 = 'Installers\Access-Connector-Installer-24.12.1.0.exe'
+    $all3 = @((Get-StepInstallerList -Value @($f2309, $f2407, $f2412) -Data $d).Items)
+    $two = @((Get-StepInstallerList -Value @($f2407, $f2412) -Data $d).Items)
+    $no2407 = @((Get-StepInstallerList -Value @($f2309, $f2412) -Data $d).Items)
+    # both first steps list 22.09.1.25 and both chains are three runs; the higher first step is taken
+    Assert-Equal "$(Get-PathRule -Data $d -Installed '22.09.1.25' -Target '23.9.0.0')|$(Get-PathRule -Data $d -Installed '22.09.1.25' -Target '24.7.0.0')" 'direct|direct' '22.09.1.25 to 23.09.0.0 and to 24.07: both listed'
+    Assert-Equal (@(Get-UpgradeChain -Data $d -Installed '22.09.1.25' -Target '26.10') -join ',') '24.07,24.12.1.0,26.10' 'the chain from 22.09.1.25'
+    Assert-Equal (@(Get-UpgradeChain -Data $d -Installed '23.09.0.0' -Target '26.10') -join ',') '24.12.1.0,26.10' 'the chain on from 23.09.0.0 (two runs: the other chain is as short)'
+    # deterministic: the path data's entries in reverse order give the same chain; each order of StepInstallers the same step
+    $rev = Get-PathData; $rev['Paths'] = @($rev.Paths[($rev.Paths.Count - 1)..0])
+    Assert-Equal (@(Get-UpgradeChain -Data $rev -Installed '22.09.1.25' -Target '26.10') -join ',') '24.07,24.12.1.0,26.10' 'the chain, entries in reverse order'
+    foreach ($o in @(@(0, 1, 2), @(2, 1, 0), @(1, 0, 2), @(2, 0, 1))) {
+        $sc = Get-StepChoice -Data $d -Installed '22.09.1.25' -Target '26.10.0.0' -Steps @($all3[$o[0]], $all3[$o[1]], $all3[$o[2]])
+        Assert-Equal "$($sc.Kind)|$($sc.StepVersion)|$($sc.Substitute)" 'step|24.07|False' "the step, StepInstallers in the order $($o -join ',')"
+    }
+    # ROUTE with the three named, and with 24.07 and 24.12.1.0 alone (the lab dry run of 2026-12-14): the same entry
+    $want = @(
+        '  TENANT1        connector1.example.local'
+        '      has    : 22.09.1.25 (Workspace ONE Access Connector)'
+        "      target : 26.10 (the group's installer)"
+        '      path   : 22.09.1.25 -> 24.07 -> 24.12.1.0 -> 26.10. 3 runs.'
+        '               (upgrade-paths.psd1; read 2026-12-14)'
+        '               (on-premises Access: -> 26.05 and stop)'
+        '      hotfix : listed for 26.10; applied by the run that installs it.'
+        '      files  : 24.07     Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe  (StepInstallers)'
+        '               24.12.1.0 Access-Connector-Installer-24.12.1.0.exe  (StepInstallers)'
+        "               26.10     the group's installer"
+        '      route  : THIS RUN REACHES 24.07, NOT 26.10. There is no listed direct upgrade from 22.09.1.25 to 26.10. Two ways on:'
+        '               A. Step by step (this run): installs 24.07 in place. Check the connector, then run the same command again for 24.12.1.0, and again for 26.10.'
+        ('               ' + $script:WayB))
+    foreach ($c in @(@{ What = '23.09.0.0, 24.07 and 24.12.1.0 named'; S = $all3 }, @{ What = '24.07 and 24.12.1.0 named'; S = $two })) {
+        $rt = Get-Route -Read (New-RouteRead -Version '22.09.1.25') -Steps $c.S
+        Assert-Equal "$($rt.Kind)|$(@($rt.Chain) -join ',')|$($rt.StepVersion)|$($rt.StepFile)|$($rt.NextStep)|$($rt.StepCount)|$($rt.Substitute)|$($rt.Stops)" "step|24.07,24.12.1.0,26.10|24.07|$f2407|24.12.1.0|3|False|False" "$($c.What): the route"
+        Assert-Equal ((Get-RouteEntryLines -Route $rt) -join "`n") ($want -join "`n") "$($c.What): the ROUTE entry"
+        Assert-Equal (Get-EffectiveTenant -T (New-RouteEntry) -Route $rt).Installer $f2407 "$($c.What): staged with the 24.07 installer"
+    }
+    # Verify names the chain, whatever StepInstallers holds
+    $st = { param([string]$V) [pscustomobject]@{ InstalledVersion = $V; Generation = 'earlier'; ProductName = 'Workspace ONE Access Connector'; Services = @([pscustomobject]@{ Key = 'DirectorySyncService'; Name = 'x'; Status = 'Running' }); Legacy = @(); Unknown = @(); OtherServices = @() } }
+    Assert-Equal (Get-VerifyUpgradeLine -State (& $st '22.09.1.25') -T (New-RouteEntry) -Data $d) 'upgrade: 22.09.1.25 -> 26.10 needs 3 steps (24.07, 24.12.1.0, 26.10) (on-premises Access: stop at 26.05; see upgrade-paths.psd1)' 'Verify: 22.09.1.25'
+    # 24.07 not named: 23.09.0.0, which lists 22.09, is taken as a substitute (three runs still)
+    $rt = Get-Route -Read (New-RouteRead -Version '22.09.1.25') -Steps $no2407
+    Assert-Equal "$($rt.Kind)|$(@($rt.Chain) -join ',')|$($rt.StepVersion)|$($rt.StepFile)|$($rt.NextStep)|$(@($rt.NextChain) -join ',')|$($rt.MissingStep)|$($rt.StepCount)|$($rt.Substitute)" "step|24.07,24.12.1.0,26.10|23.09.0.0|$f2309|24.12.1.0|24.12.1.0,26.10|24.07|3|True" '24.07 not named: the route'
+    $want = @(
+        '  TENANT1        connector1.example.local'
+        '      has    : 22.09.1.25 (Workspace ONE Access Connector)'
+        "      target : 26.10 (the group's installer)"
+        '      path   : 22.09.1.25 -> 24.07 -> 24.12.1.0 -> 26.10. 3 runs.'
+        '               (upgrade-paths.psd1; read 2026-12-14)'
+        '               (on-premises Access: -> 26.05 and stop)'
+        '      hotfix : listed for 26.10; applied by the run that installs it.'
+        '      files  : 24.07     NOT NAMED - add it to StepInstallers (this run takes 23.09.0.0: Workspace-ONE-Access-Connector-Installer-23.09.0.0.exe)'
+        '               24.12.1.0 Access-Connector-Installer-24.12.1.0.exe  (StepInstallers)'
+        "               26.10     the group's installer"
+        '      route  : THIS RUN REACHES 23.09.0.0, NOT 26.10. There is no listed direct upgrade from 22.09.1.25 to 26.10. Two ways on:'
+        '               A. Step by step (this run): installs 23.09.0.0 in place (24.07, the step the path names, is not named under StepInstallers). Check the connector, then run the same command again for 24.12.1.0, and again for 26.10.'
+        ('               ' + $script:WayB))
+    Assert-Equal ((Get-RouteEntryLines -Route $rt) -join "`n") ($want -join "`n") '24.07 not named: the ROUTE entry'
+    # the next run, on 23.09.0.0 (which registers 23.09.0.0.111), takes 24.12.1.0
+    $r2 = Get-Route -Read (New-RouteRead -Version '23.09.0.0.111') -Steps $no2407
+    Assert-Equal "$($r2.Kind)|$($r2.StepVersion)|$($r2.NextStep)|$($r2.StepCount)|$($r2.Substitute)" 'step|24.12.1.0|26.10|2|False' '24.07 not named: the run after the substitute'
+    # 21.08.0.1 with the three named: 24.07 does not list 21.08, so the step is 23.09.0.0, to 26.10 and to 26.05
+    foreach ($tg in @(@{ V = '26.10'; I = 'Installers\Access-Connector-Installer-26.10.0.0.exe'; Verify = 'upgrade: 21.08.0.1 -> 26.10 needs 3 steps (23.09.0.0, 24.12.1.0, 26.10) (on-premises Access: stop at 26.05; see upgrade-paths.psd1)' },
+            @{ V = '26.05'; I = 'Installers\Access-Connector-Installer-26.05.0.0.exe'; Verify = 'upgrade: 21.08.0.1 -> 26.05 needs 3 steps (23.09.0.0, 24.12.1.0, 26.05)' })) {
+        $T = New-RouteEntry -Installer $tg.I
+        $rt = Get-Route -Read (New-RouteRead -Version '21.08.0.1') -T $T -Steps $all3
+        Assert-Equal "$($rt.Kind)|$(@($rt.Chain) -join ',')|$($rt.StepVersion)|$($rt.NextStep)|$($rt.StepCount)|$($rt.Substitute)|$($rt.Unproven)" "step|23.09.0.0,24.12.1.0,$($tg.V)|23.09.0.0|24.12.1.0|3|False|True" "21.08.0.1 toward $($tg.V): the route"
+        $l = @(Get-RouteEntryLines -Route $rt)
+        Assert-True ($l -ccontains "      route  : THIS RUN REACHES 23.09.0.0, NOT $($tg.V). There is no listed direct upgrade from 21.08.0.1 to $($tg.V). Two ways on:" -and $l -ccontains '      files  : 23.09.0.0 Workspace-ONE-Access-Connector-Installer-23.09.0.0.exe  (StepInstallers)' -and -not ($l -match '24\.07')) "21.08.0.1 toward $($tg.V): ROUTE: $($l -join ' | ')"
+        Assert-Equal (Get-VerifyUpgradeLine -State (& $st '21.08.0.1') -T $T -Data $d) $tg.Verify "Verify: 21.08.0.1 toward $($tg.V)"
+    }
+    # 22.05.0.0 in a group on 23.09.0.0: an upgrade in place, not proven from 22.05
+    $T = New-RouteEntry -Installer $f2309
+    $rt = Get-Route -Read (New-RouteRead -Version '22.05.0.0') -T $T
+    $want = @(
+        '  TENANT1        connector1.example.local'
+        '      has    : 22.05.0.0 (Workspace ONE Access Connector)'
+        "      target : 23.09.0.0 (the group's installer)"
+        '      path   : 22.05.0.0 -> 23.09.0.0. 1 run.'
+        '               (upgrade-paths.psd1; read 2026-12-14)'
+        '      hotfix : not listed for 23.09.0.0 (the path data lists it for 26.05, 26.10); not applied by this run.'
+        '      note   : not proven from this version (upgrade-paths.psd1 lists it as Unproven).'
+        '      route  : UPGRADE IN PLACE to 23.09.0.0.')
+    Assert-Equal ((Get-RouteEntryLines -Route $rt) -join "`n") ($want -join "`n") '22.05.0.0 in a group on 23.09.0.0: the ROUTE entry'
+    Assert-Equal (Get-VerifyUpgradeLine -State (& $st '22.05.0.0') -T $T -Data $d) 'upgrade: 22.05.0.0 -> 23.09.0.0 needs 1 step (23.09.0.0)' 'Verify: 22.05.0.0 in a group on 23.09.0.0'
+    # the wrapper: it decides only whether the installer it is given lists the installed version, so it
+    # takes 24.07 and 23.09.0.0 alike as a step from 22.09.1.25, and 23.09.0.0 as an upgrade from 22.05
+    & {
+        . ([scriptblock]::Create((Get-FnText wrapper $script:WrapGateFns)))
+        $w = ConvertTo-WireData $d
+        $rows = @(
+            @{ I = '22.09.1.25'; Iv = '24.7.0.0'; Tv = '26.10'; Want = 'step|direct||Step upgrade (22.9.1.25 -> 24.7.0.0, toward 26.10)' },
+            @{ I = '22.09.1.25'; Iv = '23.9.0.0'; Tv = '26.10'; Want = 'step|direct||Step upgrade (22.9.1.25 -> 23.9.0.0, toward 26.10)' },
+            @{ I = '21.08.0.1'; Iv = '23.9.0.0'; Tv = '26.05'; Want = 'step|direct||Step upgrade (21.8.0.1 -> 23.9.0.0, toward 26.05)' },
+            @{ I = '22.05.0.0'; Iv = '23.9.0.0'; Tv = ''; Want = 'upgrade|direct||Upgrade (22.5.0.0 -> 23.9.0.0)' },
+            @{ I = '22.09.1.25'; Iv = '26.10.0.0'; Tv = ''; Want = 'nopath|||REFUSED - no listed direct upgrade from 22.9.1.25 to 26.10.0.0' })
+        foreach ($r in $rows) {
+            $p = New-GateProducts -Installed @(, @('Workspace ONE Access Connector', $r.I, $script:Guid1))
+            $g = Get-GateDecision -Products $p -InstallerVersion ([version]$r.Iv) -InstallerVersionText $r.Iv -Paths $w -TargetVersion $r.Tv -Services @('DirectorySyncService')
+            Assert-Equal "$($g.Action)|$($g.PathCheck)|$(if ($g.Action -eq 'nopath') { '' } else { $g.Refusal })|$($g.InstallAction)" $r.Want "the wrapper: $($r.I) with the $($r.Iv) installer"
+        }
+    }
 }
 Invoke-TestCase '1.7.0 (contract 7, cases 25, 27 and 28): the ROUTE entry of route B (5.4.3): services, FIPS, folder, server, the java lines, config, hotfix, applies, LOST and the procedure''s list note; a direct path adds its line (owner 2a); on the installer''s version it is skipped with the note naming -ForceReinstall' {
     . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
@@ -5624,7 +5869,7 @@ Invoke-TestCase '1.7.0 (contract 7, case 71): the route line of each Kind (5.4.2
         @{ K = 'direct'; R = (New-RouteRead -Version '24.12.1.0' -Generation 'current'); Want = @('      route  : UPGRADE IN PLACE to 26.10.') },
         @{ K = 'update'; R = (New-RouteRead -Version '24.12.2.0' -Generation 'current'); Want = @('      route  : UPGRADE IN PLACE to 26.10; the path is not checked (see path).') },
         @{ K = 'nodataentry'; R = (New-RouteRead -Version '26.10.0.0' -Generation 'current'); T = (New-RouteEntry -Installer 'Installers\Access-Connector-Installer-27.1.0.0.exe'); Want = @('      route  : UPGRADE IN PLACE to 27.1.0.0; the path is not checked (see path).') },
-        @{ K = 'below'; R = (New-RouteRead -Version '21.8.0.0'); Want = @('      route  : NOT DONE AS THE RUN STANDS. No step path is known to this tool from 21.8.0.0. Uninstall-and-reinstall is the only route offered, and it is not proven from this version: run with -ForceUninstallAndReinstall -Connector connector1.example.local.', "               $($script:StopSentence)") },
+        @{ K = 'below'; R = (New-RouteRead -Version '20.10.0.0'); Want = @('      route  : NOT DONE AS THE RUN STANDS. No step path is known to this tool from 20.10.0.0. Uninstall-and-reinstall is the only route offered, and it is not proven from this version: run with -ForceUninstallAndReinstall -Connector connector1.example.local.', "               $($script:StopSentence)") },
         @{ K = 'refused (legacy)'; R = (New-RouteRead -Generation '' -Services @() -Legacy @([ordered]@{ Name = 'VMware Identity Manager Connector'; Version = '19.03.0.1' })); Want = @('      route  : REFUSED: VMware Identity Manager Connector 19.03.0.1 is another product (the legacy family), which no connector installer upgrades.', "               $($script:StopSentence)") },
         @{ K = 'refused (norestart)'; R = (New-RouteRead -Generation '' -Services @() -Marker ([ordered]@{ Word = 'restart-needed'; Time = '2026-12-13T09:15:30'; Route = 'uninstallreinstall'; RemovedVersion = '22.09.1.25'; RestartReason = 'exit3010'; Locked = $true }) -LastBoot '2026-12-13T08:00:00'); Want = @('      route  : REFUSED: the last run uninstalled the connector and stopped for a restart (2026-12-13 09:15:30), and the server has not restarted since. Restart the server, then run the same command again.', "               $($script:StopSentence)") },
         @{ K = 'notread, route A'; R = (New-RouteRead -NotRead); Want = @('      route  : decided on the connector by the same rules (the path data and what it finds installed); a refusal there changes nothing.') },
@@ -5647,9 +5892,9 @@ Invoke-TestCase '1.7.0 (contract 7, case 71): the route line of each Kind (5.4.2
     # path lines of the kinds that are not checked or have no chain
     Assert-True (@(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '24.12.2.0' -Generation 'current'))) -ccontains '      path   : not checked: 24.12.2.0 is not named in the path data; it is taken as a later update of a release that upgrades to 26.10.') 'path: update'
     Assert-True (@(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '26.10.0.0' -Generation 'current') -T (New-RouteEntry -Installer 'Installers\Access-Connector-Installer-27.1.0.0.exe'))) -ccontains '      path   : not checked: the path data has no entry for 27.1.0.0.') 'path: nodataentry'
-    Assert-True (@(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '21.8.0.0'))) -ccontains '      path   : none known from 21.8.0.0 to 26.10 in upgrade-paths.psd1.') 'path: below'
+    Assert-True (@(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '20.10.0.0'))) -ccontains '      path   : none known from 20.10.0.0 to 26.10 in upgrade-paths.psd1.') 'path: below'
     $l = @(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '24.12.1.0' -Generation 'current')))
-    Assert-True ($l -ccontains '      path   : 24.12.1.0 -> 26.10. 1 run.' -and $l -ccontains '               (upgrade-paths.psd1; read 2026-12-04)' -and $l -ccontains '               (on-premises Access: -> 26.05 and stop)') "path: direct, one run: $($l -join ' | ')"
+    Assert-True ($l -ccontains '      path   : 24.12.1.0 -> 26.10. 1 run.' -and $l -ccontains '               (upgrade-paths.psd1; read 2026-12-14)' -and $l -ccontains '               (on-premises Access: -> 26.05 and stop)') "path: direct, one run: $($l -join ' | ')"
     $l = @(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '24.12.1.0' -Generation 'current') -T (New-RouteEntry -Installer 'Installers\Access-Connector-Installer-26.05.0.0.exe')))
     Assert-True ($l -ccontains '      path   : 24.12.1.0 -> 26.05. 1 run.' -and -not ($l -match 'on-premises')) "case 64: a path to 26.05 has no on-premises bracket: $($l -join ' | ')"
     # route A: a Requires on the path that the server does not meet
@@ -5717,11 +5962,12 @@ Invoke-TestCase '1.7.0 (contract 7, case 74; D24): Verify''s upgrade line (Get-V
     $st = { param([string]$V, [string]$G = 'current', [hashtable]$More = @{}) $o = [pscustomobject]@{ InstalledVersion = $V; Generation = $G; ProductName = $(if ($G -eq 'earlier') { 'Workspace ONE Access Connector' } elseif ($G) { 'Access Connector' } else { '' }); Services = @([pscustomobject]@{ Key = 'DirectorySyncService'; Name = 'x'; Status = 'Running' }); Legacy = @(); Unknown = @(); OtherServices = @(); JavaCount = 2; JavaWithFlag = 2; KeytabBytes = -1; Cert = $null }; foreach ($k in $More.Keys) { $o.$k = $More[$k] }; $o }
     $cases = [ordered]@{
         'chain (3 steps, on-premises)' = @((& $st '22.09.1.25' 'earlier'), 'upgrade: 22.09.1.25 -> 26.10 needs 3 steps (24.07, 24.12.1.0, 26.10) (on-premises Access: stop at 26.05; see upgrade-paths.psd1)')
+        'chain from 21.08 (owner 2026-12-14)' = @((& $st '21.08.0.1' 'earlier'), 'upgrade: 21.08.0.1 -> 26.10 needs 3 steps (23.09.0.0, 24.12.1.0, 26.10) (on-premises Access: stop at 26.05; see upgrade-paths.psd1)')
         'direct' = @((& $st '24.12.1.0'), 'upgrade: 24.12.1.0 -> 26.10 needs 1 step (26.10) (on-premises Access: stop at 26.05; see upgrade-paths.psd1)')
         'same' = @((& $st '26.10.0.0'), "upgrade: none needed (on the group's installer, 26.10)")
         'none installed' = @((& $st '' '' @{ Services = @() }), 'upgrade: nothing installed; a run installs 26.10 fresh')
         'newer' = @((& $st '26.10.0.1'), "upgrade: none (the installed version is newer than the group's installer, 26.10)")
-        'below' = @((& $st '21.8.0.0' 'earlier'), 'upgrade: 21.8.0.0 -> 26.10: no step path is known; only -ForceUninstallAndReinstall is offered (not proven from this version)')
+        'below' = @((& $st '20.10.0.0' 'earlier'), 'upgrade: 20.10.0.0 -> 26.10: no step path is known; only -ForceUninstallAndReinstall is offered (not proven from this version)')
         'not checked (update)' = @((& $st '24.12.2.0'), 'upgrade: 24.12.2.0 -> 26.10: not checked (a later update of a listed release) (on-premises Access: stop at 26.05; see upgrade-paths.psd1)')
         'legacy' = @((& $st '' '' @{ Services = @(); Legacy = @([pscustomobject]@{ Name = 'VMware Identity Manager Connector'; Version = '19.03.0.1' }) }), 'upgrade: refused (legacy family)')
         'unknown' = @((& $st '' '' @{ Services = @(); Unknown = @([pscustomobject]@{ Name = 'Omnissa Foo Connector'; Version = '1.0'; Publisher = 'Omnissa, LLC' }) }), 'upgrade: refused (unknown connector-like product)')
@@ -5794,7 +6040,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 3, 17 and 26; 2.3): job.json written b
         # with the path data: the whole table, nested values included, and the group's installer version as the data writes it
         $script:PathData = [pscustomobject]@{ Data = (Get-PathData); ReadNewest = '2026-12-13'; Sha12 = 'abcdef012345' }
         $j = & $read $T
-        Assert-Equal "$($j.TargetVersion)|$(@($j.UpgradePaths.Paths).Count)|$(@($j.UpgradePaths.Paths[4].Requires.WindowsBuilds) -join ',')|$(@($j.UpgradePaths.Patch.AppliesTo) -join ',')|$($j.UpgradePaths.OnPremises.LastVersion)" '26.10|5|14393,17763,20348,26100|26.05,26.10|26.05' 'with the path data: UpgradePaths whole, TargetVersion'
+        Assert-Equal "$($j.TargetVersion)|$(@($j.UpgradePaths.Paths).Count)|$(@($j.UpgradePaths.Paths[5].Requires.WindowsBuilds) -join ',')|$(@($j.UpgradePaths.Patch.AppliesTo) -join ',')|$($j.UpgradePaths.OnPremises.LastVersion)" '26.10|6|14393,17763,20348,26100|26.05,26.10|26.05' 'with the path data: UpgradePaths whole, TargetVersion'
         Assert-Equal "$($j.StepVersion)|$($j.StepCount)" '|0' 'with the path data, no route: no step'
         # case 17: an in-between step: the step's installer, no ExpectVersionPrefix, the step fields, TargetVersion from the route
         $route = Get-Route -Read (New-RouteRead) -T $T -Steps @((Get-StepInstallerList -Value 'Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe' -Data $script:PathData.Data).Items)
@@ -6592,12 +6838,12 @@ Invoke-TestCase '1.7.0 (contract 7, cases 2, 3 and 73; 1.4, 4.5.5): Read-Upgrade
         Copy-Item -LiteralPath $script:PathsFile -Destination (Join-Path $w 'upgrade-paths.psd1')
         $full = (Resolve-Path -LiteralPath (Join-Path $w 'upgrade-paths.psd1')).ProviderPath
         $r = Read-UpgradePaths
-        Assert-Equal "$($r.File)|$($r.ReadNewest)|$($r.Sha12)" ("$full|2026-12-13|" + (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.Substring(0, 12).ToLowerInvariant()) 'a valid file'
+        Assert-Equal "$($r.File)|$($r.ReadNewest)|$($r.Sha12)" ("$full|2026-12-14|" + (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.Substring(0, 12).ToLowerInvariant()) 'a valid file'
         Assert-True ($r.Sha12 -cmatch '^[0-9a-f]{12}$') 'Sha12 lower case'
         $t = [IO.File]::ReadAllText($script:PathsFile)
         Set-Content -LiteralPath $full -Value ($t -replace 'FormatVersion = 1', 'FormatVersion = 2' -replace "Read    = '2026-12-04'", "Read    = '2026-13-01'") -NoNewline
         $m = ''; try { $null = Read-UpgradePaths } catch { $m = $_.Exception.Message }
-        Assert-True ($m.StartsWith("STOPRUN paths: The path data file $full is not valid. Nothing was contacted:`n  upgrade-paths.psd1: top level: FormatVersion is '2', not the number 1`n  upgrade-paths.psd1: Paths[1] (24.07): Read '2026-13-01' is not a date written yyyy-MM-dd`n  upgrade-paths.psd1: Paths[2] (24.12.0.0): Read '2026-13-01'")) "case 2: the stop: $m"
+        Assert-True ($m.StartsWith("STOPRUN paths: The path data file $full is not valid. Nothing was contacted:`n  upgrade-paths.psd1: top level: FormatVersion is '2', not the number 1`n  upgrade-paths.psd1: Paths[2] (24.07): Read '2026-13-01' is not a date written yyyy-MM-dd`n  upgrade-paths.psd1: Paths[3] (24.12.0.0): Read '2026-13-01'")) "case 2: the stop: $m"
         Set-Content -LiteralPath $full -Value '@{ FormatVersion = 1; Paths = @( (Get-ChildItem) ) }'
         $m = ''; try { $null = Read-UpgradePaths } catch { $m = $_.Exception.Message }
         Assert-True ($m -clike "STOPRUN paths: The path data file $full could not be read: *. Nothing was contacted.") "a file Import-PowerShellDataFile refuses (code in it): $m"
@@ -6716,7 +6962,7 @@ Invoke-TestCase '1.7.0 (contract 7, case 12; 2.3, 2.4): the path data as New-Job
     . ([scriptblock]::Create((Get-FnText orch ($script:OrchRouteFns + 'New-JobJson'))))
     $keep = @{ PathData = $script:PathData; FleetData = $script:FleetData }
     try {
-        $d = Get-PathData; $d.Paths[1]['From'] = @('24.07.0.0')
+        $d = Get-PathData; $d.Paths[2]['From'] = @('24.07.0.0')
         $script:PathData = [pscustomobject]@{ Data = $d }; $script:FleetData = @{ JavaPatchDir = $null }
         $SkipDomainCheck = $false; $DryRun = $false; $ForceReinstall = $false; $SkipJavaPatch = $false; $AllowPasswordsInEventLog = $false; $ForceUninstallAndReinstall = $false; $RemoveJava = $false; $Mode = 'SSH'
         $f = New-JobJson -T (New-RouteEntry)
@@ -6911,8 +7157,8 @@ Invoke-TestCase '1.7.0 (fix OR-6): a version written as a number (no quotes) is 
     $l = Get-StepInstallerList -Value @(@{ Installer = 'Installers\y.exe'; InstallerVersion = 26.10 }, @{ Installer = 'Installers\z.exe'; InstallerVersion = $true }, @{ Installer = 'Installers\v.exe'; InstallerVersion = 24 }) -Data (Get-PathData)
     Assert-Equal (@($l.Problems) -join ' | ') "Installers\y.exe: InstallerVersion 26.1 $num | Installers\z.exe: InstallerVersion 'True' is not two to four numbers separated by dots | Installers\v.exe: InstallerVersion 24 $num" 'StepInstallers'
     $cases = @(
-        @{ W = 'Paths[2] Version'; Do = { param($d) $d.Paths[1]['Version'] = 24.12 }; Want = "upgrade-paths.psd1: Paths[2] (no Version): Version 24.12 $num" },
-        @{ W = 'Paths[1] From'; Do = { param($d) $d.Paths[0]['From'] = @('22.05', 22.09) }; Want = "upgrade-paths.psd1: Paths[1] (24.07): From item 22.09 $num" },
+        @{ W = 'Paths[3] Version'; Do = { param($d) $d.Paths[2]['Version'] = 24.12 }; Want = "upgrade-paths.psd1: Paths[3] (no Version): Version 24.12 $num" },
+        @{ W = 'Paths[2] From'; Do = { param($d) $d.Paths[1]['From'] = @('22.05', 22.09) }; Want = "upgrade-paths.psd1: Paths[2] (24.07): From item 22.09 $num" },
         @{ W = 'Patch.AppliesTo'; Do = { param($d) $d.Patch['AppliesTo'] = @('26.05', 26.10) }; Want = "upgrade-paths.psd1: Patch: AppliesTo item 26.1 $num" },
         @{ W = 'OnPremises.LastVersion'; Do = { param($d) $d.OnPremises['LastVersion'] = 26.05 }; Want = "upgrade-paths.psd1: OnPremises: LastVersion 26.05 $num" },
         @{ W = 'Unproven.Versions'; Do = { param($d) $d.Unproven['Versions'] = @(22.05) }; Want = "upgrade-paths.psd1: Unproven: Versions item 22.05 $num" },
@@ -8939,7 +9185,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 16, 17, 63 and 73): an SSH dry run wit
         $reads = @(Get-Calls $sshLog | Where-Object { $_ -match 'powershell -NoProfile -NonInteractive -Command -$' })
         Assert-Equal $reads.Count 2 'case 16: one read-only read per connector'
         Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'case 16: nothing copied before YES'
-        Assert-True ((@(Get-Content -LiteralPath $audit)[-1]) -match 'paths=2026-12-13/[0-9a-f]{12} route=connector1\.example\.local:step,connector2\.example\.local:direct"$') "case 73: the audit line: $(@(Get-Content -LiteralPath $audit)[-1])"
+        Assert-True ((@(Get-Content -LiteralPath $audit)[-1]) -match 'paths=2026-12-14/[0-9a-f]{12} route=connector1\.example\.local:step,connector2\.example\.local:direct"$') "case 73: the audit line: $(@(Get-Content -LiteralPath $audit)[-1])"
     } finally { Use-PathsFile -None; Set-FakeSsh @{}; Remove-Item -LiteralPath $audit -ErrorAction SilentlyContinue }
 }
 Invoke-TestCase '1.7.0 (contract 7, cases 20, 63 and 30): StepInstallers in the real script: a file that is missing is in the missing-files stop; a name without a version, or two of one version, stop the run; a version the data does not list is a note; with no data file SSH stops; Stage notes it and stages the group''s installer, with the on-premises warning at the end of PLAN; -ForceUninstallAndReinstall with -Parallel stops before any connector is contacted' {
@@ -8965,7 +9211,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 20, 63 and 30): StepInstallers in the 
         $r = Invoke-Tool @('-Fleet', 'v170', '-Mode', 'Stage', '-Connector', 'connector1.example.local')
         Assert-True ($r.Code -eq 0 -and (Test-ToolSays $r "[note] StepInstallers is not used with -Mode Stage: the staged job holds the group's installer only.")) "case 20: Stage: the note: $($r.Text)"
         $job = Get-Content -Raw -LiteralPath (Join-Path $remote 'connector1.example.local/ProgramData/AccessConnectorUpdate/job.json') | ConvertFrom-Json
-        Assert-Equal "$($job.Installer)|$($job.StepVersion)|$($job.TargetVersion)|$(@($job.UpgradePaths.Paths).Count)" 'Access-Connector-Installer-26.10.0.0.exe||26.10|5' 'case 20: Stage: job.json holds the group''s installer, the path data and TargetVersion'
+        Assert-Equal "$($job.Installer)|$($job.StepVersion)|$($job.TargetVersion)|$(@($job.UpgradePaths.Paths).Count)" 'Access-Connector-Installer-26.10.0.0.exe||26.10|6' 'case 20: Stage: job.json holds the group''s installer, the path data and TargetVersion'
         $iPlan = $r.Text.IndexOf('PLAN - mode Stage'); $iOn = $r.Text.IndexOf('On-premises Access: this run installs 26.10.'); $iStaged = $r.Text.IndexOf('connector1.example.local: staged in')
         Assert-True ($iPlan -ge 0 -and $iOn -gt $iPlan -and $iStaged -gt $iOn -and [regex]::Matches($r.Text, 'On-premises Access: this run installs').Count -eq 1) "case 63: Stage: the on-premises warning at the end of PLAN, once: $($r.Text)"
         # case 68 (2.2.4): WinRM with -Parallel and StepInstallers: the note, no step (this Mac then stops: WinRM needs Windows)
@@ -9117,14 +9363,14 @@ Invoke-TestCase '1.7.0 (fix round): a real SSH run of the real script with upgra
         Assert-Equal ((& $helperRuns) -join ',') 'connector1.example.local,connector2.example.local' 'the helper run once on each connector, in plan order'
         foreach ($h in 'connector1.example.local', 'connector2.example.local') {
             $job = Get-Content -Raw -LiteralPath (Join-Path $remote "$h/ProgramData/AccessConnectorUpdate/job.json") | ConvertFrom-Json
-            Assert-Equal "$($job.Installer)|$(@($job.UpgradePaths.Paths).Count)|$($job.TargetVersion)|$($job.StepVersion)|$($job.ForceUninstallAndReinstall)|$($job.RemoveJava)|$($job.DryRun)" 'Access-Connector-Installer-26.10.0.0.exe|5|26.10||False|False|False' "the job.json staged on $h"
+            Assert-Equal "$($job.Installer)|$(@($job.UpgradePaths.Paths).Count)|$($job.TargetVersion)|$($job.StepVersion)|$($job.ForceUninstallAndReinstall)|$($job.RemoveJava)|$($job.DryRun)" 'Access-Connector-Installer-26.10.0.0.exe|6|26.10||False|False|False' "the job.json staged on $h"
         }
         $csv = @(Get-ChildItem -LiteralPath $centralLogs -Filter 'ConnectorUpgrade_*.csv' -File | Sort-Object LastWriteTime | Select-Object -Last 1)
         Assert-True ($csv.Count -eq 1) "the summary CSV in $centralLogs"
         $rows = @(Import-Csv -LiteralPath $csv[0].FullName)
         Assert-Equal (@($rows | ForEach-Object { "$($_.Connector)=$($_.Status)/$($_.From)/$($_.To)" }) -join ',') 'connector1.example.local=Success/24.12.1.0/26.10.0.0,connector2.example.local=Success/24.12.0.0/26.10.0.0' 'the CSV rows'
         $al = @(Get-Content -LiteralPath $audit)[-1]
-        Assert-True ($al -match ' outcome=SUCCESS ' -and $al -match 'paths=2026-12-13/[0-9a-f]{12} route=connector1\.example\.local:direct,connector2\.example\.local:direct') "the audit line: $al"
+        Assert-True ($al -match ' outcome=SUCCESS ' -and $al -match 'paths=2026-12-14/[0-9a-f]{12} route=connector1\.example\.local:direct,connector2\.example\.local:direct') "the audit line: $al"
         # the password, as typed and base64-encoded (as it goes to the helper on standard input), nowhere on the screen, in the ssh calls or in a file of the run
         Assert-True (-not $r.Text.Contains($pw) -and -not $r.Text.Contains($pw64)) 'the password on the screen'
         Assert-True (-not (@(Get-Calls $sshLog) -join "`n").Contains($pw64) -and -not (@(Get-Calls $sshLog) -join "`n").Contains($pw)) 'the password in the ssh calls'

@@ -1,6 +1,6 @@
 # Getting Started
 
-Access Connector Automated Upgrade installs, upgrades and repairs Omnissa Access Connectors from one command. It is not tied to one connector version: the version installed is whichever installer file you name in the fleet file. So far it has been run with connector versions 24.12.0.0, 26.05.0.0 and 26.10.0.0 (`docs/Validation-Record.md`). Since 1.7.0 it also knows connectors of the earlier generation, named `Workspace ONE Access Connector`, and checks each upgrade against the supported upgrade paths, which it keeps as data in a file of their own, `FleetDeploy/upgrade-paths.psd1` (section 7.3). Release 1.7.0 is built and tested offline only: none of it has yet run on a connector.
+Access Connector Automated Upgrade installs, upgrades and repairs Omnissa Access Connectors from one command. It is not tied to one connector version: the version installed is whichever installer file you name in the fleet file. So far it has been run with connector versions 24.12.0.0, 26.05.0.0 and 26.10.0.0, on one connector also 24.07.0.0 and 24.12.1.0, and, in reads and dry runs only, 21.08.0.1 and 22.09.1.25 (`docs/Validation-Record.md`). Since 1.7.0 it also knows connectors of the earlier generation, named `Workspace ONE Access Connector`, and checks each upgrade against the supported upgrade paths, which it keeps as data in a file of their own, `FleetDeploy/upgrade-paths.psd1` (section 7.3). Release 1.7.0 is built and tested offline; on lab connectors it has so far only read and made dry runs (2026-12-14), and no real install, step or uninstall has run with it.
 
 This guide takes you from nothing to a first upgrade. It starts with a quick start: what to have ready and the steps in order, each with the section that explains it in full. Sections 1 to 13 then cover the two ways the tool can reach a connector (SSH and WinRM), how to stand up SSH on a Windows server, the fleet file and the upgrade-path data file, the first run and what it shows before you confirm it, older connectors, clean installs on new servers, and how to choose which connector services are installed. Section 14 gives worked examples for different networks, directory layouts and kinds of deployment, older connectors among them, and section 15 lists what the tool does not do, with what to do instead. Section 17 is a checklist of everything to get ready before an upgrade, to print and tick.
 
@@ -651,13 +651,13 @@ What the file holds. The versions in the last column are examples of the data, f
 
 | Part | What it says | In the file that ships with 1.7.0 |
 |---|---|---|
-| `Paths` | For each installer version: the installed versions it upgrades in place (`From`), the product name it registers, what it demands of the server (`Requires`, Windows builds) and notes printed for a run that installs it | 26.10 upgrades 24.12.0.0, 24.12.1.0 and 26.05 in place; 24.07 upgrades 22.05, 22.09.0.0, 22.09.1.0 and 23.09.0.0, and registers `Workspace ONE Access Connector` |
+| `Paths` | For each installer version: the installed versions it upgrades in place (`From`), the product name it registers, what it demands of the server (`Requires`, Windows builds) and notes printed for a run that installs it | 26.10 upgrades 24.12.0.0, 24.12.1.0 and 26.05 in place; 24.07 upgrades 22.05, 22.09.0.0, 22.09.1.0 and 23.09.0.0, and registers `Workspace ONE Access Connector`; 23.09.0.0 upgrades 21.08, 22.05 and 22.09 |
 | `Patch` | The versions the Java4Shell patch in `JavaPatchDir` is for | 26.05 and 26.10 |
 | `OnPremises` | The last connector version that an on-premises Access release supports | 26.05, for on-premises Access 24.12.x |
 | `Unproven` | Starting versions no installer of which was read: handled by the same rules, and marked "not proven" | 21.08, 22.05 and 22.09.0.0 |
 | `ReinstallFrom` | The starting versions the uninstall-and-reinstall procedure names (section 8.5) | 22.05, 22.09, 23.09 and 24.12 |
 
-Each entry says where it came from (`Source`) and when it was read (`Read`). The entries of the file as shipped were taken from an upgrade guide of December 2026, as their `Source` lines say; nobody on this project has opened the vendor pages that guide names. So check the entries for your versions against Omnissa's release notes (quick start, "What to have ready"). A version with two numbers, such as `26.10`, covers every release that starts with those two numbers.
+Each entry says where it came from (`Source`) and when it was read (`Read`). The entries of the file as shipped were taken from an upgrade guide of December 2026 and from the owner's word of 2026-12-14, as their `Source` lines say. For 24.12.1.0 and 26.10 the owner quoted two Omnissa pages, which their `Source` lines name; the steps from 21.08, 22.05 and 22.09 to 23.09.0.0, and the step from 24.12.1.0 to 26.05 named in the `Source` of 26.05 beside the guide, are his word, with no vendor page named for them. Apart from those two pages, the vendor pages the guide names have not been opened on this project. So check the entries for your versions against Omnissa's release notes (quick start, "What to have ready"). A version with two numbers, such as `26.10`, covers every release that starts with those two numbers.
 
 When Omnissa publishes a release, add an entry for it, with the versions its release notes say it can be upgraded from, and write in `Source` who confirmed it and in `Read` the date. Change `Patch` and `OnPremises` when Omnissa's advisories or interoperability information change. Upgrades, dry runs, `-Mode Stage` and `-Mode Verify` read the file before they contact anything: a file that cannot be read, or one with a fault, stops the run with the fault named, and nothing is contacted. The audit line names the data in force (`paths=<newest Read date>/<first 12 characters of its SHA-256>`).
 
@@ -672,7 +672,7 @@ Without the file the tool still runs, as releases before 1.7.0 did: a `[note]` s
 
 **Both generations.** Since 1.7.0 the tool also knows the earlier generation of the connector, `Workspace ONE Access Connector`, whose services are named without the `Access` prefix (`DirectorySyncService`, `UserAuthService`, `KerberosAuthService`, `VirtualAppService`) and whose folder is `Workspace ONE Access`. Up to 1.6.0 the tool did not see such a connector (14.18). On it the install script stops the services before the installer runs, applies the FIPS check and the keytab copy, and checks that generation's services after the install. Verify and Discover show the product name after its version. The repair modes refuse it: they repair the current generation only. A server with a product of the legacy family (`VMware Identity Manager Connector`), which no connector installer upgrades, a connector-like product of VMware or Omnissa that the tool does not know, or connector services left without a product, is refused with nothing touched (before 1.7.0 the last two got a fresh install planned over them). These hold with or without the data file. Products are matched by their exact names.
 
-**Tested:** built and tested offline only. Nothing in 1.7.0 has run on a connector or under Windows PowerShell 5.1. The earlier generation's product, service and folder names come from reading the installer packages, and on a lab server they were seen for one version only.
+**Tested:** built and tested offline. On 2026-12-14 1.7.0 ran on three lab connectors of the earlier generation (21.08.0.1 and 22.09.1.25), under Windows PowerShell 5.1 there, in Verify, Discover and dry runs only, apart from a command without `-DryRun` that stopped before `YES` (a step with `-Parallel`); no real install, step or uninstall has run with it. The earlier generation's product, service and folder names come from reading the installer packages; on lab servers the product and service names were seen for 24.07, 21.08.0.1 and 22.09.1.25.
 
 ## 8. Your first run
 
@@ -813,7 +813,7 @@ Then run the group's usual command. Each run takes one step on each connector th
 
 **JAVA_HOME.** Before an uninstall or an upgrade, while the services still run, and after an install where a service does not start, the tool's scripts on the connector warn when the machine's `JAVA_HOME`, or a service account's own, may stop a service or make it use another Java: a value that points at a folder with no `bin\java.exe`, or into the connector folder that the change removes or moves, and, before an uninstall, any value a service account has of its own. A service account's own value wins over the machine's, and can be read only while that account's profile is loaded; otherwise the warning says it could not be read. Each warning prints the commands to check and fix it on the connector. These warnings only read: the tool never changes `JAVA_HOME`. They are in the connector's run log and in the connector's message in the summary.
 
-**Tested:** built and tested offline only. Nothing in 1.7.0 has run on a connector: not `ROUTE`, the steps, the uninstall, the restart stops, `-RemoveJava`, the state file, the `JAVA_HOME` warnings or the recommendations.
+**Tested:** built and tested offline. On lab connectors 1.7.0 has run only to read and in dry runs (2026-12-14: `ROUTE` for the refusals of an older connector, for a first step and for uninstalling and installing fresh, with its notes, `RECOMMENDED`, the on-premises warning, the hotfix lines with `-SkipJavaPatch` and the warning for a machine `JAVA_HOME` inside the connector's folder; and the stop before `YES` of a step with `-Parallel`). Not run on a connector: a real step, the uninstall, the restart stops, the removal of a Java program by `-RemoveJava`, the state file written, the other `JAVA_HOME` warnings, and the recommendations against the Access console.
 
 ## 9. Kerberos Auth connectors
 
@@ -1623,7 +1623,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 - Running `-Tenant TENANT1` alone after step 8 goes over connector1 again: the installer step skips it, but the certificate step and the checks run on it again. Name the remaining connectors with `-Connector` to leave it alone.
 - Hand edits to the connector's service files, such as Java memory settings, are not carried through an upgrade. Note them first.
 - A connector that Discover could not reach gets a row with no `Group`, which the import refuses. Fix the connection and run Discover again, or fill the row in by hand.
-- Up to 1.6.0 the tool does not recognise a connector whose product is named `Workspace ONE Access Connector` (24.07 in the lab): by the code Discover and Verify do not see it (not run). See 14.18, Watch out, and judge such a connector by hand. Since 1.7.0 it knows both generations (section 7.3), but that has not yet run on a connector: check such a connector by hand as well.
+- Up to 1.6.0 the tool does not recognise a connector whose product is named `Workspace ONE Access Connector` (24.07 in the lab): by the code Discover and Verify do not see it (not run). See 14.18, Watch out, and judge such a connector by hand. Since 1.7.0 it knows both generations (section 7.3); in the lab 1.7.0 has so far only read such connectors and made dry runs on them (21.08.0.1 and 22.09.1.25, 2026-12-14): check such a connector by hand as well.
 
 **Tested:** Discover on ten connectors, and its drafts imported back, matching the hand-written fleet files. Upgrades one connector at a time, over SSH and over WinRM, with tool versions 1.0 to 1.2 (2026-11-21 and 22). The template saved by Microsoft Excel for Mac as a new workbook imported with the same result as the template itself (14.27). With 1.5.1 on 2026-11-24: Verify on all ten through the new SSH transport, and dry runs with and without Kerberos Auth. With 1.5.3 on 2026-12-04: Verify on eight (14.26). With 1.5.5 over SSH: on 2026-12-09 a version upgrade of a Kerberos Auth connector from 26.05 to 26.10 through the scheduled task, with the PFX certificate put back at the end of it (after a clean install of 26.05 on that server, 14.17), and a forced reinstall of a connector without Kerberos Auth (14.22); on 2026-12-10, on one connector without Kerberos Auth, upgrades from 24.07 through 24.12.1 to 26.10 (the tool did not recognise 24.07: Watch out, above). Not yet: a Discover draft saved as a workbook by Excel, an upgrade from a fleet file written by `-ImportFleet`, and Discover filling `Installer` with no fleet file (offline tests only).
 
@@ -1836,7 +1836,7 @@ ssh 'EXAMPLE\admin@connector1.example.local' hostname
 - Discover leaves `Installer` blank when `Installers` holds more than one installer, unless the connector is already in the fleet file.
 - An on-premises Access service can be too old for a new connector. Check the release notes. Since 1.7.0 the tool warns when a run installs a version above the on-premises limit in `upgrade-paths.psd1` (8.6); it does not stop the run.
 
-**Tested:** upgrades to 26.10.0.0 with the patch step, and `-Fleet` choosing the fleet file. Not yet: groups going to different versions, `-SkipJavaPatch`, and a run that only applies the patch. The patch applied only on the versions the data file lists (1.7.0) is built, not proven.
+**Tested:** upgrades to 26.10.0.0 with the patch step, and `-Fleet` choosing the fleet file. Not yet: groups going to different versions, a real run with `-SkipJavaPatch` (1.7.0's lines for it showed in a dry run on 2026-12-14), and a run that only applies the patch. The patch applied only on the versions the data file lists (1.7.0) is built, not proven.
 
 ### 14.24 FIPS mode, other ports or another install folder
 
@@ -2132,7 +2132,7 @@ For a group on 26.10 with one connector on 22.09.1.0 and one on 24.12.1.0, with 
       has    : 22.09.1.0 (Workspace ONE Access Connector)
       target : 26.10 (the group's installer)
       path   : 22.09.1.0 -> 24.07 -> 24.12.1.0 -> 26.10. 3 runs.
-               (upgrade-paths.psd1; read 2026-12-04)
+               (upgrade-paths.psd1; read 2026-12-14)
                (on-premises Access: -> 26.05 and stop)
       files  : 24.07     NOT NAMED - add it to StepInstallers
                24.12.1.0 NOT NAMED - add it to StepInstallers
@@ -2157,7 +2157,7 @@ For a group on 26.10 with one connector on 22.09.1.0 and one on 24.12.1.0, with 
       has    : 24.12.1.0 (Access Connector)
       target : 26.10 (the group's installer)
       path   : 24.12.1.0 -> 26.10. 1 run.
-               (upgrade-paths.psd1; read 2026-12-04)
+               (upgrade-paths.psd1; read 2026-12-14)
                (on-premises Access: -> 26.05 and stop)
       hotfix : listed for 26.10; applied after the install (JavaPatchDir is
                named).
@@ -2183,11 +2183,11 @@ Then comes the on-premises warning, because the run installs 26.10, above the li
 - The data file is only as current as its last edit. A version it has no entry for is upgraded with the path not checked, and `ROUTE` says so.
 - `RECOMMENDED` lists Access console steps that the tool does not do. They are recommendations only, and none has been tested with this tool.
 
-**Tested:** built, not proven. The read before `YES`, `ROUTE` and Verify's upgrade line have run only in the offline tests; nothing in 1.7.0 has run on a connector. The entries above were produced offline from the tool's own code, not seen on a connector.
+**Tested:** built, not proven by a real run. On 2026-12-14 the read before `YES`, `ROUTE` and Verify's upgrade line ran on lab connectors of the earlier generation, in Verify and dry runs: a connector on 22.09.1.25 in a group on 26.10 got a route of the same kind as connector1's above (Validation Record). The entries above were produced offline from the tool's own code.
 
 ### 14.34 An older connector, step by step
 
-**You have:** a connector whose installed version has no listed direct upgrade to its group's installer, such as connector1 on 22.09.1.0 in a group on 26.10 (14.33), and the installers of the versions in between.
+**You have:** a connector whose installed version has no listed direct upgrade to its group's installer, such as connector1 on 22.09.1.0 in a group on 26.10 (14.33), and the installers of the versions in between. With the data file as shipped, a connector on 21.08 takes another path to 26.10, also in three runs: 21.08 -> 23.09.0.0 -> 24.12.1.0 -> 26.10. From 22.09.1.0 the data file also lists 23.09.0.0 as a first step, in a chain as short; the run takes 24.07, and takes 23.09.0.0 only when 24.07 is not named under `StepInstallers` and 23.09.0.0 is (`ROUTE` says so).
 
 **You want:** it upgraded in place, one listed version per run, while the tenant's other connectors keep serving.
 
@@ -2208,7 +2208,7 @@ StepInstallers = @(
       has    : 22.09.1.0 (Workspace ONE Access Connector)
       target : 26.10 (the group's installer)
       path   : 22.09.1.0 -> 24.07 -> 24.12.1.0 -> 26.10. 3 runs.
-               (upgrade-paths.psd1; read 2026-12-04)
+               (upgrade-paths.psd1; read 2026-12-14)
                (on-premises Access: -> 26.05 and stop)
       hotfix : listed for 26.10; applied by the run that installs it.
       files  : 24.07     Access-Connector-Installer-24.07.0.0.exe
@@ -2245,18 +2245,18 @@ StepInstallers = @(
 - Each run takes one step on each selected connector that needs one, one connector at a time. A note warns when the User Auth connectors of a group would end a run on different versions, which Access does not support: take them all through the same steps in one change window.
 - Between runs the connector is on a version in between. Whether that version works against your Access service was not tested by this tool.
 - A step applies the fleet entry's settings, so a custom setting that is not in it may be reset. Hand edits to the service files, such as Java memory, are not carried through (the data file's note for 26.10 says so).
-- In the data file as shipped, the 24.07 installer registers `Workspace ONE Access Connector` and the 24.12 installers `Access Connector`, so the product name, the service names and the folder change at that step. Read the `JAVA_HOME` warnings in the run log (8.6).
+- In the data file as shipped, the 23.09.0.0 and 24.07 installers register `Workspace ONE Access Connector` and the 24.12 installers `Access Connector`, so the product name, the service names and the folder change at that step. Read the `JAVA_HOME` warnings in the run log (8.6).
 - The configuration file is reused at every step. For a connector of the earlier generation a note says that the upgrade procedure limits the reuse of an old file; if the installer rejects it, make a new one in the Access console and run again.
 - Kerberos Auth: on a step below the group's installer the PFX certificate may not be put back until the last step (8.5). Take such a connector out of the Kerberos method's service hosts and the load balancer pool first.
 - The Java4Shell patch is applied by the run that installs a version `Patch` lists: here the last one.
 - No step is taken with `-Parallel`, and `StepInstallers` is not used with `-Mode Stage` (8.5).
 - The `path` line marks where the path passes the on-premises limit (`-> 26.05 and stop`). For connectors of an on-premises Access appliance, point the group at an installer no higher than the limit (8.6).
 
-**Tested:** built, not proven: no step run has happened with 1.7.0. Earlier, with 1.5.5 on 2026-12-10, one connector without Kerberos Auth went from 24.07 through 24.12.1 to 26.10, one run per step, by pointing its group at each installer in turn (14.18). That was before `StepInstallers` existed, and 1.5.5 did not recognise 24.07.
+**Tested:** built, not proven: no step has been made with 1.7.0. The dry run of a first step (22.09.1.25 toward 26.10, with the 24.07 and 24.12.1.0 installers named) passed on a lab connector on 2026-12-14. Earlier, with 1.5.5 on 2026-12-10, one connector without Kerberos Auth went from 24.07 through 24.12.1 to 26.10, one run per step, by pointing its group at each installer in turn (14.18). That was before `StepInstallers` existed, and 1.5.5 did not recognise 24.07.
 
 ### 14.35 An older connector, uninstalled and installed fresh
 
-**You have:** an older connector with no listed direct upgrade to its group's installer: one for which the data file knows no step path at all (21.08 in a group on 26.10, with the data file as shipped, for which `ROUTE` offers only this route), or one you would rather not take through each version. Another connector of its tenant keeps serving.
+**You have:** an older connector with no listed direct upgrade to its group's installer: one you would rather not take through each version (such as connector3 below, on 21.08 in a group on 26.10, which with the data file as shipped takes three runs step by step, 14.34), or one for which the data file knows no step path at all (a version below every version the data file names, or one from which no chain of listed upgrades reaches the group's installer; `ROUTE` then offers only this route). Another connector of its tenant keeps serving.
 
 **You want:** it uninstalled and the group's installer installed fresh, with the settings of the fleet entry and the same configuration file.
 
@@ -2331,7 +2331,7 @@ Its entry in `ROUTE (DRY RUN)`, then the notes for the run (among them that the 
 - A starting version that the data file's `ReinstallFrom` does not name is allowed, with a "not proven" note.
 - A connector already on the installer's version is left alone: use `-ForceReinstall` for it (14.22).
 
-**Tested:** built, not proven. Nothing in 1.7.0 has run on a connector: the uninstall-and-reinstall route, the restart stops, `-RemoveJava`, the state file and the `JAVA_HOME` warnings are untested with this tool. The entry above was produced offline from the tool's own code. The forced reinstall at the same version, `-ForceReinstall`, is another route, proven in the lab (14.22).
+**Tested:** built, not proven by a real run. Its dry run ran on 2026-12-14 on three lab connectors of the earlier generation, two on 21.08.0.1 and one on 22.09.1.25, toward 26.10 and 26.05, also with `-RemoveJava` and with `-SkipJavaPatch` (Validation Record): `ROUTE`, its notes and `RECOMMENDED` before any password, and on the connector the install script's plan, what it notes before the uninstall (folder, generation, version, product code) and the warning for a machine `JAVA_HOME` inside the connector's folder; each ended `DryRunPassed`, with nothing uninstalled and no service restarted. On the 21.08.0.1 connectors the entry had the lines above (toward 26.05, with 26.05 in place of 26.10; with `-SkipJavaPatch`, a `hotfix` line saying that this run will not apply it) with `FIPS: not read` in place of `FIPS: off` (their `install.properties` has no `FIPS_ENABLED` line; the lab's fleet entries state `EnableFips = $false`, so this was not refused: an entry that does not state `EnableFips` is refused there, a refusal built and tested offline but not run on a connector), and `-RemoveJava` found no Java program entry in the connector's folder. A fleet entry whose `Services` left out an installed service was refused, in `ROUTE` and on the connector (`DryRunFailed`). Its three switch-conflict stops ran the same day, contacting nothing. The real run has not been made: the uninstall, the fresh install after it, the restart stops, the removal of a Java program by `-RemoveJava`, the state file and the hotfix after this route are untested with this tool. The entry above was produced offline from the tool's own code. The forced reinstall at the same version, `-ForceReinstall`, is another route, proven in the lab (14.22).
 
 ## 15. What the tool does not do
 

@@ -140,7 +140,7 @@ Since 1.7.0 the install wrapper keeps a state file, `%ProgramData%\AccessConnect
 
 ## Uninstalling a connector, Java and JAVA_HOME
 
-`-ForceUninstallAndReinstall` (since 1.7.0) uninstalls the connector and installs the group's installer fresh. Built and tested offline; not yet run on a connector.
+`-ForceUninstallAndReinstall` (since 1.7.0) uninstalls the connector and installs the group's installer fresh. Built and tested offline. On 2026-12-14 its dry run ran on three lab connectors (Validation Record), with nothing uninstalled; no real uninstall or reinstall has run.
 
 - **No rollback.** The tool keeps no copy of the old installation it could put back. The only ways back are the install, or reverting a snapshot of the virtual machine taken before the run; a snapshot does not restore services deleted in the Access console. The warning before `YES` says so. Nothing else of the old installation is kept: ROUTE lists what is lost (edited service `.xml` files, other settings made by hand).
 - **What is uninstalled.** Only the connector product, with `msiexec /x <product code> /qn /norestart`, and only when its uninstall entry is a Windows Installer product code; the uninstall string of the entry is never read or run. Its log (`AccessConnector_Uninstall_*`) is cleaned of passwords like the installer's.
@@ -165,7 +165,7 @@ The spreadsheets used with `-ImportFleet`, and the drafts `-Mode Discover` write
 
 `-Mode Discover` sends back an allow-list of settings and nothing else. It signs in with your SSH key, asks for no password, copies nothing to the connector and writes nothing there. Its script runs on the connector under Windows PowerShell 5.1, fed on standard input.
 
-Since 1.7.0 the same script is also the read before `YES`: in every SSH upgrade or dry run with the path data file, and over WinRM with `-ForceUninstallAndReinstall`, where it runs in a remoting session signed in with the account typed for the run (over WinRM without that switch, with the path data file, it runs after `YES`, in each connector's session as it opens). It stays read-only and allow-list only. What 1.7.0 adds to it is in the table below; the offline suite's static allow-list test admits exactly those additions (`ConvertFrom-Json` and `Get-Content` of the state file, the uninstall entry's `Publisher`, `Get-Acl` of the state file's folder and the registry's `CurrentBuildNumber`). Built and tested offline; not yet run on a connector.
+Since 1.7.0 the same script is also the read before `YES`: in every SSH upgrade or dry run with the path data file, and over WinRM with `-ForceUninstallAndReinstall`, where it runs in a remoting session signed in with the account typed for the run (over WinRM without that switch, with the path data file, it runs after `YES`, in each connector's session as it opens). It stays read-only and allow-list only. What 1.7.0 adds to it is in the table below; the offline suite's static allow-list test admits exactly those additions (`ConvertFrom-Json` and `Get-Content` of the state file, the uninstall entry's `Publisher`, `Get-Acl` of the state file's folder and the registry's `CurrentBuildNumber`). Built and tested offline; run on 2026-12-14 on three lab connectors, over SSH, in Discover and before `YES` in dry runs (Validation Record); not yet run over WinRM.
 
 Some of the files it looks in also hold secrets. The rule is that a secret is never kept, compared or sent back, not that the file is never opened: `install.properties` is read line by line, and a line is kept only when its name is on the list.
 

@@ -15,6 +15,7 @@ Fleet tool that installs, upgrades and repairs Omnissa Access Connectors over SS
 | `FleetDeploy/upgrade-paths.psd1` | The supported upgrade paths, the versions the hotfix is for and the on-premises limit, as data: the one place connector versions live (since 1.7.0). Read by the orchestrator only; it travels with the two `FleetDeploy` scripts. Each entry names its source and the date it was read. |
 | `Prerequisites/` | Set-up scripts, apart from the tool and with their own versions: `Install-PowerShell7.ps1` and its launcher `Install-PowerShell7.cmd` (PowerShell 7 on a Windows admin machine), `install-powershell7-macos.sh` (PowerShell 7 on a macOS admin machine), `Install-OpenSSHServer.ps1` (OpenSSH Server with key-only sign-in on one connector), `Deploy-OpenSSH-GPO.ps1` (that script as a Group Policy computer startup script for one OU). Run in the lab in part; `docs/Validation-Record.md` says which paths are proven. |
 | `docs/Getting-Started.md` | Source of `Getting-Started.docx` and `.pdf` |
+| `docs/AI-Guide.md` | A digest of all the documents for an AI assistant; keep it in step when a change touches a part it summarises |
 | `tools/` | `check_scripts.sh` (offline checks), `build_getting_started.py` (Word build), `build_fleet_template.py` (spreadsheet templates), `test_fleet_import.ps1`, `test_fleet_discover.ps1`, `test_fleet_e2e.ps1` (offline test suites of the tool), `test_prereq_openssh.ps1`, `test_prereq_gpo_keys.ps1`, `test_prereq_gpo_sim.ps1`, `test_prereq_powershell7.sh`, `test_prereq_macos.sh` (offline test suites of the `Prerequisites` scripts; `test_prereq_gpo_sim.ps1` runs only with `check_scripts.sh --slow`, the last on macOS only) |
 
 ## Rules for this repository
@@ -53,7 +54,7 @@ soffice --headless --convert-to pdf --outdir docs docs/Getting-Started.docx
 
 1. Edit, then `sh tools/check_scripts.sh`.
 2. Bump `$script:Version` in both `FleetDeploy` scripts and in the wrapper; add a `CHANGELOG.md` entry. A `Prerequisites` script bumps only its own version (`$script:Version`, or `SCRIPT_VERSION` in the `.sh`), with a line in the `CHANGELOG.md` entry of the release it ships in.
-3. Update the documents the change touches, including `docs/Validation-Record.md` (a new code path starts as "built, not proven").
+3. Update the documents the change touches, including `docs/Validation-Record.md` (a new code path starts as "built, not proven") and `docs/AI-Guide.md` where it summarises what changed.
 4. Real runs against connectors are the owner's to start. He types every password. Do not run an install, repair or stage mode yourself unless he tells you to in that session. The same holds for the `Prerequisites` scripts, which change servers, Group Policy and the admin machine: run only their `-Help` (`--help` for the `.sh`) and the offline suites.
 
 ## Testing without a connector
