@@ -1696,9 +1696,10 @@ function Get-ConnectorRoute {
     # fleet entry (-T) and the path data (-Data). It foretells the wrapper's version gate on the
     # connector (the build contract, 4.1), for -ForceUninstallAndReinstall also the helper's two
     # refusals (-SkipDomainCheck on Kerberos Auth, an unstated FIPS change), and the step a run takes
-    # (Get-StepChoice). The connector decides again with what it reads then. Pure.
+    # (Get-StepChoice). The connector decides again with what it reads then. $DryRun: its HotfixLine
+    # in the words of a dry run (Get-HotfixPlan). Pure.
     param($Read, $T, [string]$HostName, $Data, $Steps = @(), [bool]$NoSteps, [bool]$ForceUninstallAndReinstall,
-        [bool]$RemoveJava, [bool]$ForceReinstall, [bool]$SkipDomainCheck, [bool]$SkipJavaPatch, [bool]$JavaPatchDir)
+        [bool]$RemoveJava, [bool]$ForceReinstall, [bool]$SkipDomainCheck, [bool]$SkipJavaPatch, [bool]$JavaPatchDir, [bool]$DryRun = $false)
     $tv = Get-GroupInstallerVersion -T $T
     $target = $tv; $dvT = Get-DataVersionFor -Data $Data -Version $tv; if ($dvT) { $target = $dvT }
     $r = [pscustomobject]@{ Host = $HostName; Tenant = [string]$T.Name; Read = $false; ReadError = ''; Installed = ''; ProductName = ''; Generation = ''
@@ -1839,14 +1840,15 @@ function Get-ConnectorRoute {
         }
     }
     # the hotfix: listed (Patch.AppliesTo) for the version this run installs, and applied or not
-    $hp = Get-HotfixPlan -Data $Data -Version ([string]$r.InstallsVersion) -Target $target -IsStep ($r.Kind -eq 'step') -SkipJavaPatch $SkipJavaPatch -JavaPatchDir $JavaPatchDir
+    $hp = Get-HotfixPlan -Data $Data -Version ([string]$r.InstallsVersion) -Target $target -IsStep ($r.Kind -eq 'step') -SkipJavaPatch $SkipJavaPatch -JavaPatchDir $JavaPatchDir -DryRun $DryRun
     $r.HotfixLine = $hp.Line; $r.PatchDue = $hp.Due; $r.PatchApplied = $hp.Applied; $r.PatchWhy = $hp.Why
     return $r }
-function Get-HotfixPlan { param($Data, [string]$Version, [string]$Target, [bool]$IsStep, [bool]$SkipJavaPatch, [bool]$JavaPatchDir)
+function Get-HotfixPlan { param($Data, [string]$Version, [string]$Target, [bool]$IsStep, [bool]$SkipJavaPatch, [bool]$JavaPatchDir, [bool]$DryRun = $false)
     # What a run that installs $Version does about the hotfix (the build contract, 5.4.1): Line (the
     # text after 'hotfix : '; '' when nothing is installed), Due (the path data lists the hotfix for
     # $Version), Applied (and this run applies it: JavaPatchDir named, no -SkipJavaPatch) and Why
-    # (why it does not). $IsStep: $Version is an in-between step toward $Target. Pure.
+    # (why it does not). $IsStep: $Version is an in-between step toward $Target. $DryRun: Line says
+    # what a real run does, not this run. Pure.
     $o = [pscustomobject]@{ Line = ''; Due = $false; Applied = $false; Why = '' }
     if ($null -eq $Data -or -not $Version) { return $o }
     $applies = @(@($Data.Patch.AppliesTo) | Where-Object { $_ } | ForEach-Object { [string]$_ })
@@ -1854,34 +1856,36 @@ function Get-HotfixPlan { param($Data, [string]$Version, [string]$Target, [bool]
     $why = $(if ($SkipJavaPatch) { '-SkipJavaPatch was given' } elseif (-not $JavaPatchDir) { 'the fleet file names no JavaPatchDir' } else { '' })
     if (& $listed $Version) {
         $o.Due = $true; $o.Applied = (-not $why); $o.Why = $why
-        $o.Line = $(if ($why) { "listed for $Version; THIS RUN WILL NOT APPLY IT: $why" } else { "listed for $Version; applied after the install (JavaPatchDir is named)." })
+        $o.Line = $(if ($why) { "listed for $Version; " + $(if ($DryRun) { 'A REAL RUN WILL NOT APPLY IT' } else { 'THIS RUN WILL NOT APPLY IT' }) + ": $why" } else { "listed for $Version; applied after the install (JavaPatchDir is named)." })
     }
     # a step: the run that installs the target applies it, unless that run will not either (the same
     # command, with the same switches and fleet file)
     elseif ($IsStep -and $Target -and (& $listed $Target)) { $o.Line = $(if ($why) { "listed for $Target; the run that installs it will not apply it either: $why" } else { "listed for $Target; applied by the run that installs it." }) }
-    else { $o.Line = "not listed for $Version (the path data lists it for $(if ($applies.Count) { $applies -join ', ' } else { 'no version' })); not applied by this run." }
+    else { $o.Line = "not listed for $Version (the path data lists it for $(if ($applies.Count) { $applies -join ', ' } else { 'no version' })); not applied by $(if ($DryRun) { 'a real run' } else { 'this run' })." }
     return $o }
-function Get-FleetPlanRouteLines { param($T, $Data, $Steps = @(), [bool]$SkipJavaPatch, [bool]$JavaPatchDir)
+function Get-FleetPlanRouteLines { param($T, $Data, $Steps = @(), [bool]$SkipJavaPatch, [bool]$JavaPatchDir, [bool]$DryRun = $false)
     # -Mode WinRM without -ForceUninstallAndReinstall reads no connector before YES (the build
     # contract, 5.4.4), so ROUTE shows each group once, from the fleet file and the path data, in
-    # the layout of Get-RouteEntryLines. Pure.
+    # the layout of Get-RouteEntryLines. $DryRun: in the words of a dry run. Pure.
     $out = [System.Collections.Generic.List[string]]::new()
     $lab = { param([string]$Label, [string]$Text) $out.Add(('      {0,-7}: {1}' -f $Label, $Text)) }
     $out.Add(('  {0,-14} {1}' -f [string]$T.Name, '(installed versions are not read before YES in -Mode WinRM)'))
     $Ts = Get-TargetDisplay -T $T -Data $Data
     if ($Ts) { & $lab 'target' "$Ts (the group's installer)" }
     else { & $lab 'target' ((([string]$T.Installer -split '[\\/]')[-1]) + ' (its version could not be read from the fleet entry or the file name; set InstallerVersion)') }
-    $hp = Get-HotfixPlan -Data $Data -Version $Ts -Target $Ts -IsStep $false -SkipJavaPatch $SkipJavaPatch -JavaPatchDir $JavaPatchDir
+    $hp = Get-HotfixPlan -Data $Data -Version $Ts -Target $Ts -IsStep $false -SkipJavaPatch $SkipJavaPatch -JavaPatchDir $JavaPatchDir -DryRun $DryRun
     if ($hp.Line) { & $lab 'hotfix' $hp.Line }
     $named = @(@($Steps) | Where-Object { $null -ne $_ })
     if ($named.Count) { & $lab 'files' ('StepInstallers: ' + (@($named | ForEach-Object { $(if ($_.DataVersion) { [string]$_.DataVersion } else { [string]$_.Version }) + ' ' + ([string]$_.File -split '[\\/]')[-1] }) -join ', ')) }
-    & $lab 'route' "each connector's route is shown when its session opens; a -DryRun shows them all without changing anything."
+    & $lab 'route' $(if ($DryRun) { "each connector's route is shown when its session opens." } else { "each connector's route is shown when its session opens; a -DryRun shows them all without changing anything." })
     return $out.ToArray() }
-function Get-RouteEntryLines { param($Route)
+function Get-RouteEntryLines { param($Route, [bool]$DryRun = $false, [bool]$StepsBlocked = $false)
     # One connector's ROUTE entry (the build contract, 5.4), as unwrapped lines: the header
     # ('  <tenant> <host>'), label lines ('      <label>: <text>', the text at column 15), lines
     # that go on under a label (at column 15), and the two ways on, 'A. ' and 'B. ' (at column 15;
-    # Write-RouteEntry continues them at column 18). Pure.
+    # Write-RouteEntry continues them at column 18). $DryRun: what a real run of the same command
+    # does, in place of 'this run' (the hotfix line comes from the route: Get-ConnectorRoute
+    # -DryRun). Pure.
     $rt = $Route; $d = $rt.ReadData; $data = $rt.PathData
     $out = [System.Collections.Generic.List[string]]::new()
     $lab = { param([string]$Label, [string]$Text) $out.Add(('      {0,-7}: {1}' -f $Label, $Text)) }
@@ -1973,7 +1977,7 @@ function Get-RouteEntryLines { param($Route)
             $it = $null; if ($i -lt $fl.Count) { $it = $fl[$i] }
             if ($i -eq $chain.Count - 1) { $fileLine = $v + "the group's installer" }
             elseif ($null -ne $it) { $fileLine = $v + (& $leafOf $it.File) + '  (StepInstallers)' }
-            elseif ($rt.Substitute -and [string]$chain[$i] -eq [string]$rt.MissingStep) { $fileLine = $v + "NOT NAMED - add it to StepInstallers (this run takes $($rt.StepVersion): $(& $leafOf $rt.StepFile))" }
+            elseif ($rt.Substitute -and [string]$chain[$i] -eq [string]$rt.MissingStep) { $fileLine = $v + "NOT NAMED - add it to StepInstallers ($(if ($DryRun) { 'a real run' } else { 'this run' }) takes $($rt.StepVersion): $(& $leafOf $rt.StepFile))" }
             else { $fileLine = $v + 'NOT NAMED - add it to StepInstallers' }
             if ($i -eq 0) { & $lab 'files' $fileLine } else { & $cont $fileLine }
         }
@@ -2016,10 +2020,16 @@ function Get-RouteEntryLines { param($Route)
     elseif ($k -eq 'step') {
         $after = @($rt.NextChain)
         $again = ''
-        if ($after.Count) { $again = ' Check the connector, then run the same command again for ' + $after[0] + (@($after | Select-Object -Skip 1 | ForEach-Object { ", and again for $_" }) -join '') + '.' }
-        & $lab 'route' "THIS RUN REACHES $($rt.StepVersion), NOT $T. There is no listed direct upgrade from $instV to $T. Two ways on:"
-        if ($rt.Substitute) { & $cont ("A. Step by step (this run): installs $($rt.StepVersion) in place ($($rt.MissingStep), the step the path names, is not named under StepInstallers)." + $again) }
-        else { & $cont ("A. Step by step (this run): installs $($rt.StepVersion) in place." + $again) }
+        # a dry run: the next run is the real run of this command, then that again for each version after;
+        # a dry run whose real run takes no step (-StepsBlocked: SSH with -Parallel, which stops before
+        # YES): the real run without -Parallel
+        $blockedDry = ($DryRun -and $StepsBlocked)
+        if ($after.Count) { $again = ' Check the connector, then run ' + $(if ($DryRun) { 'it' } else { 'the same command' }) + ' again for ' + $after[0] + (@($after | Select-Object -Skip 1 | ForEach-Object { ", and again for $_" }) -join '') + '.' }
+        $thisRun = $(if ($blockedDry) { 'a real run without -Parallel' } elseif ($DryRun) { 'a real run of this command' } else { 'this run' })
+        if ($blockedDry) { & $lab 'route' "A REAL RUN OF THIS COMMAND STOPS BEFORE YES: a step is not taken with -Parallel. Without -Parallel a real run reaches $($rt.StepVersion), NOT $T. There is no listed direct upgrade from $instV to $T. Two ways on:" }
+        else { & $lab 'route' ($(if ($DryRun) { 'A REAL RUN' } else { 'THIS RUN' }) + " REACHES $($rt.StepVersion), NOT $T. There is no listed direct upgrade from $instV to $T. Two ways on:") }
+        if ($rt.Substitute) { & $cont ("A. Step by step (${thisRun}): installs $($rt.StepVersion) in place ($($rt.MissingStep), the step the path names, is not named under StepInstallers)." + $again) }
+        else { & $cont ("A. Step by step (${thisRun}): installs $($rt.StepVersion) in place." + $again) }
         & $cont $wayB
     }
     elseif ($k -eq 'nopath') {
@@ -2035,12 +2045,13 @@ function Get-RouteEntryLines { param($Route)
     elseif ($k -eq 'notread') { & $lab 'route' 'decided on the connector by the same rules (the path data and what it finds installed); a refusal there changes nothing.' }
     elseif ($k -eq 'unknowntarget') { & $lab 'route' "decided on the connector: if it cannot read the installer's version either, the run is refused there (set InstallerVersion in the fleet entry)." }
     return $out.ToArray() }
-function Write-RouteEntry { param($Route, [string[]]$Lines)
+function Write-RouteEntry { param($Route, [string[]]$Lines, [bool]$DryRun = $false, [bool]$StepsBlocked = $false)
     # Get-RouteEntryLines on the screen (or -Lines in that layout): each line masked, then wrapped
     # (under the text of a label line, under the text of a way on, else under its own indent), in
     # the text colour; the route lines of a connector a real run stops at in the warning colour.
+    # $DryRun: Get-RouteEntryLines in the words of a dry run; $StepsBlocked: its real run takes no step.
     $inRoute = $false
-    if (-not $Lines) { $Lines = @(Get-RouteEntryLines -Route $Route) }
+    if (-not $Lines) { $Lines = @(Get-RouteEntryLines -Route $Route -DryRun $DryRun -StepsBlocked $StepsBlocked) }
     foreach ($l in $Lines) {
         $m = Protect-Text ([string]$l)
         if ($m -match '^      \S') { $inRoute = ($m -match '^      route  :'); $hang = 15 }
@@ -2049,9 +2060,10 @@ function Write-RouteEntry { param($Route, [string[]]$Lines)
         $c = $(if ($inRoute -and $Route.Stops) { $script:ui.Warn } else { $script:ui.Text })
         foreach ($wl in (Get-HangingLines -Text $m -Hang $hang)) { Write-Host ($c + $wl + $script:ui.Reset) }
     } }
-function Get-RouteNotes { param($Routes, $Data)
+function Get-RouteNotes { param($Routes, $Data, [bool]$DryRun = $false, [bool]$StepsBlocked = $false)
     # The notes said once per run after the ROUTE entries (the build contract, 5.5), each a text
-    # that starts with 'Note', in the contract's order. Pure.
+    # that starts with 'Note', in the contract's order. $DryRun: the step note says that a real run
+    # steps the connector ($StepsBlocked, SSH with -Parallel: a real run without -Parallel). Pure.
     $out = [System.Collections.Generic.List[string]]::new()
     $rs = @(@($Routes) | Where-Object { $null -ne $_ })
     $steps = @($rs | Where-Object { $_.Kind -eq 'step' })
@@ -2061,7 +2073,7 @@ function Get-RouteNotes { param($Routes, $Data)
     $seenS = [System.Collections.Generic.List[string]]::new()
     foreach ($rt in $steps) {
         $s = [string]$rt.StepVersion
-        if ($s -and -not $seenS.Contains($s)) { $seenS.Add($s); $out.Add("Note: A connector stepped to $s stays on $s until the next run. Whether $s works against your Access service in the meantime was not tested by this tool.") }
+        if ($s -and -not $seenS.Contains($s)) { $seenS.Add($s); $out.Add("Note: $(if ($DryRun -and $StepsBlocked) { 'After a real run without -Parallel, a connector' } elseif ($DryRun) { 'After a real run, a connector' } else { 'A connector' }) stepped to $s stays on $s until the next run. Whether $s works against your Access service in the meantime was not tested by this tool.") }
     }
     if ($null -ne $Data) {
         $seenV = [System.Collections.Generic.List[string]]::new()
@@ -2090,10 +2102,11 @@ function Get-RouteNotes { param($Routes, $Data)
     if ($routeB.Count) { $out.Add('Note: The procedure this route follows restarts the server after the uninstall. This tool does not; it stops only when a restart is reported as needed.') }
     if (@($routeB | Where-Object { (& $svc $_) -match 'KerberosAuthService|VirtualAppService' }).Count) { $out.Add('Note: The procedure this route follows says the service account for Kerberos Auth and Virtual App is in Domain Admins during the install and can be removed from it afterwards. Not tested with this tool''s silent install.') }
     return $out.ToArray() }
-function Get-OnPremWarning { param($Data, [string[]]$Versions)
+function Get-OnPremWarning { param($Data, [string[]]$Versions, [bool]$DryRun = $false)
     # The on-premises warning (the build contract, 5.6) for the highest of $Versions (what this run
     # installs) above the path data's OnPremises.LastVersion, or '' when none is above it. A version
-    # the limit covers (a later update of that release) is not above it. Pure.
+    # the limit covers (a later update of that release) is not above it. $DryRun: what a real run
+    # installs. Pure.
     if ($null -eq $Data -or $null -eq $Data.OnPremises) { return '' }
     $last = [string]$Data.OnPremises.LastVersion
     if (-not (ConvertTo-VersionParts $last)) { return '' }
@@ -2103,7 +2116,7 @@ function Get-OnPremWarning { param($Data, [string[]]$Versions)
         if (-not $top -or (Compare-VersionText $v $top) -gt 0) { $top = $v }
     }
     if (-not $top) { return '' }
-    return ("On-premises Access: this run installs $top. The path data says $last is the last connector version that supports $($Data.OnPremises.Access) (source: $($Data.OnPremises.Source)). " +
+    return ("On-premises Access: $(if ($DryRun) { 'a real run' } else { 'this run' }) installs $top. The path data says $last is the last connector version that supports $($Data.OnPremises.Access) (source: $($Data.OnPremises.Source)). " +
         "If these connectors serve an on-premises Access appliance, stop at $last. This tool cannot tell whether a tenant is on-premises. Connectors of the cloud service are not concerned.") }
 function Get-RouteBTenantStops { param($Routes)
     # The stop for -ForceUninstallAndReinstall: one connector of an Access tenant per run (the build
@@ -2148,13 +2161,14 @@ function Get-RouteBTenantStops { param($Routes)
         $out.Add("STOP  -ForceUninstallAndReinstall: $($members.Count) connectors of one Access tenant would be uninstalled in one run (fleet $(if ($names.Count -eq 1) { 'entry' } else { 'entries' }) " + ($parts -join '; ') + '). Name one with -Connector; add it back and verify it before the next.')
     }
     return $out.ToArray() }
-function Get-RecommendedLines { param([bool]$RouteB, [bool]$KerberosStep, [bool]$HotfixApplied)
+function Get-RecommendedLines { param([bool]$RouteB, [bool]$KerberosStep, [bool]$HotfixApplied, [bool]$DryRun = $false)
     # The text under RECOMMENDED - not done by this tool (the build contract, 5.7), line by line as it
     # is printed: the block for any in-place upgrade or step, the block for
     # -ForceUninstallAndReinstall when $RouteB, and the Kerberos Auth notice when $KerberosStep (a
     # Kerberos Auth group has a connector on an in-between step). $HotfixApplied: this run applies
     # the hotfix on every connector it uninstalls and installs fresh, so item 11 may say that the new
-    # service files carry its line; otherwise item 11 says that this run does not apply it. Pure.
+    # service files carry its line; otherwise item 11 says that this run does not apply it ($DryRun:
+    # that a real run does not). Pure.
     $l = [System.Collections.Generic.List[string]]::new()
     foreach ($x in @(
         '  Recommended before the run, so that sign-in and sync stay available:'
@@ -2190,7 +2204,7 @@ function Get-RecommendedLines { param([bool]$RouteB, [bool]$KerberosStep, [bool]
             '     it back to every list in the order you wrote down; return it to'
             '     the load balancer pool.') } else { @(
             '     services (do not copy old files back), then run -Mode Verify:'
-            '     this run does not apply the hotfix, so Verify shows its flag'
+            $(if ($DryRun) { '     a real run does not apply the hotfix, so Verify shows its flag' } else { '     this run does not apply the hotfix, so Verify shows its flag' })
             '     missing; check the connector is active in the console; add it'
             '     back to every list in the order you wrote down; return it to the'
             '     load balancer pool.') })
@@ -4609,7 +4623,7 @@ for ($i = 0; $i -lt $plan.Count; $i++) {
 # -ForceUninstallAndReinstall), the last line of the plan warns when a group's installer is above
 # the path data's on-premises limit; elsewhere it follows ROUTE.
 if ($script:PathData -and ($Mode -eq 'Stage' -or ($Mode -eq 'WinRM' -and -not $ForceUninstallAndReinstall))) {
-    $onPrem = Get-OnPremWarning -Data $script:PathData.Data -Versions @($planTenants | ForEach-Object { Get-TargetDisplay -T $_ -Data $script:PathData.Data })
+    $onPrem = Get-OnPremWarning -Data $script:PathData.Data -Versions @($planTenants | ForEach-Object { Get-TargetDisplay -T $_ -Data $script:PathData.Data }) -DryRun ([bool]$DryRun)
     if ($onPrem) { Say $onPrem 'WARN' }
 }
 Write-UiBlank
@@ -4704,7 +4718,7 @@ if ($script:PathData -and ($Mode -eq 'SSH' -or ($Mode -eq 'WinRM' -and $ForceUni
         } else { $rd = Invoke-ConnectorDiscovery -Conn $x }
         $rt = Get-ConnectorRoute -Read $rd -T $x.Tenant -HostName $x.Host -Data $script:PathData.Data -Steps $script:Steps -NoSteps $false `
             -ForceUninstallAndReinstall ([bool]$ForceUninstallAndReinstall) -RemoveJava ([bool]$RemoveJava) -ForceReinstall ([bool]($ForceReinstall -or $x.Tenant.ForceReinstall)) `
-            -SkipDomainCheck ([bool]$SkipDomainCheck) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir)
+            -SkipDomainCheck ([bool]$SkipDomainCheck) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir) -DryRun ([bool]$DryRun)
         $routes.Add($rt); $script:RouteOf[$hk] = $rt
         if (-not $rt.Read) {
             Say "$($x.Host): not read: $($rt.ReadError)" 'WARN'
@@ -4719,14 +4733,17 @@ if ($script:PathData -and ($Mode -eq 'SSH' -or ($Mode -eq 'WinRM' -and $ForceUni
     Say "Read $readCount of $($plan.Count) connector(s)." $(if ($readCount -eq $plan.Count) { 'OK' } else { 'WARN' })
     Write-UiSection ('ROUTE' + $(if ($DryRun) { ' (DRY RUN)' } else { '' }))
     $firstEntry = $true
-    foreach ($rt in $routes) { if (-not $firstEntry) { Write-Host '' }; $firstEntry = $false; Write-RouteEntry -Route $rt }
-    $routeNotes = @(Get-RouteNotes -Routes $routes -Data $script:PathData.Data)
+    # a step is not taken over SSH with -Parallel (the STOP below): a dry run says what a real run
+    # without -Parallel does
+    $stepsBlocked = [bool]($DryRun -and $Mode -eq 'SSH' -and $Parallel)
+    foreach ($rt in $routes) { if (-not $firstEntry) { Write-Host '' }; $firstEntry = $false; Write-RouteEntry -Route $rt -DryRun ([bool]$DryRun) -StepsBlocked $stepsBlocked }
+    $routeNotes = @(Get-RouteNotes -Routes $routes -Data $script:PathData.Data -DryRun ([bool]$DryRun) -StepsBlocked $stepsBlocked)
     if ($routeNotes.Count) { Write-Host ''; foreach ($rn in $routeNotes) { foreach ($l in (Get-HangingLines -Text ('  ' + $rn) -Hang 8)) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) } } }
     # a route A connector whose read failed is staged with the group's installer and may get it on
     # the connector, so its version counts for the on-premises warning and the hotfix lines at YES,
     # as in the fleet plan of -Mode WinRM
     $mayInstall = { param($Rt) if ([string]$Rt.Kind -eq 'notread' -and -not $Rt.RouteB) { [string]$Rt.Target } else { [string]$Rt.InstallsVersion } }
-    $onPrem = Get-OnPremWarning -Data $script:PathData.Data -Versions @($routes | ForEach-Object { & $mayInstall $_ })
+    $onPrem = Get-OnPremWarning -Data $script:PathData.Data -Versions @($routes | ForEach-Object { & $mayInstall $_ }) -DryRun ([bool]$DryRun)
     if ($onPrem) { Say $onPrem 'WARN' }
     foreach ($rt in $routes) {
         $hv = [string]$rt.InstallsVersion; $hDue = [bool]$rt.PatchDue; $hApplied = [bool]$rt.PatchApplied; $hWhy = [string]$rt.PatchWhy
@@ -4756,7 +4773,7 @@ if ($script:PathData -and ($Mode -eq 'SSH' -or ($Mode -eq 'WinRM' -and $ForceUni
         # applies the hotfix on every connector it uninstalls
         $hfApplied = -not [bool]@($routes | Where-Object { $_.Kind -eq 'uninstallreinstall' -and -not $_.PatchApplied }).Count
         Write-UiSection 'RECOMMENDED - not done by this tool (Access console and server)'
-        foreach ($l in @(Get-RecommendedLines -RouteB $anyB -KerberosStep $kerbStep -HotfixApplied $hfApplied)) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) }
+        foreach ($l in @(Get-RecommendedLines -RouteB $anyB -KerberosStep $kerbStep -HotfixApplied $hfApplied -DryRun ([bool]$DryRun))) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) }
     }
     Write-UiBlank
 }
@@ -4765,7 +4782,7 @@ elseif ($script:PathData -and $Mode -eq 'WinRM') {
     $firstEntry = $true
     foreach ($t in $planTenants) {
         if (-not $firstEntry) { Write-Host '' }; $firstEntry = $false
-        Write-RouteEntry -Lines @(Get-FleetPlanRouteLines -T $t -Data $script:PathData.Data -Steps $(if ($Parallel) { @() } else { $script:Steps }) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir))
+        Write-RouteEntry -Lines @(Get-FleetPlanRouteLines -T $t -Data $script:PathData.Data -Steps $(if ($Parallel) { @() } else { $script:Steps }) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir) -DryRun ([bool]$DryRun))
         $hp = Get-HotfixPlan -Data $script:PathData.Data -Version (Get-TargetDisplay -T $t -Data $script:PathData.Data) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir)
         if ($hp.Due -and -not $hp.Applied -and -not @($hotfixSkipped | Where-Object { Test-VersionCovers $_.V (Get-TargetDisplay -T $t -Data $script:PathData.Data) }).Count) { $hotfixSkipped.Add([pscustomobject]@{ V = (Get-TargetDisplay -T $t -Data $script:PathData.Data); Why = $hp.Why }) }
     }
@@ -4842,8 +4859,9 @@ foreach ($t in $planTenants) {
             # test aid, dry run only: exercises the task plumbing as SYSTEM with no account password
             $runAs[$t.Name] = @{ User = 'SYSTEM'; Password = $null }
         } else {
-            # a keytab repair uses it only on a connector whose keytab is empty or missing (1.6.0)
-            $what = if ($Mode -eq 'RepairKeytab') { 'keytab repair' } else { 'upgrade' }
+            # a keytab repair uses it only on a connector whose keytab is empty or missing (1.6.0); a
+            # dry run runs its pre-flight under it (the task starts in a dry run too)
+            $what = if ($Mode -eq 'RepairKeytab') { 'keytab repair' } elseif ($DryRun) { 'dry run' } else { 'upgrade' }
             $rc = if ($RunAsCredential) { $RunAsCredential } elseif ($Mode -eq 'WinRM') { $creds[$t.Name] } elseif ($Mode -eq 'RepairKeytab') { Read-UiCredential $(if ($DryRun) { "Domain admin whose sign-in the keytab check tests on the $($t.Name) connectors whose keytab is empty or missing:" } else { "Domain admin that runs the keytab repair on the $($t.Name) connectors whose keytab is empty or missing:" }) } else { Read-UiCredential "Domain admin that runs the $what on the $($t.Name) connectors:" }
             Register-Secret $rc.GetNetworkCredential().Password
             # Key: the connectors that share this account and password. When several connectors start
@@ -5088,7 +5106,7 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
         # good is left alone, so 'repair started' was not true for it)
         if ($Mode -eq 'RepairKeytab') { Say "Keytab check started on $($X.Host)$(if ($DryRun) { '' } else { ' (repaired only if its keytab is empty or missing)' })..." }
         elseif ($Mode -eq 'RepairCertificate') { Say $(if ($DryRun) { "Certificate check started on $($X.Host)..." } elseif ($Reapply) { "Certificate repair started on $($X.Host) (-Reapply: also if it already serves the PFX certificate)..." } else { "Certificate check started on $($X.Host) (the PFX certificate is put on only if the service does not serve it already)..." }) }
-        else { Say "Upgrade started on $($X.Host) (this takes several minutes)..." }
+        else { Say $(if ($DryRun) { "Dry run started on $($X.Host) (nothing is changed)..." } else { "Upgrade started on $($X.Host) (this takes several minutes)..." }) }
         $h = @{ X = $X; Proc = $p; Task = $null; Err = $errTask; Pre = $null; TaskStart = '' }
         if ($WaitTaskStart -and $ra) {
             Say "Waiting until $($X.Host) has started the task as $($ra.User) before the next connector is started, so that a wrong password is tried only once..."
@@ -5134,9 +5152,9 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
             $rd = Read-ConnectorWinRM -Session $session -HostName $X.Host
             $rt = Get-ConnectorRoute -Read $rd -T $t -HostName $X.Host -Data $script:PathData.Data -Steps $script:Steps -NoSteps ([bool]$Parallel) `
                 -ForceUninstallAndReinstall $false -RemoveJava $false -ForceReinstall ([bool]($ForceReinstall -or $t.ForceReinstall)) `
-                -SkipDomainCheck ([bool]$SkipDomainCheck) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir)
+                -SkipDomainCheck ([bool]$SkipDomainCheck) -SkipJavaPatch ([bool]$SkipJavaPatch) -JavaPatchDir ([bool]$script:FleetData.JavaPatchDir) -DryRun ([bool]$DryRun)
             $script:RouteOf[([string]$X.Host).ToLowerInvariant()] = $rt
-            Write-RouteEntry -Route $rt
+            Write-RouteEntry -Route $rt -DryRun ([bool]$DryRun)
         }
         Send-PayloadWinRM -Session $session -T $t -X $X
         $ra = $runAs[$t.Name]; $raUser = $null; $raPw = $null
@@ -5147,7 +5165,7 @@ function Start-ConnectorRun { param($X, [bool]$Async, [bool]$WaitTaskStart)
             if ($ru) { $a.RunAsUser = $ru; if ($rp) { $a.RunAsPassword = $rp } }
             & (Join-Path $d 'Invoke-ConnectorUpgradeLocal.ps1') @a *>&1 | ForEach-Object { [string]$_ } }
     } catch { Remove-PSSession $session -ErrorAction SilentlyContinue; throw }
-    Say "Upgrade started on $($X.Host) (this takes several minutes)..."
+    Say $(if ($DryRun) { "Dry run started on $($X.Host) (nothing is changed)..." } else { "Upgrade started on $($X.Host) (this takes several minutes)..." })
     $h = @{ X = $X; Session = $session; Job = $job; TaskStart = '' }
     if ($WaitTaskStart -and $ra) {
         Say "Waiting until $($X.Host) has started the task as $($ra.User) before the next connector is started, so that a wrong password is tried only once..."
@@ -5286,7 +5304,7 @@ foreach ($batch in $batches) {
             if ($signInRefused) { $stopKind[$row] = 'winrm'; $startStop[$row] = $true; $haltedTenants[$t.Name] = $true; if ($parallelRun -or -not $ContinueOtherTenants) { $haltAll = $true } }
         }
     }
-    if ($async -and $running.Count) { Say "$($running.Count) connectors are upgrading at the same time. Their output is shown as each one is collected." }
+    if ($async -and $running.Count) { Say $(if ($DryRun) { "$($running.Count) connectors are running the dry run at the same time. Their output is shown as each one is collected." } else { "$($running.Count) connectors are upgrading at the same time. Their output is shown as each one is collected." }) }
     foreach ($e in $running) {
         $x = $e.H.X; $row = $e.Row
         if ($async) { Write-UiSection "RESULT - $($row.Tenant) / $($x.Host)" }
@@ -5415,7 +5433,13 @@ Write-Host ''
 $noPatchWhy = $(if ($SkipJavaPatch) { '-SkipJavaPatch was given' } elseif (-not $script:FleetData.JavaPatchDir) { 'the fleet file names no JavaPatchDir' } else { '' })
 foreach ($row in $results) {
     $rt = $null; if ($script:RouteOf) { $rt = $script:RouteOf[([string]$row.Connector).ToLowerInvariant()] }
-    if ($rt -and [string]$rt.Kind -eq 'step' -and $row.Status -in 'Success','DryRunPassed') { Say "$($row.Connector): THIS RUN REACHES $($rt.StepVersion), NOT $($rt.Target). Run the same command again for $($rt.NextStep)." 'WARN' }
+    if ($rt -and [string]$rt.Kind -eq 'step' -and $row.Status -eq 'Success') { Say "$($row.Connector): THIS RUN REACHES $($rt.StepVersion), NOT $($rt.Target). Run the same command again for $($rt.NextStep)." 'WARN' }
+    # a dry run installed nothing: the next run is the real run to the same step. Over SSH with
+    # -Parallel a real run of this command stops before YES (a step is not taken with it).
+    elseif ($rt -and [string]$rt.Kind -eq 'step' -and $row.Status -eq 'DryRunPassed') {
+        if ($Mode -eq 'SSH' -and $Parallel) { Say "$($row.Connector): A REAL RUN OF THIS COMMAND STOPS BEFORE YES: a step is not taken with -Parallel. Run it without -Parallel and without -DryRun to reach $($rt.StepVersion), then again for $($rt.NextStep)." 'WARN' }
+        else { Say "$($row.Connector): A REAL RUN OF THIS COMMAND REACHES $($rt.StepVersion), NOT $($rt.Target). Run it without -DryRun, then again for $($rt.NextStep)." 'WARN' }
+    }
     $res = $null; if ($resultOf) { $res = $resultOf[$row] }
     if ($row.Status -eq 'Success' -and $res -and $res.PatchDue -eq $true -and $res.PatchApplied -ne $true -and $noPatchWhy) {
         $pv = $(if ($res.After -and [string]$res.After.InstalledVersion) { [string]$res.After.InstalledVersion } elseif ($rt) { [string]$rt.InstallsVersion } else { '' })

@@ -201,7 +201,7 @@ function Show-Help {
     Write-UiCmd '    Select-Object -Last 5 -ExpandProperty Line'
     Write-UiSection 'OUTPUT'
     Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. When the work runs in the run-as task (-RunAsTask or -RunAsUser; not a certificate repair, which runs without it, nor an upgrade with -Schedule, where -RunAsUser is the scheduled job''s account), also a line RUNAS_TASK_STARTED once that task has started, which the orchestrator waits for. When the task could not be started, the RESULT_JSON line carries TaskNotStarted: true where Windows refused to register it with the account given (the one step that hands Windows the account''s password), false where it was not started for a reason of this server''s own, which no wrong password causes (an earlier run''s task still running here, the staging folder not locked, and the like). When the domain refused the service account''s sign-in in the live check of Install-AccessConnector.ps1, the result carries ServiceAccountRejected (true), taken from the object that script leaves, not from its text; when that script left none (one before 1.6.0) and its dry run failed with that check asked for, ServiceAccountUnknown (true). Where -AllowPasswordsInEventLog let the run go on, the result names the event logs that may keep the passwords (PasswordsInEventLog), and carries PasswordsInPowerShellLog (true) when the PowerShell event log is one of them. Exit code 0 = success, 1 = failed.'
-    Write-UiText 'The result also carries Action (what the installer script decided), Refusal (why a connector was refused, nothing touched: Blocked), Generation, NextStep and the message RUN AGAIN after an in-between step, RestartNeeded (status RestartNeeded: the uninstall needs a restart, nothing installed), PatchDue and PatchApplied, JavaRemoved, JavaLeft and Warnings.'
+    Write-UiText 'The result also carries Action (what the installer script decided), Refusal (why a connector was refused, nothing touched: Blocked), Generation, NextStep and the message RUN AGAIN after an in-between step, RestartNeeded (status RestartNeeded: the uninstall needs a restart, nothing installed), PatchDue and PatchApplied, JavaRemoved, JavaLeft, PathRemoved (the machine Path entries the installer script removed after a good install, their folders gone) and Warnings.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog; default Logs\connector-upgrade-audit.log beside this script): one key=value line per run, appended, never truncated, under a header line written once when the file is made. A run refused for its switches says why in its detail. Error log (-ErrorLog; default Logs\connector-upgrade-errors.log): the detail of each failure, one line each, appended; where an error was caught, also its line, statement and call stack. Passwords are masked in both, as on screen, also where the white space inside one was changed (two spaces made one, a tab, a line break). A password shorter than 4 characters, or of only white space, is masked only in the vendor installer''s logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
@@ -2381,7 +2381,7 @@ if ($Schedule) {
 # (1.7.0: Action to Warnings are in every result of this run; the orchestrator takes a missing one
 # as its default)
 $result = [ordered]@{ Status='Pending'; Computer=$env:COMPUTERNAME; Before=$null; After=$null; InstallerExit=$null; PatchExit=$null; Message=''; DryRun=[bool]$job.DryRun
-    Action=''; Refusal=''; Generation=''; NextStep=''; RestartNeeded=$false; PatchDue=$false; PatchApplied=$false; JavaRemoved=@(); JavaLeft=@(); Warnings=@() }
+    Action=''; Refusal=''; Generation=''; NextStep=''; RestartNeeded=$false; PatchDue=$false; PatchApplied=$false; JavaRemoved=@(); JavaLeft=@(); PathRemoved=@(); Warnings=@() }
 $before = Get-ConnectorState
 $result.Before = $before
 $result.Generation = [string]$before.Generation
@@ -2424,7 +2424,8 @@ if ('KerberosAuthService' -in @($job.Services)) {
     }
     if (Test-DomainReach) { $domainOk = $true; Say 'This sign-in can query Active Directory, which the Kerberos keytab step needs.' 'OK' }
     elseif ($SkipDomainCheck -or $job.SkipDomainCheck) {
-        Say 'This sign-in cannot query Active Directory. -SkipDomainCheck is set, so the upgrade continues; the keytab will be empty until setupKerberos.ps1 is run here by a domain admin.' 'WARN'
+        if ($job.DryRun) { Say 'This sign-in cannot query Active Directory. -SkipDomainCheck is set, so a real run would continue; the keytab would be empty until setupKerberos.ps1 is run here by a domain admin.' 'WARN' }
+        else { Say 'This sign-in cannot query Active Directory. -SkipDomainCheck is set, so the upgrade continues; the keytab will be empty until setupKerberos.ps1 is run here by a domain admin.' 'WARN' }
     } else {
         $result.Status = $(if ($job.DryRun) { 'DryRunFailed' } else { 'Blocked' })
         $result.Message = "this sign-in ($($before.WhoAmI)) cannot query Active Directory, so the Kerberos keytab could not be rebuilt after the upgrade ($($script:DomainReachDetail))"
@@ -2574,6 +2575,8 @@ if ($null -ne $wrapperSaid) {
     $wRestart = ($wrapperSaid.RestartNeeded -eq $true)
     $result.JavaRemoved = @(@($wrapperSaid.JavaRemoved) | Where-Object { $_ } | ForEach-Object { [string]$_ })
     $result.JavaLeft = @(@($wrapperSaid.JavaLeft) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    # the machine Path entries the wrapper removed after a good install (none from one before that)
+    $result.PathRemoved = @(@($wrapperSaid.PathRemoved) | Where-Object { $_ } | ForEach-Object { [string]$_ })
     foreach ($t in @(@($wrapperSaid.Leftovers) + @($wrapperSaid.JavaHomeWarnings))) { if ($t) { $warnings += [string]$t } }
     foreach ($t in @($result.JavaLeft)) { $warnings += ('Java entry left installed: ' + $t) }
 }

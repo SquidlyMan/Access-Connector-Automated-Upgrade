@@ -73,7 +73,7 @@ The helper passes `REBOOT=ReallySuppress` so a silent install never restarts the
 
 ## Older connectors
 
-Learned on 2026-12-12 and 2026-12-13, while 1.7.0 was designed and built, with the owner's word on the upgrade paths of 2026-12-14 and what the first lab runs of 1.7.0 read that day. Each note says how it is known. 1.7.0 has run on connectors only to read and in dry runs (Validation Record).
+Learned on 2026-12-12 and 2026-12-13, while 1.7.0 was designed and built, with the owner's word on the upgrade paths of 2026-12-14, what the first lab runs of 1.7.0 read that day, and what its lab runs of 2026-12-15 showed. Each note says how it is known. On 2026-12-14 1.7.0 ran on connectors only to read and in dry runs; on 2026-12-15 it also took one connector step by step from 22.09.1.25 to 26.10 in three real runs (Validation Record).
 
 ### Two generations of one connector, and another product
 
@@ -96,7 +96,9 @@ Learned on 2026-12-12 and 2026-12-13, while 1.7.0 was designed and built, with t
 
 Up to 1.6.0 the helper, Verify and Discover knew only `Access Connector` and its four services. Seen on 2026-12-10: an install of 24.07 that worked was reported `Unhealthy` (`only 0 of 3 services running`), and the upgrade from it said `Before: version ,`. The wrapper found such a connector, with a loose name pattern that would also have taken a `VMware Identity Manager Connector` for one.
 
-**What the tool does** (1.7.0; built, not proven): the wrapper, the helper and the read of Discover carry the same table of the two generations and match products by their exact names; the generation found decides the services, the folder, the keytab and the service files. A legacy product, a connector-like product of another name, or connector services left without a product are refused, with nothing touched, where no connector product is found (How It Works, the version gate).
+**Seen** on 2026-12-15, in 1.7.0's real step from 24.07.0.0 to 24.12.1.0 on a lab connector (Validation Record): the installer removed the earlier generation's product, services and folder and installed the current generation's, as the packages show.
+
+**What the tool does** (1.7.0; both generations' services stopped, started and checked in the real runs of 2026-12-15, the refusals built, not proven): the wrapper, the helper and the read of Discover carry the same table of the two generations and match products by their exact names; the generation found decides the services, the folder, the keytab and the service files. A legacy product, a connector-like product of another name, or connector services left without a product are refused, with nothing touched, where no connector product is found (How It Works, the version gate).
 
 ### The installers do not enforce the supported upgrade paths
 
@@ -114,7 +116,27 @@ Up to 1.6.0 the helper, Verify and Discover knew only `Access Connector` and its
 
 **Seen** on 2026-12-14 by 1.7.0, in dry runs of `-ForceUninstallAndReinstall` on cloned lab connectors of the earlier generation (Validation Record): on two 21.08.0.1 installations the read and the install wrapper found no Java program entry in the connector's folder, as the packages from 22.09.1.0 on show for their own versions (no 21.08 package was read); on those two and on a 22.09.1.25 installation the wrapper warned that the machine `JAVA_HOME` lies inside the connector's folder.
 
-**What the tool does** (1.7.0; built, not proven): it never changes `JAVA_HOME`. Before an uninstall or an upgrade, and after an install where a service does not start, it reads the machine's value and the own value of each account a connector service runs as (where its profile is loaded), and warns, with the commands to check and fix it, where one would stop a service. `-RemoveJava` uninstalls only a Java program entry installed inside the connector's own folder, by its product code; from 22.09.1.0 on, by the packages, it is expected to find none.
+**Seen** on 2026-12-15, in 1.7.0's real steps on that 22.09.1.25 connector, whose services run as LocalService (Validation Record): the installer of 24.07.0.0 gave the account that ran it (the SSH sign-in account) a `JAVA_HOME` of its own, naming the connector's OpenJDK folder, where it had none; at the step to 24.12.1.0, which moved the connector to the other folder, the installer set the machine value and that account's own value to the new folder, while another administrator's own value, from before, still named the old folder, which no longer existed. The wrapper's warning before that step said the machine value would point into the old folder and that the installer sets it again; the services started.
+
+**What the tool does** (1.7.0; the warning before a step across the generations seen in a real run on 2026-12-15, the rest built, not proven): it never changes `JAVA_HOME`. Before an uninstall or an upgrade, and after an install where a service does not start, it reads the machine's value and the own value of each account a connector service runs as (where its profile is loaded), and warns, with the commands to check and fix it, where one would stop a service. `-RemoveJava` uninstalls only a Java program entry installed inside the connector's own folder, by its product code; from 22.09.1.0 on, by the packages, it is expected to find none.
+
+### The machine Path keeps entries that point nowhere
+
+**Read from the installer packages** (above): each one adds `<product folder>\OpenJDK/bin` to the machine `Path`, and none removes it on uninstall.
+
+**Seen** on 2026-12-15 on the lab connector that 1.7.0 stepped in place from 22.09.1.25 through 24.07.0.0 and 24.12.1.0 to 26.10.0.0 (Validation Record). The step from 24.07.0.0 to 24.12.1.0 moved the connector from `C:\Program Files\Workspace ONE Access` to `C:\Program Files\Access Connector`: the installer removed the old folder, added `C:\Program Files\Access Connector\OpenJDK/bin` to the machine `Path`, and left `C:\Program Files\Workspace ONE Access\OpenJDK/bin` there, whose folder no longer exists. The upgrade to 26.10.0.0 did not remove it either. The value, `REG_EXPAND_SZ` and read raw, also held a bare `/bin` entry. Where that came from, and when, is not known: the read-only check before the first run recorded only the entries that name Java, and nothing here shows that a connector installer added it. Read raw after the upgrade to 26.10.0.0, the value was (shown here broken after some of its semicolons; one line on the server):
+
+```
+%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;
+%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\;%SYSTEMROOT%\System32\OpenSSH\;
+/bin;C:\Program Files\PowerShell\7\;
+C:\Program Files\Workspace ONE Access\OpenJDK/bin;
+C:\Program Files\Access Connector\OpenJDK/bin
+```
+
+By the packages the connector's services start Java by `JAVA_HOME`, not by the `Path` (above), so these entries are not what the services use. On 2026-12-15 the owner asked for the tool to remove them.
+
+**What the tool does** (1.7.0, the owner's request of 2026-12-15; built, not proven): after an install that ended well (exit 0, 3010 or 1641), on every route, the install wrapper removes the machine `Path` entries whose folder does not exist and that name a connector product folder (`Access Connector`, `Workspace ONE Access`) as a whole segment, written without a variable (an entry such as `%JAVA_HOME%\bin` stays: the wrapper's own copy of a variable such as `JAVA_HOME` can be older than the machine's, which the installer has just set, so it cannot tell where such an entry points), and a bare `/bin` or `\bin` when the system drive has no `\bin` folder; nothing else in the value changes, and nothing at all in a dry run (which names what a real run removes). Before it writes, it saves the value as it was, as `MachinePath_<stamp>.txt` in the run's log folder. It reads the value raw (`DoNotExpandEnvironmentNames`), writes it back with `RegistryKey.SetValue` and the kind `GetValueKind` read, and reads it back. That keeps `REG_EXPAND_SZ`: the machine `Path` names `%SystemRoot%` and the like, so a value read expanded (as `Get-ItemProperty` gives it) and written back would put fixed paths in their place, and `[Environment]::SetEnvironmentVariable` with the `Machine` target writes a plain string (`REG_SZ`; from .NET's source, not tried here), after which Windows no longer expands those entries. Programs already running keep the value they started with; no change is broadcast, as the entries removed pointed nowhere. `JAVA_HOME` stays as it is (above). Before 2026-12-15 the tool changed no environment value, and route B only reported such an entry.
 
 ### The hotfix changes four service files, for the current generation only
 
@@ -122,14 +144,16 @@ Up to 1.6.0 the helper, Verify and Discover knew only `Access Connector` and its
 
 **What the tool does** (1.7.0; built, not proven): the versions the hotfix is for are data (`Patch.AppliesTo`); it is applied only to a connector of the current generation that ends the run on one of them, and never on the earlier generation (How It Works, the hotfix rule).
 
-### What the first lab runs of 1.7.0 showed on the screen (display only, not fixed)
+### What the first lab runs of 1.7.0 showed on the screen (display only)
 
-**Seen** on 2026-12-14, in the dry runs of 1.7.0 on lab connectors of the earlier generation (Validation Record). None changes what a run does:
+**Seen** on 2026-12-14, in the dry runs of 1.7.0 on lab connectors of the earlier generation, and on 2026-12-15 in its dry runs and real runs (Validation Record). None changes what a run does. The first two are changed in the 1.7.0 build of 2026-12-15 (built, not proven); the rest are not fixed:
 
-- A dry run prints `Upgrade started on <host>`, the words of a real run.
+- A dry run printed the words of a real run. `Upgrade started on <host>`; in `ROUTE (DRY RUN)` `THIS RUN REACHES <step>`, `A. Step by step (this run)` and `On-premises Access: this run installs`; and after SUMMARY, for a step that ended `DryRunPassed`, `<host>: THIS RUN REACHES <step>, NOT <target>. Run the same command again for <next>.`, although the dry run installed nothing and the next run is the real run to the same step. Changed: a dry run now says what a real run of the same command does (`Dry run started on <host> (nothing is changed)...`, `A REAL RUN REACHES ...`, `<host>: A REAL RUN OF THIS COMMAND REACHES <step>, NOT <target>. Run it without -DryRun, then again for <next>.`; Command Reference).
+- Found in the code on 2026-12-15, not noted from the screen: the install wrapper's dry run of a connector a real run would refuse says `DRY RUN complete - pre-flight passed, but A real run would STOP here: ...`, a capital letter in mid-sentence. Changed to `a real run`.
 - On the ROUTE `files` lines, a long installer file name makes the line wrap, and the version, the file name and `(StepInstallers)` can each land on a line of their own.
 - The install wrapper's header shows in `Run by` the `USERDOMAIN` of the session it runs in (`$env:USERDOMAIN\$env:USERNAME`).
-- The result note of a dry run of `-ForceUninstallAndReinstall` joins its two parts with `; ` after the first part's own full stop, so the screen shows `.;` (`... fresh (-ForceUninstallAndReinstall).; JAVA_HOME of the machine is ...`).
+- The result note of a dry run of `-ForceUninstallAndReinstall` joins its two parts with `; ` after the first part's own full stop, so the screen shows `.;` (`... fresh (-ForceUninstallAndReinstall).; JAVA_HOME of the machine is ...`). On 2026-12-15 the same `.;` came in a real run, where the `RUN AGAIN` message of a step is joined to the hotfix line.
+- In SUMMARY the line of a connector that took a step (`22.09.1.25 -> 24.07.0.0  next 24.12.1.0`) wrapped, with `next` on a line of its own (2026-12-15).
 - After the masked answer to the es-config password prompt, the next heading was printed on the same line, twice (in a dry run with `-Parallel`, and in a dry run of `-ForceUninstallAndReinstall` without it).
 
 ## Kerberos keytab

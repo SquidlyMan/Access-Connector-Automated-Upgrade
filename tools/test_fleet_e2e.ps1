@@ -5461,8 +5461,8 @@ Invoke-TestCase '1.7.0 (contract 7, case 29, B9; case 15): the helper''s own rou
 }
 $script:StopSentence = 'A real run STOPS at this connector. Connectors after it in this run are not attempted (as after any failure). Leave it out with -Connector, or settle it first.'
 $script:WayB = 'B. Uninstall and install fresh: run with -ForceUninstallAndReinstall -Connector connector1.example.local. The old connector is uninstalled and 26.10 is installed with the same configuration file. Nothing else of the old installation is kept. Add -RemoveJava to also uninstall a Java program installed in its folder.'
-function Get-Route { param($Read, $T = (New-RouteEntry), $Data = (Get-PathData), $Steps = @(), [bool]$NoSteps, [bool]$Fur, [bool]$RemoveJava, [bool]$ForceReinstall, [bool]$SkipDomainCheck, [bool]$SkipJavaPatch, [bool]$JavaPatchDir = $true)
-    Get-ConnectorRoute -Read $Read -T $T -HostName 'connector1.example.local' -Data $Data -Steps $Steps -NoSteps $NoSteps -ForceUninstallAndReinstall $Fur -RemoveJava $RemoveJava -ForceReinstall $ForceReinstall -SkipDomainCheck $SkipDomainCheck -SkipJavaPatch $SkipJavaPatch -JavaPatchDir $JavaPatchDir }
+function Get-Route { param($Read, $T = (New-RouteEntry), $Data = (Get-PathData), $Steps = @(), [bool]$NoSteps, [bool]$Fur, [bool]$RemoveJava, [bool]$ForceReinstall, [bool]$SkipDomainCheck, [bool]$SkipJavaPatch, [bool]$JavaPatchDir = $true, [bool]$DryRun = $false)
+    Get-ConnectorRoute -Read $Read -T $T -HostName 'connector1.example.local' -Data $Data -Steps $Steps -NoSteps $NoSteps -ForceUninstallAndReinstall $Fur -RemoveJava $RemoveJava -ForceReinstall $ForceReinstall -SkipDomainCheck $SkipDomainCheck -SkipJavaPatch $SkipJavaPatch -JavaPatchDir $JavaPatchDir -DryRun $DryRun }
 Invoke-TestCase '1.7.0 (contract 7, case 16): ROUTE of a connector on 22.09.1.25 with no StepInstallers: has, target, path (3 runs, the read date, the on-premises bracket), files (two NOT NAMED), NOT DONE AS THE RUN STANDS with ways A and B and the stop sentence; no hotfix line, as this run installs nothing (5.4.1)' {
     . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
     . ([scriptblock]::Create((Get-GenTable $orchText)[0]))
@@ -5955,6 +5955,86 @@ Invoke-TestCase '1.7.0 (contract 7, cases 24, 25, 63, 64): the route notes (5.5)
         '      further testing is needed.') -join "`n") 'case 24: the Kerberos notice'
     foreach ($x in @($r1 + $r2 + $r3)) { Assert-True ($x.Length -le 78) "a RECOMMENDED line is wider than 78 columns: $x" }
 }
+Invoke-TestCase '1.7.0 (2026-12-15, dry-run words): the ROUTE texts of a dry run (-DryRun $true) say what a real run of the same command does: A REAL RUN REACHES, way A (a real run of this command) and run it again, a real run takes, A REAL RUN WILL NOT APPLY IT, not applied by a real run, After a real run, a real run installs; the fleet plan of a dry run drops its -DryRun advice; without the switch (the default) every text is that of a real run, and routes that are no step read the same in both' {
+    . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
+    . ([scriptblock]::Create((Get-GenTable $orchText)[0]))
+    $d = Get-PathData
+    # the hotfix line (Get-HotfixPlan): listed and not applied, applied, and not listed
+    $hp = { param([bool]$Dry, [string]$V = '26.10', [bool]$Skip = $false, [bool]$Dir = $false) (Get-HotfixPlan -Data $d -Version $V -Target $V -IsStep $false -SkipJavaPatch $Skip -JavaPatchDir $Dir -DryRun $Dry).Line }
+    Assert-Equal (Get-HotfixPlan -Data $d -Version '26.10' -Target '26.10' -IsStep $false -SkipJavaPatch $false -JavaPatchDir $false).Line 'listed for 26.10; THIS RUN WILL NOT APPLY IT: the fleet file names no JavaPatchDir' 'hotfix, the default: a real run'
+    Assert-Equal (& $hp $false) 'listed for 26.10; THIS RUN WILL NOT APPLY IT: the fleet file names no JavaPatchDir' 'hotfix, -DryRun $false'
+    Assert-Equal (& $hp $true) 'listed for 26.10; A REAL RUN WILL NOT APPLY IT: the fleet file names no JavaPatchDir' 'hotfix, a dry run: no JavaPatchDir'
+    Assert-Equal (& $hp $true '26.10' $true $true) 'listed for 26.10; A REAL RUN WILL NOT APPLY IT: -SkipJavaPatch was given' 'hotfix, a dry run: -SkipJavaPatch'
+    Assert-Equal (& $hp $true '26.10' $false $true) (& $hp $false '26.10' $false $true) 'hotfix applied: the same words in a dry run'
+    Assert-Equal (& $hp $false '24.12.1.0') 'not listed for 24.12.1.0 (the path data lists it for 26.05, 26.10); not applied by this run.' 'hotfix not listed, a real run'
+    Assert-Equal (& $hp $true '24.12.1.0') 'not listed for 24.12.1.0 (the path data lists it for 26.05, 26.10); not applied by a real run.' 'hotfix not listed, a dry run'
+    $hs = { param([bool]$Dry) (Get-HotfixPlan -Data $d -Version '24.07' -Target '26.10' -IsStep $true -SkipJavaPatch $false -JavaPatchDir $false -DryRun $Dry).Line }
+    Assert-Equal (& $hs $true) (& $hs $false) 'a step: the hotfix of the run that installs the target, the same words in a dry run'
+    # a step of three runs (22.09.1.25 -> 24.07 -> 24.12.1.0 -> 26.10): only the route line and way A differ
+    $s24 = @((Get-StepInstallerList -Value @('Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe') -Data $d).Items)
+    $real = @(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead) -Steps $s24))
+    Assert-Equal ((Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead) -Steps $s24) -DryRun $false) -join "`n") ($real -join "`n") 'a step: -DryRun $false is the default'
+    $dry = @(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead) -Steps $s24 -DryRun $true) -DryRun $true)
+    Assert-Equal $dry.Count $real.Count 'a step: the lines of a dry run'
+    $changed = @(for ($i = 0; $i -lt $real.Count; $i++) { if ($real[$i] -cne $dry[$i]) { $i } })
+    Assert-Equal (@($changed | ForEach-Object { $real[$_] }) -join "`n") (@(
+        '      route  : THIS RUN REACHES 24.07, NOT 26.10. There is no listed direct upgrade from 22.09.1.25 to 26.10. Two ways on:'
+        '               A. Step by step (this run): installs 24.07 in place. Check the connector, then run the same command again for 24.12.1.0, and again for 26.10.') -join "`n") 'a step of three runs: the lines a real run says'
+    Assert-Equal (@($changed | ForEach-Object { $dry[$_] }) -join "`n") (@(
+        '      route  : A REAL RUN REACHES 24.07, NOT 26.10. There is no listed direct upgrade from 22.09.1.25 to 26.10. Two ways on:'
+        '               A. Step by step (a real run of this command): installs 24.07 in place. Check the connector, then run it again for 24.12.1.0, and again for 26.10.') -join "`n") 'a step of three runs: what a dry run says in their place'
+    Assert-True ($dry -ccontains ('               ' + $script:WayB)) 'a step: way B is advice and stays'
+    # a substitute step of two runs (24.07.0.0 -> 24.12.0.0, named in place of 24.12.1.0, -> 26.10): the files line too
+    $sub = @((Get-StepInstallerList -Value @('Installers\Access-Connector-Installer-24.12.0.0.exe') -Data $d).Items)
+    $real = @(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '24.07.0.0') -Steps $sub))
+    $dry = @(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '24.07.0.0') -Steps $sub -DryRun $true) -DryRun $true)
+    $diff = @(for ($i = 0; $i -lt $real.Count; $i++) { if ($real[$i] -cne $dry[$i]) { $dry[$i] } })
+    Assert-Equal ($diff -join "`n") (@(
+        '      files  : 24.12.1.0 NOT NAMED - add it to StepInstallers (a real run takes 24.12.0.0: Access-Connector-Installer-24.12.0.0.exe)'
+        '      route  : A REAL RUN REACHES 24.12.0.0, NOT 26.10. There is no listed direct upgrade from 24.07.0.0 to 26.10. Two ways on:'
+        '               A. Step by step (a real run of this command): installs 24.12.0.0 in place (24.12.1.0, the step the path names, is not named under StepInstallers). Check the connector, then run it again for 26.10.') -join "`n") 'a substitute step of two runs: what a dry run says'
+    Assert-True ($real -ccontains '      files  : 24.12.1.0 NOT NAMED - add it to StepInstallers (this run takes 24.12.0.0: Access-Connector-Installer-24.12.0.0.exe)') 'a substitute step: the files line of a real run'
+    # route B without JavaPatchDir: the hotfix line of the route made for a dry run
+    $l = @(Get-RouteEntryLines -Route (Get-Route -Read (New-RouteRead -Version '23.09.0.0') -Fur $true -JavaPatchDir $false -DryRun $true) -DryRun $true)
+    Assert-True ($l -ccontains '      hotfix : listed for 26.10; A REAL RUN WILL NOT APPLY IT: the fleet file names no JavaPatchDir' -and -not ($l -cmatch 'THIS RUN')) "route B, a dry run: the hotfix line: $($l -join ' | ')"
+    # routes that are no step read the same in a dry run (no text of theirs says 'this run')
+    foreach ($c in @(
+            @{ N = 'direct'; Rt = (Get-Route -Read (New-RouteRead -Version '24.12.1.0' -Generation 'current')) }
+            @{ N = 'nopath'; Rt = (Get-Route -Read (New-RouteRead)) }
+            @{ N = 'same'; Rt = (Get-Route -Read (New-RouteRead -Version '26.10.0.0' -Generation 'current')) }
+            @{ N = 'route B'; Rt = (Get-Route -Read (New-RouteRead -Version '23.09.0.0') -Fur $true) })) {
+        Assert-Equal ((Get-RouteEntryLines -Route $c.Rt -DryRun $true) -join "`n") ((Get-RouteEntryLines -Route $c.Rt) -join "`n") "$($c.N): a dry run reads the same"
+    }
+    # the notes: the step note in the words of a dry run, the others the same
+    $step = Get-Route -Read (New-RouteRead) -Steps $s24
+    $direct = Get-Route -Read (New-RouteRead -Version '24.12.1.0' -Generation 'current')
+    $nReal = @(Get-RouteNotes -Routes @($step, $direct) -Data $d)
+    $nDry = @(Get-RouteNotes -Routes @($step, $direct) -Data $d -DryRun $true)
+    Assert-Equal (@(Get-RouteNotes -Routes @($step, $direct) -Data $d -DryRun $false) -join "`n") ($nReal -join "`n") 'notes: -DryRun $false is the default'
+    Assert-Equal $nDry.Count $nReal.Count 'notes: as many in a dry run'
+    $changed = @(for ($i = 0; $i -lt $nReal.Count; $i++) { if ($nReal[$i] -cne $nDry[$i]) { $i } })
+    Assert-Equal (@($changed | ForEach-Object { $nReal[$_] }) -join "`n") 'Note: A connector stepped to 24.07 stays on 24.07 until the next run. Whether 24.07 works against your Access service in the meantime was not tested by this tool.' 'notes: the step note of a real run'
+    Assert-Equal (@($changed | ForEach-Object { $nDry[$_] }) -join "`n") 'Note: After a real run, a connector stepped to 24.07 stays on 24.07 until the next run. Whether 24.07 works against your Access service in the meantime was not tested by this tool.' 'notes: the step note of a dry run'
+    # the on-premises warning
+    $op = Get-OnPremWarning -Data $d -Versions @('26.10', '24.07')
+    Assert-True ($op.StartsWith('On-premises Access: this run installs 26.10. The path data says 26.05 is the last connector version')) "on-premises, the default: $op"
+    Assert-Equal (Get-OnPremWarning -Data $d -Versions @('26.10', '24.07') -DryRun $false) $op 'on-premises: -DryRun $false is the default'
+    Assert-Equal (Get-OnPremWarning -Data $d -Versions @('26.10', '24.07') -DryRun $true) ('On-premises Access: a real run installs 26.10.' + $op.Substring('On-premises Access: this run installs 26.10.'.Length)) 'on-premises: a dry run'
+    Assert-Equal (Get-OnPremWarning -Data $d -Versions @('24.07') -DryRun $true) '' 'on-premises: nothing above the limit, a dry run: none'
+    # the fleet plan (WinRM without -ForceUninstallAndReinstall)
+    $fp = { param([bool]$Dry) @(Get-FleetPlanRouteLines -T (New-RouteEntry) -Data $d -Steps @() -SkipJavaPatch $false -JavaPatchDir $false -DryRun $Dry) -join "`n" }
+    Assert-Equal (& $fp $true) (@(
+        '  TENANT1        (installed versions are not read before YES in -Mode WinRM)'
+        "      target : 26.10 (the group's installer)"
+        '      hotfix : listed for 26.10; A REAL RUN WILL NOT APPLY IT: the fleet file names no JavaPatchDir'
+        "      route  : each connector's route is shown when its session opens.") -join "`n") 'the fleet plan of a dry run'
+    Assert-Equal (& $fp $false) (@(
+        '  TENANT1        (installed versions are not read before YES in -Mode WinRM)'
+        "      target : 26.10 (the group's installer)"
+        '      hotfix : listed for 26.10; THIS RUN WILL NOT APPLY IT: the fleet file names no JavaPatchDir'
+        "      route  : each connector's route is shown when its session opens; a -DryRun shows them all without changing anything.") -join "`n") 'the fleet plan of a real run, unchanged'
+    Assert-Equal (@(Get-FleetPlanRouteLines -T (New-RouteEntry) -Data $d -Steps @() -SkipJavaPatch $false -JavaPatchDir $false) -join "`n") (& $fp $false) 'the fleet plan: -DryRun $false is the default'
+}
 Invoke-TestCase '1.7.0 (contract 7, case 74; D24): Verify''s upgrade line (Get-VerifyUpgradeLine) for each case of 5.11, the earlier generation''s product name in its state line (Format-State), and a missing hotfix flag yellow only where the path data lists the hotfix for a current-generation version' {
     . ([scriptblock]::Create((Get-FnText orch ($script:OrchRouteFns + @('Format-State', 'Format-Cert', 'Test-CertBad', 'Get-VerifyVerdict')))))
     . ([scriptblock]::Create((Get-GenTable $orchText)[0]))
@@ -6187,15 +6267,18 @@ Invoke-TestCase '1.7.0 (contract 7, cases 16, 17, 63, 25, 26): the part before Y
     Assert-Equal $r.Recommended -1 'case 16: no RECOMMENDED for a connector that is only refused'
     # case 63: the on-premises warning (26.10 above 26.05) after ROUTE and the notes, before RECOMMENDED
     $r = Invoke-RoutePart -Groups @($script:G1) -PerGroup 1 -Reads @{ 'connector1.example.local' = (New-RouteRead -Version '24.12.1.0' -Generation 'current') }
-    $onPrem = & $at2 $r.Events 'say:WARN:On-premises Access: this run installs 26.10.*'
+    $onPrem = & $at2 $r.Events 'say:WARN:On-premises Access: a real run installs 26.10.*'
     Assert-True ($onPrem -gt $r.Route -and $r.Recommended -gt $onPrem) "case 63: the on-premises warning after ROUTE, before RECOMMENDED: $($r.Events -join ' | ')"
     Assert-Equal @($r.Events | Where-Object { $_ -like 'say:WARN:On-premises Access:*' }).Count 1 'case 63: said once'
     Assert-True ($r.HostLines -ccontains '  Recommended before the run, so that sign-in and sync stay available:' -and -not ($r.HostLines -ccontains '  For the uninstall and reinstall, also from the procedure for this')) 'case 63: RECOMMENDED block 5.1 only'
     # case 63: a run whose only install is a step to 24.07 draws no warning
     $r = Invoke-RoutePart -Groups @($script:G1) -PerGroup 1 -Reads @{ 'connector1.example.local' = (New-RouteRead) } -Steps $s24
     Assert-Equal @($r.Events | Where-Object { $_ -like 'say:WARN:On-premises Access:*' }).Count 0 'case 63: a step to 24.07: no on-premises warning'
-    Assert-True ($r.HostLines -ccontains '      route  : THIS RUN REACHES 24.07, NOT 26.10. There is no listed direct upgrade from 22.09.1.25 to 26.10. Two ways on:') 'case 17: THIS RUN REACHES'
-    Assert-True ($r.HostLines -ccontains '  Note: A connector stepped to 24.07 stays on 24.07 until the next run. Whether 24.07 works against your Access service in the meantime was not tested by this tool.') "case 17: the step note under ROUTE: $($r.HostLines -join ' | ')"
+    # (a dry run: what a real run of the same command does)
+    Assert-True ($r.HostLines -ccontains '      route  : A REAL RUN REACHES 24.07, NOT 26.10. There is no listed direct upgrade from 22.09.1.25 to 26.10. Two ways on:') 'case 17: A REAL RUN REACHES'
+    Assert-True ($r.HostLines -ccontains '               A. Step by step (a real run of this command): installs 24.07 in place. Check the connector, then run it again for 24.12.1.0, and again for 26.10.') "case 17: way A in a dry run: $($r.HostLines -join ' | ')"
+    Assert-True ($r.HostLines -ccontains '  Note: After a real run, a connector stepped to 24.07 stays on 24.07 until the next run. Whether 24.07 works against your Access service in the meantime was not tested by this tool.') "case 17: the step note under ROUTE: $($r.HostLines -join ' | ')"
+    Assert-True (-not ($r.HostLines -cmatch 'THIS RUN|\(this run\)|same command again')) "case 17: a dry run's ROUTE in the words of a real run: $($r.HostLines -join ' | ')"
     # case 24: a Kerberos Auth group with a connector on an in-between step: RECOMMENDED shows the Kerberos notice
     $gk = @{} + $script:G1; $gk.Services = 'DirectorySyncService,UserAuthService,KerberosAuthService'; $gk.Pfx = 'ChildCerts\connector.pfx'
     $r = Invoke-RoutePart -Groups @($gk) -PerGroup 1 -Reads @{ 'connector1.example.local' = (New-RouteRead -Services @('DirectorySyncService', 'UserAuthService', 'KerberosAuthService')) } -Steps $s24
@@ -6318,6 +6401,11 @@ Invoke-TestCase '1.7.0 (contract 7, cases 65 and 68): Start-ConnectorRun over Wi
             Assert-Equal $ev[$iStage] $(if ($par) { 'stage connector1.example.local kind=nopath' } else { 'stage connector1.example.local kind=step' }) "-Parallel ${par}: staged by its route"
             Assert-True (@($ev | Where-Object { $_ -eq 'host       route  : THIS RUN REACHES 24.07, NOT 26.10. There is no listed direct upgrade from 22.09.1.25 to 26.10. Two ways on:' }).Count -eq [int](-not $par)) "-Parallel ${par}: the ROUTE entry printed before the staging: $($ev -join ' | ')"
         }
+        # a dry run (2026-12-15): the entry printed as the session opens is in the words of a dry run
+        # (route and printing both given -DryRun; either dropped prints the real run's words)
+        $ev.Clear(); $Parallel = $false; $DryRun = $true
+        try { $null = Start-ConnectorRun -X $x -Async $false -WaitTaskStart $false } finally { $DryRun = $false }
+        Assert-True (@($ev | Where-Object { $_ -eq 'host       route  : A REAL RUN REACHES 24.07, NOT 26.10. There is no listed direct upgrade from 22.09.1.25 to 26.10. Two ways on:' }).Count -eq 1 -and @($ev | Where-Object { $_ -like 'host *A. Step by step (a real run of this command): installs 24.07 in place.*' }).Count -eq 1 -and -not @($ev | Where-Object { $_ -clike '*THIS RUN*' -or $_ -like '*(this run)*' }).Count) "a dry run over WinRM: the entry as the session opens: $($ev -join ' | ')"
         # with -ForceUninstallAndReinstall the connector was read before YES: not read again here
         $ev.Clear(); $Parallel = $false; $ForceUninstallAndReinstall = $true
         $null = Start-ConnectorRun -X $x -Async $false -WaitTaskStart $false
@@ -6330,13 +6418,14 @@ Invoke-TestCase '1.7.0 (contract 7, cases 65 and 68): Start-ConnectorRun over Wi
 $script:SummaryPart = $null
 $i0 = $orchText.IndexOf("Write-UiSection 'SUMMARY'"); $i1 = $orchText.IndexOf("exit ([int](`$failed -gt 0))", [Math]::Max($i0, 0))
 if ($i0 -ge 0 -and $i1 -gt $i0 -and $orchText.IndexOf("Write-UiSection 'SUMMARY'", $i0 + 1) -lt 0) { $script:SummaryPart = [scriptblock]::Create($orchText.Substring($i0, $i1 - $i0) + "`n`$failed") }
-function Invoke-Summary { param([object[]]$Rows, $NextOf = @{}, $ResultOf = @{}, $RouteOf = $null, [bool]$DryRun = $false, [bool]$SkipJavaPatch = $false, [bool]$JavaPatchDir = $false)
+function Invoke-Summary { param([object[]]$Rows, $NextOf = @{}, $ResultOf = @{}, $RouteOf = $null, [bool]$DryRun = $false, [bool]$SkipJavaPatch = $false, [bool]$JavaPatchDir = $false, [string]$SummaryMode = 'SSH', [bool]$Parallel = $false)
+    # $SummaryMode: the run's -Mode; $Parallel: -Parallel (the part reads both as $Mode and $Parallel)
     if (-not $script:SummaryPart) { throw "SUMMARY was not found in the orchestrator (from its heading to 'exit ([int](`$failed -gt 0))')" }
     $out = [System.Collections.Generic.List[string]]::new(); $said = [System.Collections.Generic.List[string]]::new(); $audit = @{ Detail = ''; Stage = '' }
     $results = [System.Collections.Generic.List[object]]::new(); foreach ($r in $Rows) { $results.Add($r) }
     $planTenants = [System.Collections.Generic.List[object]]::new(); $plan = [System.Collections.Generic.List[object]]::new()
     foreach ($r in $Rows) { if ($planTenants.Name -notcontains $r.Tenant) { $planTenants.Add(@{ Name = $r.Tenant }) }; $plan.Add([pscustomobject]@{ Tenant = @{ Name = $r.Tenant }; Host = $r.Connector }) }
-    $nextOf = $NextOf; $resultOf = $ResultOf; $passwordsKept = [System.Collections.Generic.List[object]]::new(); $Mode = 'SSH'; $stamp = 'summarytest'
+    $nextOf = $NextOf; $resultOf = $ResultOf; $passwordsKept = [System.Collections.Generic.List[object]]::new(); $Mode = $SummaryMode; $stamp = 'summarytest'
     $centralLog = Join-Path ([IO.Path]::GetTempPath()) ('acu-summary-' + [guid]::NewGuid().ToString('N'))
     function Write-UiSection { param([string]$Text) $out.Add("section:$Text") }
     function Write-Host { param($Object) $out.Add([string]$Object) }
@@ -6423,11 +6512,76 @@ Invoke-TestCase '1.7.0 (contract 7, cases 18, 53 and 72; 4.5.4, D13): SUMMARY: t
     Assert-True (@($s.Out | Where-Object { $_ -like '<warn>      The connector was uninstalled (exit 3010)*' }).Count -eq 1) 'case 72: its message under it, in the warning colour'
     Assert-Equal $s.Exit 1 'case 72: exit code 1 with a RestartNeeded row'
     Assert-True ($s.Audit.Detail -like 'failed=1 tenants=TENANT1*') "case 72: the audit detail: $($s.Audit.Detail)"
-    # a step whose dry run passed also gets THIS RUN REACHES
+    # a step whose dry run passed: what a real run of the same command reaches, and the next run is that real run
+    # (2026-12-15: it said THIS RUN REACHES ... Run the same command again for the next step, as after a real run)
     $s = Invoke-Summary -Rows @((& $row 'connector1.example.local' 'DryRunPassed' $script:StepNoteText)) -DryRun $true -RouteOf @{ 'connector1.example.local' = $stepRoute }
-    Assert-True ($s.Said -ccontains 'WARN:connector1.example.local: THIS RUN REACHES 24.07, NOT 26.10. Run the same command again for 24.12.1.0.') 'a dry run of a step: THIS RUN REACHES'
+    Assert-True ($s.Said -ccontains 'WARN:connector1.example.local: A REAL RUN OF THIS COMMAND REACHES 24.07, NOT 26.10. Run it without -DryRun, then again for 24.12.1.0.') "a dry run of a step (3 runs): A REAL RUN OF THIS COMMAND REACHES: $($s.Said -join ' | ')"
+    Assert-True (-not ($s.Said -cmatch 'THIS RUN REACHES|same command again')) "a dry run of a step: the words of a real run: $($s.Said -join ' | ')"
     # (the row in the start loop is made with the same eight columns, and the CSV is written from those rows as in 1.6.0)
     Assert-True ($orchText.Contains('$results | Export-Csv -LiteralPath $csv -NoTypeInformation')) 'the CSV is not written from the rows'
+}
+Invoke-TestCase '1.7.0 (2026-12-15, dry-run words): after a dry run of a step SUMMARY says what a real run of the same command reaches and that the next run is that real run (a chain of three runs, of two, a substitute step), not "run the same command again" for the next step; over SSH with -Parallel a real run of the command stops before YES, and the line says so with no such advice; a real run''s line is unchanged; the start lines and the line for connectors started together say dry run; the domain admin prompt of a dry run says it runs the dry run' {
+    $row = { param([string]$H, [string]$S, [string]$M = '') [pscustomobject]@{ Tenant = 'TENANT1'; Connector = $H; Status = $S; From = '22.09.1.25'; To = '22.09.1.25'; InstallerExit = ''; PatchExit = ''; Message = $M } }
+    # the routes as the read before YES makes them in a dry run, from the path data of the repository
+    $rts = & {
+        . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
+        . ([scriptblock]::Create((Get-GenTable $orchText)[0]))
+        $d = Get-PathData
+        $named = @((Get-StepInstallerList -Value @('Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe', 'Installers\Access-Connector-Installer-24.12.1.0.exe') -Data $d).Items)
+        $sub = @((Get-StepInstallerList -Value @('Installers\Access-Connector-Installer-24.12.0.0.exe') -Data $d).Items)
+        @{ Three = (Get-Route -Read (New-RouteRead) -Steps $named -DryRun $true); Two = (Get-Route -Read (New-RouteRead -Version '24.07.0.0') -Steps $named -DryRun $true)
+            Sub = (Get-Route -Read (New-RouteRead -Version '24.07.0.0') -Steps $sub -DryRun $true) } }
+    Assert-Equal "$($rts.Three.Kind)|$($rts.Three.StepVersion)|$($rts.Three.NextStep)|$($rts.Three.StepCount)" 'step|24.07|24.12.1.0|3' 'the route of three runs'
+    Assert-Equal "$($rts.Two.Kind)|$($rts.Two.StepVersion)|$($rts.Two.NextStep)|$($rts.Two.StepCount)" 'step|24.12.1.0|26.10|2' 'the route of two runs'
+    Assert-Equal "$($rts.Sub.Kind)|$($rts.Sub.StepVersion)|$($rts.Sub.NextStep)|$($rts.Sub.Substitute)" 'step|24.12.0.0|26.10|True' 'the substitute route'
+    $of = @{ 'connector1.example.local' = $rts.Three; 'connector2.example.local' = $rts.Two; 'connector3.example.local' = $rts.Sub }
+    $lines = { param($S) @($S.Said | Where-Object { $_ -cmatch 'REACHES|STOPS BEFORE YES|same command|without -DryRun' }) -join "`n" }
+    # (a) a dry run that passed on each: the real run of this command is the next run, then again for the next step
+    $rows = @((& $row 'connector1.example.local' 'DryRunPassed' $script:StepNoteText), (& $row 'connector2.example.local' 'DryRunPassed'), (& $row 'connector3.example.local' 'DryRunPassed'))
+    $s = Invoke-Summary -Rows $rows -DryRun $true -RouteOf $of
+    Assert-Equal (& $lines $s) (@(
+        'WARN:connector1.example.local: A REAL RUN OF THIS COMMAND REACHES 24.07, NOT 26.10. Run it without -DryRun, then again for 24.12.1.0.'
+        'WARN:connector2.example.local: A REAL RUN OF THIS COMMAND REACHES 24.12.1.0, NOT 26.10. Run it without -DryRun, then again for 26.10.'
+        'WARN:connector3.example.local: A REAL RUN OF THIS COMMAND REACHES 24.12.0.0, NOT 26.10. Run it without -DryRun, then again for 26.10.') -join "`n") '(a) a dry run: three runs, two runs, a substitute step'
+    Assert-Equal $s.Exit 0 '(a) a dry run that passed: exit 0'
+    # the same over WinRM (whose route is made once the session opens, with no step under -Parallel)
+    $s = Invoke-Summary -Rows @($rows[0]) -DryRun $true -RouteOf $of -SummaryMode 'WinRM'
+    Assert-Equal (& $lines $s) 'WARN:connector1.example.local: A REAL RUN OF THIS COMMAND REACHES 24.07, NOT 26.10. Run it without -DryRun, then again for 24.12.1.0.' '(a) a dry run over WinRM'
+    # a dry run that failed: no line
+    $s = Invoke-Summary -Rows @((& $row 'connector1.example.local' 'DryRunFailed' 'made up')) -DryRun $true -RouteOf $of
+    Assert-Equal (& $lines $s) '' 'a dry run that failed: no line'
+    # (b) a real run's line, unchanged (also with -Parallel and over WinRM)
+    $want = 'WARN:connector1.example.local: THIS RUN REACHES 24.07, NOT 26.10. Run the same command again for 24.12.1.0.'
+    foreach ($c in @(@{ M = 'SSH'; P = $false }, @{ M = 'SSH'; P = $true }, @{ M = 'WinRM'; P = $false })) {
+        $s = Invoke-Summary -Rows @((& $row 'connector1.example.local' 'Success' $script:RunAgainText)) -NextOf @{} -RouteOf $of -SummaryMode $c.M -Parallel $c.P
+        Assert-Equal (& $lines $s) $want "(b) a real run, $($c.M), -Parallel $($c.P): the line"
+    }
+    # (c) over SSH with -Parallel a real run of this command stops before YES: no advice to run the same command
+    $s = Invoke-Summary -Rows @($rows[0], $rows[1]) -DryRun $true -RouteOf $of -Parallel $true
+    Assert-Equal (& $lines $s) (@(
+        'WARN:connector1.example.local: A REAL RUN OF THIS COMMAND STOPS BEFORE YES: a step is not taken with -Parallel. Run it without -Parallel and without -DryRun to reach 24.07, then again for 24.12.1.0.'
+        'WARN:connector2.example.local: A REAL RUN OF THIS COMMAND STOPS BEFORE YES: a step is not taken with -Parallel. Run it without -Parallel and without -DryRun to reach 24.12.1.0, then again for 26.10.') -join "`n") '(c) -Parallel over SSH, a dry run'
+    Assert-True (-not ($s.Said -cmatch 'same command|REACHES|Run it without -DryRun,')) "(c) -Parallel: advice a real run of the command cannot follow: $($s.Said -join ' | ')"
+    # (d) the start line: a dry run starts a dry run; a real run's line unchanged (SSH and WinRM)
+    foreach ($m in 'SSH', 'WinRM') {
+        foreach ($dry in $true, $false) {
+            $r = Invoke-RunLoop -LoopMode $m -DryRun $dry -Only @('connector1.example.local')
+            $started = @($r.Said | Where-Object { $_ -like '* started on connector1.example.local*' })
+            Assert-Equal ($started -join ' | ') $(if ($dry) { 'Dry run started on connector1.example.local (nothing is changed)...' } else { 'Upgrade started on connector1.example.local (this takes several minutes)...' }) "(d) ${m}, dry run ${dry}: the start line"
+        }
+    }
+    # connectors started together (-Parallel): the line before their results
+    foreach ($dry in $true, $false) {
+        $r = Invoke-RunLoop -LoopMode SSH -DryRun $dry -Parallel $true
+        $together = @($r.Said | Where-Object { $_ -like '*at the same time*' })
+        Assert-Equal ($together -join ' | ') $(if ($dry) { '4 connectors are running the dry run at the same time. Their output is shown as each one is collected.' } else { '4 connectors are upgrading at the same time. Their output is shown as each one is collected.' }) "-Parallel, dry run ${dry}: the line"
+    }
+    # the domain admin prompt of a Kerberos Auth group over SSH: a dry run runs its pre-flight under that account
+    $k = @{ Name = 'TENANT1'; Services = 'DirectorySyncService,UserAuthService,KerberosAuthService'; Installer = 'Installers/connector.exe'; ConfigFile = 'Configs/es-config.json'; Pfx = 'ChildCerts/connector.example.local.pfx' }
+    foreach ($dry in $true, $false) {
+        $r = Invoke-PromptPart -PartMode 'SSH' -Groups @($k) -DryRun $dry
+        Assert-Equal (@($r.Events | Where-Object { $_ -like 'cred:*' }) -join ' | ') $(if ($dry) { 'cred:Domain admin that runs the dry run on the TENANT1 connectors:' } else { 'cred:Domain admin that runs the upgrade on the TENANT1 connectors:' }) "the domain admin prompt, dry run ${dry}"
+    }
 }
 # The helper's main run around the wrapper call, in two parts taken from its text: the head (from
 # the run's result object to the line that starts Install-AccessConnector.ps1: the Before line, its
@@ -6566,11 +6720,24 @@ Invoke-TestCase '1.7.0 (contract 7, cases 15, 29 and 12; 2.4, 4.4.3): the helper
     $r = Invoke-HelperHead -Job (New-HelperJob @{ Services = $kas; Pfx = 'connector.pfx' }) -Before (New-HelperState -V '22.09.1.25' -G 'earlier' -Services $kas) -WrapperTakes $script:AllWrapperParams
     Assert-True ($r.Lines -ccontains 'keytab copy from C:\Program Files\Workspace ONE Access') "C7: the keytab copy: $($r.Lines -join ' | ')"
 }
+Invoke-TestCase '1.7.0 (2026-12-15, dry-run words): the helper on a Kerberos Auth connector that cannot query Active Directory, with -SkipDomainCheck: a dry run says a real run would continue (the keytab would be empty), a real run keeps its line' {
+    $kas = @('DirectorySyncService', 'UserAuthService', 'KerberosAuthService')
+    $real = '[WARN] This sign-in cannot query Active Directory. -SkipDomainCheck is set, so the upgrade continues; the keytab will be empty until setupKerberos.ps1 is run here by a domain admin.'
+    $dry = '[WARN] This sign-in cannot query Active Directory. -SkipDomainCheck is set, so a real run would continue; the keytab would be empty until setupKerberos.ps1 is run here by a domain admin.'
+    foreach ($d in $true, $false) {
+        $r = Invoke-HelperHead -Job (New-HelperJob @{ SkipDomainCheck = $true; DryRun = $d; Services = $kas }) -Before (New-HelperState -Services $kas) -DomainAnswer $false -WrapperTakes $script:AllWrapperParams
+        $said = @($r.Lines | Where-Object { $_ -like '*cannot query Active Directory*' })
+        Assert-Equal ($said -join ' | ') $(if ($d) { $dry } else { $real }) "dry run ${d}: the line"
+    }
+    # and from the helper's own -SkipDomainCheck switch
+    $r = Invoke-HelperHead -Job (New-HelperJob @{ DryRun = $true; Services = $kas }) -Before (New-HelperState -Services $kas) -DomainAnswer $false -SkipSwitch $true -WrapperTakes $script:AllWrapperParams
+    Assert-Equal (@($r.Lines | Where-Object { $_ -like '*cannot query Active Directory*' }) -join ' | ') $dry 'dry run, the switch: the line'
+}
 function New-WrapperSaid { param([hashtable]$Set = @{})
     # $global:InstallAccessConnectorResult as a 1.7.0 wrapper leaves it (every field at its default;
     # InstallExit, the vendor installer's own exit code, 1.7.0 fix: $null until the installer ran)
     $o = [pscustomobject]@{ Version = '1.7.0'; ServiceAccountRejected = $false; Action = ''; Refusal = ''; RefusalText = ''; PreflightOk = $true; Generation = ''; InstalledVersion = ''; InstallerVersion = ''; PathCheck = ''
-        Uninstalled = $false; UninstallExit = $null; UninstallLog = ''; JavaNoted = @(); JavaRemoved = @(); JavaLeft = @(); RestartNeeded = $false; RestartReason = ''; RestartText = ''; Leftovers = @(); JavaHomeWarnings = @(); UpgradeRemoved = $false; RemovedVersion = ''; InstallExit = $null }
+        Uninstalled = $false; UninstallExit = $null; UninstallLog = ''; JavaNoted = @(); JavaRemoved = @(); JavaLeft = @(); RestartNeeded = $false; RestartReason = ''; RestartText = ''; Leftovers = @(); JavaHomeWarnings = @(); UpgradeRemoved = $false; RemovedVersion = ''; InstallExit = $null; PathRemoved = @() }
     foreach ($k in $Set.Keys) { $o.$k = $Set[$k] }
     $o }
 function Invoke-HelperTail { param($Job, $Wrapper, [int]$Exit = 0, [object[]]$States, $BeforeState = $null, $JavaHome = $null, [bool]$PatchStaged = $true, [bool]$CertCapable = $true, [string]$DryNote = '', [object[]]$RestoreNotes = @('the keytab copy was put back'), [bool]$WithPfx = $false)
@@ -6591,7 +6758,7 @@ function Invoke-HelperTail { param($Job, $Wrapper, [int]$Exit = 0, [object[]]$St
         # (-States[0] is the state before the run, which the head read: the tail's own reads get the next ones)
         $before = $(if ($BeforeState) { $BeforeState } else { $States[0] }); if (-not $BeforeState) { $hxIdx.N = 1 }
         $result = [ordered]@{ Status = 'Pending'; Computer = 'CONNECTOR1'; Before = $before; After = $null; InstallerExit = $Exit; PatchExit = $null; Message = ''; DryRun = [bool]$job.DryRun
-            Action = ''; Refusal = ''; Generation = [string]$before.Generation; NextStep = ''; RestartNeeded = $false; PatchDue = $false; PatchApplied = $false; JavaRemoved = @(); JavaLeft = @(); Warnings = @() }
+            Action = ''; Refusal = ''; Generation = [string]$before.Generation; NextStep = ''; RestartNeeded = $false; PatchDue = $false; PatchApplied = $false; JavaRemoved = @(); JavaLeft = @(); PathRemoved = @(); Warnings = @() }
         $splat = @{}; $ktCopy = $null; $script:RealRunNote = ''; $script:PasswordLogNote = ''; $script:PasswordLogs = @()
         $SslCertPassword = $(if ($WithPfx) { $sp = [securestring]::new(); foreach ($ch in 'made-up-pfx-1'.ToCharArray()) { $sp.AppendChar($ch) }; $sp } else { $null })
         function Protect-LogFolder { param($Dir) }
@@ -6653,7 +6820,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 14 and 33; 4.4.1, H3, H4): the helper 
     $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths }) -Wrapper (New-WrapperSaid @{ Action = 'upgrade'; UpgradeRemoved = $true; RemovedVersion = '24.12.1.0' }) -Exit 1603 -States @((New-HelperState -V '24.12.1.0'), (New-HelperState -V '' -G '' -Services @())) -RestoreNotes @()
     Assert-Equal "$($r.Result.Status)|$($r.Result.Message)" 'Failed|installer exit 1603; the upgrade removed 24.12.1.0 and failed: no connector is installed. A rerun is a fresh install from the fleet entry; nothing of the old installation is kept. Read the installer log first.' 'F14'
     # every result of the main run carries the 1.7.0 fields
-    foreach ($k in 'Action', 'Refusal', 'Generation', 'NextStep', 'RestartNeeded', 'PatchDue', 'PatchApplied', 'JavaRemoved', 'JavaLeft', 'Warnings') { Assert-True ($null -ne $r.Result.PSObject.Properties[$k]) "the result lacks $k" }
+    foreach ($k in 'Action', 'Refusal', 'Generation', 'NextStep', 'RestartNeeded', 'PatchDue', 'PatchApplied', 'JavaRemoved', 'JavaLeft', 'PathRemoved', 'Warnings') { Assert-True ($null -ne $r.Result.PSObject.Properties[$k]) "the result lacks $k" }
 }
 Invoke-TestCase '1.7.0 (contract 7, cases 21, 22, 61 and 18; 4.4.4, H2, H5): the helper after a good install: an in-between step is checked by its numbers (24.07 against 24.7.0.0; 22.09.1.0 against 22.09.1.25) and ends Success with NextStep and RUN AGAIN; a wrong version is Unhealthy; the last step uses ExpectVersionPrefix as 1.6.0; an earlier-generation upgrade is healthy by its own service names' {
     $paths = ConvertTo-WireData (Get-PathData)
@@ -6883,7 +7050,8 @@ Invoke-TestCase '1.7.0 (contract 7, cases 78 and 79; A8): the help of the three 
     $new = @{ orch = @('Get-PathRule', 'Get-UpgradePathProblems', 'Read-UpgradePaths', 'Get-UpgradeChain', 'Get-StepInstallerList', 'Get-StepChoice', 'Get-EffectiveTenant', 'Get-ConnectorRoute', 'Get-HotfixPlan', 'Get-FleetPlanRouteLines', 'Get-RouteEntryLines', 'Get-RouteNotes', 'Get-OnPremWarning', 'Get-RecommendedLines', 'Get-VerifyUpgradeLine', 'Read-ConnectorWinRM', 'Get-WinRMCredentialFor', 'New-JobJson', 'Get-RouteBTenantStops', 'Format-State', 'Get-VerifyVerdict')
         helper = @('Get-JobInstallerVersion', 'Test-RouteBApplies', 'Get-FipsRefusal', 'Complete-Refusal', 'Get-RunAgainText', 'Get-StepDryRunNote', 'Get-WrapperOutcome', 'Get-HotfixDecision', 'Test-CertCapability', 'Get-JavaHomeInfo', 'Get-JavaHomeAfterWarnings', 'Get-ConnectorState', 'Get-KeytabRepairPlan', 'Invoke-CertificateRepair')
         wrapper = @('Get-PathRule', 'Get-ConnectorProducts', 'Get-PathDataProblem', 'Get-GateDecision', 'Select-JavaEntries', 'Get-RestartSigns', 'Get-RestartDecision', 'Wait-ConnectorGone', 'Get-Leftovers', 'Get-JavaHomeInfo', 'Get-JavaHomeBeforeWarnings', 'Write-RouteBNotes', 'Read-UpgradeMarker', 'Write-UpgradeMarker',
-            'Test-InsideFolder', 'Get-RenamesBeforeText', 'Test-IsLink', 'Get-AccountText', 'Get-MarkerFolderProblems', 'Get-MarkerFolder', 'Get-WindowsBuild') }
+            'Test-InsideFolder', 'Get-RenamesBeforeText', 'Test-IsLink', 'Get-AccountText', 'Get-MarkerFolderProblems', 'Get-MarkerFolder', 'Get-WindowsBuild',
+            'Get-MachinePathPlan', 'Open-MachineEnvironmentKey', 'Test-MachinePathFolder', 'Get-MachinePathPlanHere', 'Remove-StaleMachinePath', 'Write-MachinePathDryRun') }
     foreach ($of in $new.Keys) {
         $tk = $null; $pe = $null
         $null = [System.Management.Automation.Language.Parser]::ParseInput((Get-FnText $of $new[$of]), [ref]$tk, [ref]$pe)
@@ -7249,6 +7417,21 @@ Invoke-TestCase '1.7.0 (fix OR-16): RECOMMENDED item 11 says that the new servic
     Assert-Equal "$($a.Count)|$($b.Count)|$(@(@($a + $b) | Where-Object { $_.Length -gt 78 }).Count)" '54|54|0' 'both 54 lines, none wider than 78'
     Assert-Equal (@($a | Select-Object -First $i) -join "`n") (@($b | Select-Object -First $i) -join "`n") 'the block before item 11: the same'
     Assert-Equal (@($a | Select-Object -Skip ($i + 7)) -join "`n") (@($b | Select-Object -Skip ($i + 7)) -join "`n") 'the block after item 11: the same'
+    # a dry run (2026-12-15): item 11 says that a real run does not apply the hotfix; nothing else changes
+    $c = @(Get-RecommendedLines -RouteB $true -KerberosStep $false -DryRun $true)
+    $d = @(Get-RecommendedLines -RouteB $true -KerberosStep $false -HotfixApplied $true -DryRun $true)
+    Assert-Equal (($c[$i..($i + 6)]) -join "`n") (@(
+        ' 11. After the run, in the procedure''s order: apply your recorded'
+        '     edits to the service .xml files by hand and restart those'
+        '     services (do not copy old files back), then run -Mode Verify:'
+        '     a real run does not apply the hotfix, so Verify shows its flag'
+        '     missing; check the connector is active in the console; add it'
+        '     back to every list in the order you wrote down; return it to the'
+        '     load balancer pool.') -join "`n") 'item 11 of a dry run when it is not applied'
+    $cRest = (@($c | Select-Object -First ($i + 3)) + @($c | Select-Object -Skip ($i + 4))) -join "`n"
+    $bRest = (@($b | Select-Object -First ($i + 3)) + @($b | Select-Object -Skip ($i + 4))) -join "`n"
+    Assert-Equal "$($c.Count)|$(@($c | Where-Object { $_.Length -gt 78 }).Count)|$($cRest -ceq $bRest)" '54|0|True' 'a dry run: 54 lines, none wider than 78, the rest as a real run'
+    Assert-Equal ($d -join "`n") ($a -join "`n") 'a dry run, the hotfix applied: as a real run'
     # the part before YES: route B without JavaPatchDir, with it, and to a target the hotfix is not listed for
     $rd = @{ 'connector1.example.local' = (New-RouteRead -Version '23.09.0.0.111') }
     $applied = '     services (do not copy old files back: the hotfix line is in the'; $not = '     services (do not copy old files back), then run -Mode Verify:'
@@ -7387,7 +7570,7 @@ Invoke-TestCase '1.7.0 (fix CS-2, CS-5): the wrapper''s warning text for file re
     $root = 'C:\Program Files\Workspace ONE Access'
     Assert-Equal "[$(Get-RenamesBeforeText -Signs ([pscustomobject]@{ Cbs = $true; Renames = @() }) -Folder $root)]|[$(Get-RenamesBeforeText -Signs $null -Folder $root)]" '[]|[]' 'no renames, or no signs: no text'
     Assert-Equal (Get-RenamesBeforeText -Signs ([pscustomobject]@{ Cbs = $false; Renames = @("$root\a.dll", "$root\b.jar", "$root\c\d.xml", "$root\e.txt") }) -Folder $root) "Windows already has 4 file rename(s) pending inside $root from before this run, so a restart is pending: $root\a.dll; $root\b.jar; $root\c\d.xml. The run goes on; Windows carries them out at the next restart. To be safe, restart the server before this run." 'four renames: the count, the first three'
-    Assert-Equal (Get-RenamesBeforeText -Signs ([pscustomobject]@{ Cbs = $false; Renames = @("$root\a.dll") }) -Folder $root -DryRun) "Windows already has 1 file rename(s) pending inside $root from before this run, so a restart is pending: $root\a.dll. A real run would go on; Windows carries them out at the next restart. To be safe, restart the server before this run." 'a dry run'
+    Assert-Equal (Get-RenamesBeforeText -Signs ([pscustomobject]@{ Cbs = $false; Renames = @("$root\a.dll") }) -Folder $root -DryRun) "Windows already has 1 file rename(s) pending inside $root from before this run, so a restart is pending: $root\a.dll. A real run would go on; Windows carries them out at the next restart. To be safe, restart the server before the real run." 'a dry run'
     # CS-5: the text is compared, not resolved, so a '.' or '..' segment in either path is outside
     $f = 'C:\Program Files\Access Connector'
     $want = [ordered]@{
@@ -7517,6 +7700,124 @@ Invoke-TestCase '1.7.0 (fix CS-11): the wrapper reads the Windows build from the
     $src.Reg = 'n/a'; Assert-Equal (Get-WindowsBuild) 17763 'a registry value that is no number: Win32_OperatingSystem'
     $src.Reg = $null; $src.Cim = $null; Assert-Equal (Get-WindowsBuild) ([int][Environment]::OSVersion.Version.Build) 'neither: .NET'
     Assert-True ($wrapperText.Contains('WindowsBuild = [int](Get-WindowsBuild)') -and -not $wrapperText.Contains('WindowsBuild = [int][Environment]::OSVersion.Version.Build')) 'the gate''s argument (1.7.0 before the fix: [Environment]::OSVersion alone)'
+}
+
+# ================================================================ 1.7.0: stale machine Path entries (unit cases)
+# Seen in the lab on 2026-12-15: a connector stepped in place across the generations kept the old
+# product folder's OpenJDK/bin entry in the machine Path after the installer had removed that folder
+# (and a bare /bin, of unknown origin, pointed at a missing \bin of the system drive). The owner's
+# instruction: the wrapper removes such entries after an install that ended well. Its rule
+# (Get-MachinePathPlan) with made-up folders that exist and made-up variables; what route B's
+# leftover line says of them; the helper's copy of what was removed into result.json.
+$script:LabMachinePath = '%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\;%SYSTEMROOT%\System32\OpenSSH\;/bin;C:\Program Files\PowerShell\7\;C:\Program Files\Workspace ONE Access\OpenJDK/bin;C:\Program Files\Access Connector\OpenJDK/bin'
+Invoke-TestCase '1.7.0 (2026-12-15): Get-MachinePathPlan, pure: an entry goes only when it names a connector product folder as a segment (no "." or ".." segment, a full local path written without a variable) and does not exist, or is a bare /bin or \bin with no \bin on the system drive; the rest of the value stays byte for byte' {
+    . ([scriptblock]::Create((Get-FnText wrapper @('Get-MachinePathPlan'))))
+    $names = @('Access Connector', 'Workspace ONE Access')
+    $fs = @{ Have = @('C:\Windows', 'C:\Windows\system32', 'C:\Program Files\PowerShell\7\', 'C:\Program Files\Access Connector\OpenJDK/bin') }
+    $exists = { param($p) $fs.Have -contains $p }
+    $plan = { param([string]$Text, [string]$Drive = 'C:') Get-MachinePathPlan -PathText $Text -Folders $names -SystemDrive $Drive -Exists $exists }
+    # the lab's Path: the old folder gone and C:\bin missing: only /bin and the Workspace ONE Access entry go
+    $r = & $plan $script:LabMachinePath
+    Assert-Equal (@($r.Remove) -join ' | ') '/bin | C:\Program Files\Workspace ONE Access\OpenJDK/bin' 'the lab Path: what goes'
+    Assert-Equal $r.NewText '%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\;%SYSTEMROOT%\System32\OpenSSH\;C:\Program Files\PowerShell\7\;C:\Program Files\Access Connector\OpenJDK/bin' 'the lab Path: the rest byte for byte'
+    # /bin and \bin stay when <system drive>\bin exists, and when the system drive is not known
+    $fs.Have += 'C:\bin'
+    $r = & $plan '/bin;\bin;C:\Tools'
+    Assert-True (-not @($r.Remove).Count -and $r.NewText -ceq '/bin;\bin;C:\Tools') "C:\bin there: /bin and \bin stay: $(@($r.Remove) -join ',')"
+    $fs.Have = @($fs.Have | Where-Object { $_ -ne 'C:\bin' })
+    $r = & $plan '/bin;\bin;C:\Tools'
+    Assert-Equal "$(@($r.Remove) -join ',')|$($r.NewText)" '/bin,\bin|C:\Tools' 'C:\bin missing: /bin and \bin go'
+    $r = & $plan '/bin;C:\Tools' ''
+    Assert-Equal "$(@($r.Remove).Count)|$($r.NewText)" '0|/bin;C:\Tools' 'no system drive known: /bin stays'
+    $r = & $plan 'D:\bin;C:\bin;/bin/java'
+    Assert-Equal "$(@($r.Remove).Count)|$($r.NewText)" '0|D:\bin;C:\bin;/bin/java' 'only the bare /bin or \bin: D:\bin, C:\bin and /bin/java stay'
+    # the current entry, which exists, stays; %SystemRoot% entries stay even where the made-up test says they do not exist
+    $r = & $plan 'C:\Program Files\Access Connector\OpenJDK/bin'
+    Assert-Equal "$(@($r.Remove).Count)|$($r.NewText)" '0|C:\Program Files\Access Connector\OpenJDK/bin' 'the current entry stays'
+    $fs.Have = @('C:\Program Files\Access Connector\OpenJDK/bin')
+    $r = & $plan '%SystemRoot%\system32;%SystemRoot%;%SYSTEMROOT%\System32\OpenSSH\'
+    Assert-Equal "$(@($r.Remove).Count)|$($r.NewText)" '0|%SystemRoot%\system32;%SystemRoot%;%SYSTEMROOT%\System32\OpenSSH\' '%SystemRoot% entries untouched'
+    # a segment equal to a product folder name, in any letter case; a longer name is another folder
+    $r = & $plan 'C:\Program Files\Access Connector Tools\bin;C:\Program Files\My Access Connector\bin;C:\Program Files\Workspace ONE Access 2\bin'
+    Assert-Equal (@($r.Remove).Count) 0 '"Access Connector Tools" and the like are not matched'
+    $r = & $plan 'c:\program files\workspace one access\openjdk\bin;C:\Tools'
+    Assert-Equal "$(@($r.Remove) -join ',')|$($r.NewText)" 'c:\program files\workspace one access\openjdk\bin|C:\Tools' 'any letter case'
+    # a custom install folder; a quoted entry (said as written); spaces around an entry
+    $r = & $plan 'D:\Apps\Access Connector\OpenJDK\bin;C:\Tools'
+    Assert-Equal "$(@($r.Remove) -join ',')|$($r.NewText)" 'D:\Apps\Access Connector\OpenJDK\bin|C:\Tools' 'a custom install folder, missing: removed'
+    $r = & $plan '"C:\Program Files\Workspace ONE Access\OpenJDK\bin";C:\Tools;  C:\Program Files\Workspace ONE Access\bin  '
+    Assert-Equal "$(@($r.Remove) -join ' | ')|$($r.NewText)" '"C:\Program Files\Workspace ONE Access\OpenJDK\bin" | C:\Program Files\Workspace ONE Access\bin|C:\Tools' 'a quoted entry and one with spaces around it'
+    # a "." or ".." segment: left, whatever it points at
+    $r = & $plan 'C:\Program Files\Access Connector\..\Java\bin;C:\Program Files\Workspace ONE Access\.\OpenJDK\bin'
+    Assert-Equal (@($r.Remove).Count) 0 'a "." or ".." segment stays'
+    # empty entries, duplicates, order and a trailing ';' stay
+    $r = & $plan 'C:\Tools;;C:\Program Files\Workspace ONE Access\OpenJDK/bin;C:\Tools;'
+    Assert-Equal "$(@($r.Remove) -join ',')|$($r.NewText)" 'C:\Program Files\Workspace ONE Access\OpenJDK/bin|C:\Tools;;C:\Tools;' 'empty entries, a duplicate and the trailing ";" stay'
+    $r = & $plan ';C:\Program Files\Workspace ONE Access\OpenJDK/bin'
+    Assert-Equal $r.NewText '' 'the only other entry an empty one: the empty value'
+    # an unrelated missing folder stays; nothing to remove: the text as it was
+    $r = & $plan 'C:\Tools\bin;C:\Gone\bin'
+    Assert-Equal "$(@($r.Remove).Count)|$($r.NewText)" '0|C:\Tools\bin;C:\Gone\bin' 'unrelated missing folders stay'
+    $odd = ' C:\Tools\bin ;C:\TOOLS\bin;;C:\Program Files\Access Connector\OpenJDK/bin; '
+    $r = & $plan $odd
+    Assert-True (-not @($r.Remove).Count -and $r.NewText -ceq $odd) "nothing to remove: the text as it was: [$($r.NewText)]"
+    Assert-Equal "$(@((& $plan '').Remove).Count)|$((& $plan '').NewText)" '0|' 'an empty value'
+    # an entry written with a variable always stays, whatever its folder (this process's copy of a
+    # variable such as JAVA_HOME can be older than the machine's, which the installer has just set);
+    # the test is not even asked
+    $asked = [System.Collections.Generic.List[string]]::new()
+    $r = Get-MachinePathPlan -PathText '%JAVA_HOME%\bin;%ProgramFiles%\Workspace ONE Access\OpenJDK\bin;C:\Program Files\Workspace ONE Access\%X%\bin;%NOTSET%\Access Connector\bin' -Folders $names -SystemDrive 'C:' -Exists { param($p) $asked.Add($p); $false }
+    Assert-Equal "$(@($r.Remove).Count)|$($r.NewText)|$($asked.Count)" '0|%JAVA_HOME%\bin;%ProgramFiles%\Workspace ONE Access\OpenJDK\bin;C:\Program Files\Workspace ONE Access\%X%\bin;%NOTSET%\Access Connector\bin|0' 'an entry with a variable stays, untested'
+    # not a full local path: a relative one, a share
+    $r = & $plan 'Access Connector\bin;\\fileserver.example.local\share\Access Connector\bin;\Access Connector\bin'
+    Assert-Equal (@($r.Remove).Count) 0 'a relative path, a share and a path without a drive stay'
+    # a test that throws counts as existing
+    $r = Get-MachinePathPlan -PathText '/bin;C:\Program Files\Workspace ONE Access\OpenJDK/bin' -Folders $names -SystemDrive 'C:' -Exists { param($p) throw 'made up' }
+    Assert-Equal (@($r.Remove).Count) 0 'a test that throws: nothing goes'
+    # pure: no registry, file system or environment read of its own
+    Assert-True ((Get-FnText wrapper @('Get-MachinePathPlan')) -notmatch '(?i)Test-Path|Get-Item|Registry|Set-Content|\$env:') 'Get-MachinePathPlan reads nothing itself'
+}
+Invoke-TestCase '1.7.0 (2026-12-15): route B''s leftover line for a machine Path entry inside the removed product folder says it is removed after a good install if the folder is still missing then (1.7.0 before: "left as it is"), and that one written with a variable is left as it is; the raw value is read (key opened for reading); the folder line keeps its words' {
+    . ([scriptblock]::Create((Get-FnText wrapper @('Get-Leftovers', 'Test-InsideFolder'))))
+    function Get-JavaHomeInfo { param([string[]]$Accounts) [pscustomobject]@{ Machine = ''; MachineExists = $false; Accounts = @() } }
+    $opened = [System.Collections.Generic.List[string]]::new()
+    function Open-MachineEnvironmentKey { param([bool]$Writable)
+        $opened.Add("open $Writable")
+        $k = [pscustomobject]@{ Raw = 'C:\Windows;C:\Program Files\Workspace ONE Access\OpenJDK/bin;/bin;%WS1HOME%\bin' }
+        $k | Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($n, $d, $o) if ("$o" -eq 'DoNotExpandEnvironmentNames') { $this.Raw } else { 'expanded (made up)' } }
+        $k | Add-Member -MemberType ScriptMethod -Name Close -Value { $opened.Add('close') }
+        return $k }
+    $env:WS1HOME = 'C:\Program Files\Workspace ONE Access'
+    $there = @{ Folder = $false }
+    function Test-Path { param($LiteralPath) ([string]$LiteralPath -eq 'C:\Program Files\Workspace ONE Access') -and $there.Folder }
+    try {
+        $left = @(Get-Leftovers -Folder 'C:\Program Files\Workspace ONE Access')
+        Assert-Equal (@($left | ForEach-Object { $_.Text }) -join ' | ') 'Left after the uninstall: the machine Path entry C:\Program Files\Workspace ONE Access\OpenJDK/bin points at a folder that does not exist (removed after a good install if that folder is still missing then). | Left after the uninstall: the machine Path entry %WS1HOME%\bin points at a folder that does not exist (left as it is: it is written with a variable).' 'the Path entry lines'
+        Assert-Equal ($opened -join ',') 'open False,close' 'the key opened for reading only, and closed'
+    } finally { Remove-Item Env:WS1HOME -ErrorAction SilentlyContinue }
+    $there.Folder = $true
+    $left = @(Get-Leftovers -Folder 'C:\Program Files\Workspace ONE Access')
+    Assert-Equal (@($left | ForEach-Object { $_.Text })[0]) 'Left after the uninstall: the folder C:\Program Files\Workspace ONE Access (left as it is).' 'the folder line, unchanged'
+}
+Invoke-TestCase '1.7.0 (2026-12-15): the helper copies the machine Path entries the wrapper removed (PathRemoved) into its result, and so into result.json; none from a wrapper before that, and none on a dry run' {
+    $paths = ConvertTo-WireData (Get-PathData)
+    $last = @{ UpgradePaths = $paths; ExpectVersionPrefix = '26.10'; ApplyJavaPatch = $true }
+    $gone = @('/bin', 'C:\Program Files\Workspace ONE Access\OpenJDK/bin')
+    $r = Invoke-HelperTail -Job (New-HelperJob $last) -Wrapper (New-WrapperSaid @{ Action = 'upgrade'; InstallExit = 0; PathRemoved = $gone }) -Exit 0 -States @((New-HelperState -V '24.12.1.0'), (New-HelperState -V '26.10.0.0'))
+    Assert-Equal "$($r.Exit)|$($r.Result.Status)|$(@($r.Result.PathRemoved) -join ' | ')|$($r.Result.Message)" '0|Success|/bin | C:\Program Files\Workspace ONE Access\OpenJDK/bin|' 'a good install: PathRemoved, the message unchanged'
+    Assert-Equal "$(@($r.Result.Warnings).Count)" '0' 'not a warning'
+    # one entry: still a list in the JSON
+    $r = Invoke-HelperTail -Job (New-HelperJob $last) -Wrapper (New-WrapperSaid @{ Action = 'upgrade'; InstallExit = 0; PathRemoved = @('/bin') }) -Exit 0 -States @((New-HelperState -V '24.12.1.0'), (New-HelperState -V '26.10.0.0'))
+    Assert-True ($r.Result.PathRemoved -is [array] -and @($r.Result.PathRemoved).Count -eq 1 -and $r.Result.PathRemoved[0] -eq '/bin') "one entry: a list: $($r.Result.PathRemoved | ConvertTo-Json -Compress)"
+    # a wrapper before 1.7.0's Path step leaves no PathRemoved: an empty list
+    $w = New-WrapperSaid @{ Action = 'upgrade'; InstallExit = 0 }; $w.PSObject.Properties.Remove('PathRemoved')
+    $r = Invoke-HelperTail -Job (New-HelperJob $last) -Wrapper $w -Exit 0 -States @((New-HelperState -V '24.12.1.0'), (New-HelperState -V '26.10.0.0'))
+    Assert-True ($r.Result.Status -eq 'Success' -and $null -ne $r.Result.PSObject.Properties['PathRemoved'] -and @($r.Result.PathRemoved).Count -eq 0) 'a wrapper without PathRemoved: an empty list'
+    # a dry run: the wrapper removed nothing
+    $r = Invoke-HelperTail -Job (New-HelperJob ($last + @{ DryRun = $true })) -Wrapper (New-WrapperSaid @{ Action = 'upgrade' }) -Exit 0 -States @((New-HelperState -V '24.12.1.0'))
+    Assert-True ($r.Result.Status -eq 'DryRunPassed' -and $null -ne $r.Result.PSObject.Properties['PathRemoved'] -and @($r.Result.PathRemoved).Count -eq 0) "a dry run: an empty list: $($r.Result.Status)"
+    # the helper's own text: the field set at the start of the run and copied from the wrapper's object
+    Assert-True ($helperText.Contains('JavaLeft=@(); PathRemoved=@(); Warnings=@() }') -and $helperText.Contains('$result.PathRemoved = @(@($wrapperSaid.PathRemoved) | Where-Object { $_ } | ForEach-Object { [string]$_ })')) 'the helper sets PathRemoved in every result of its main run'
 }
 
 # ================================================================ the real script (not on Windows)
@@ -8541,8 +8842,8 @@ Invoke-TestCase 'existing modes still need a fleet file' {
 # The wrapper run as the fleet helper runs it (a driver calls it in its own process), on a server
 # made up for each case: a copy of the wrapper in which the functions that read the server or start
 # what this Mac cannot (Get-UninstallEntries, Get-ServiceEntries, Get-RestartSigns, Get-JavaHomeInfo,
-# Get-ConnectorRoot, Test-Pfx, Test-EksHealth, Invoke-KeytabSetup, Test-CommandLineAuditing) answer
-# from the case's fixture, and stand-ins the driver defines for the commands the wrapper runs:
+# Get-ConnectorRoot, Test-Pfx, Test-EksHealth, Invoke-KeytabSetup, Test-CommandLineAuditing,
+# Get-WindowsBuild, Open-MachineEnvironmentKey, Test-MachinePathFolder) answer from the case's fixture, and stand-ins the driver defines for the commands the wrapper runs:
 # Start-Process (msiexec /x <code>: the uninstall, which removes that entry; the installer, which
 # leaves the fixture's AfterInstall), Get-Service, Stop-Service, Start-Service, Restart-Service
 # (each call noted), Get-CimInstance (the last start of the server), Start-Sleep and Get-Date (a
@@ -8564,7 +8865,11 @@ $wfRepl = [ordered]@{
     'Test-CommandLineAuditing' = 'function Test-CommandLineAuditing { $false }'
     # (the Windows build the gate reads, which this Mac does not have: the fixture's WindowsBuild;
     # 1.7.0 fix: the wrapper reads it in a function of its own, Get-WindowsBuild)
-    'Get-WindowsBuild' = 'function Get-WindowsBuild { [int](Get-WfBuild) }' }
+    'Get-WindowsBuild' = 'function Get-WindowsBuild { [int](Get-WfBuild) }'
+    # (the machine environment key and whether a folder of the Path exists: the fixture's
+    # MachinePath and Folders)
+    'Open-MachineEnvironmentKey' = 'function Open-MachineEnvironmentKey { param([bool]$Writable) Get-WfEnvKey $Writable }'
+    'Test-MachinePathFolder' = 'function Test-MachinePathFolder { param([string]$Path) Test-WfFolder $Path }' }
 $wfText = $wrapperText
 # (the loop's variable is not $fd, which names the layout's FleetDeploy folder)
 $wfDone = @($wast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wfRepl.Contains($n.Name) }, $true) | Sort-Object { $_.Extent.StartOffset } -Descending)
@@ -8596,6 +8901,30 @@ function global:Get-WfSigns { param([string]$Folder) $global:WfCalls.Add("signs 
 function global:Get-WfJavaHome { param([string[]]$Accounts) $j = $global:WfFx.JavaHome; [pscustomobject]@{ Machine = [string]$j.Machine; MachineExists = [bool]$j.MachineExists; Accounts = @(@($j.Accounts) | Where-Object { $_ } | ForEach-Object { [pscustomobject]$_ }) } }
 function global:Get-WfConnRoot { param([string]$Generation) $global:WfFx.ConnRoot }
 function global:Get-WfBuild { if ($global:WfFx.ContainsKey('WindowsBuild')) { [int]$global:WfFx.WindowsBuild } else { 20348 } }
+# The machine environment key as a model: MachinePath of the fixture (the raw value; none: no Path
+# value), of the kind PathKind (ExpandString when not given); PathWriteFails, a SetValue that throws
+# as a denied write does; PathReadBack, a value read back after a write other than the one written.
+# Each open (read or write), write (name and kind) and close is noted. Folders: the folders that exist.
+$global:WfState.Path = $(if ($fx.ContainsKey('MachinePath')) { $fx.MachinePath } else { $null })
+$global:WfState.PathWritten = $false
+$env:SystemDrive = 'C:'
+function global:Get-WfEnvKey { param([bool]$Writable)
+    $global:WfCalls.Add('path open ' + $(if ($Writable) { 'write' } else { 'read' }))
+    $k = [pscustomobject]@{ Writable = $Writable }
+    $k | Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($Name, $Default, $Options)
+        if ([string]$Options -ne 'DoNotExpandEnvironmentNames') { throw 'read without DoNotExpandEnvironmentNames (made up)' }
+        if ($Name -ne 'Path') { return $Default }
+        if ($global:WfState.PathWritten -and $global:WfFx.ContainsKey('PathReadBack')) { return $global:WfFx.PathReadBack }
+        $global:WfState.Path }
+    $k | Add-Member -MemberType ScriptMethod -Name GetValueKind -Value { param($Name) $(if ($global:WfFx.PathKind) { [Microsoft.Win32.RegistryValueKind]$global:WfFx.PathKind } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }) }
+    $k | Add-Member -MemberType ScriptMethod -Name SetValue -Value { param($Name, $Value, $Kind)
+        if (-not $this.Writable) { throw 'the key is open for reading only (made up)' }
+        $global:WfCalls.Add("path write $Name $Kind")
+        if ($global:WfFx.PathWriteFails) { throw 'Access is denied (made up)' }
+        $global:WfState.Path = [string]$Value; $global:WfState.PathWritten = $true }
+    $k | Add-Member -MemberType ScriptMethod -Name Close -Value { $global:WfCalls.Add('path close') }
+    $k }
+function global:Test-WfFolder { param([string]$Path) @($global:WfFx.Folders) -contains $Path }
 function global:Get-WfEks { $k = $global:WfFx.Eks; if ($null -eq $k) { return [pscustomobject]@{ Reachable = $false; Healthy = $false; Body = ''; ServedThumbprint = ''; CertMatch = $null; Message = 'not reachable (a stand-in)' } }; [pscustomobject]@{ Reachable = $true; Healthy = [bool]$k.Healthy; Body = $(if ($k.Healthy) { 'true' } else { 'false' }); ServedThumbprint = 'AB12CD'; CertMatch = $k.CertMatch; Message = '' } }
 function global:Start-Process { param($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru, [switch]$NoNewWindow)
     $st = $global:WfState; $a = [string]$ArgumentList
@@ -8656,7 +8985,7 @@ $a['ConfigFilePassword'] = $pw
 if ($a.ContainsKey('SslCertPath')) { $a['SslCertPassword'] = $pw }
 & $Copy @a
 $code = $LASTEXITCODE
-ConvertTo-Json -InputObject ([ordered]@{ Exit = $code; Result = $global:InstallAccessConnectorResult; Calls = @($global:WfCalls); Entries = @($global:WfState.Entries) }) -Depth 6 | Set-Content -LiteralPath $Out -Encoding utf8
+ConvertTo-Json -InputObject ([ordered]@{ Exit = $code; Result = $global:InstallAccessConnectorResult; Calls = @($global:WfCalls); Entries = @($global:WfState.Entries); MachinePath = $global:WfState.Path }) -Depth 6 | Set-Content -LiteralPath $Out -Encoding utf8
 exit 0
 '@)
 $script:WfGuid = '{11111111-2222-3333-4444-555555555555}'; $script:WfJava = '{CCCCCCCC-2222-3333-4444-555555555555}'
@@ -8697,7 +9026,7 @@ function Invoke-WrapperFlow { param([hashtable]$Fixture, [hashtable]$Params = @{
         $auditFile = Join-Path $d 'Logs/Install-AccessConnector-audit.log'
         $mf = Join-Path $d 'ProgramData/AccessConnectorUpgradeState/last-change.json'
         $logs = @{}; foreach ($lf in @(Get-ChildItem -LiteralPath (Join-Path $d 'Logs') -File)) { $logs[$lf.Name] = Get-Content -Raw -LiteralPath $lf.FullName }
-        [pscustomobject]@{ Exit = $(if ($res) { [int]$res.Exit } else { -999 }); Result = $res.Result; Calls = @($res.Calls); Entries = @($res.Entries); Text = ($o -join "`n"); RunLog = $runLog
+        [pscustomobject]@{ Exit = $(if ($res) { [int]$res.Exit } else { -999 }); Result = $res.Result; Calls = @($res.Calls); Entries = @($res.Entries); MachinePath = $res.MachinePath; Text = ($o -join "`n"); RunLog = $runLog
             Audit = $(if (Test-Path -LiteralPath $auditFile) { @(Get-Content -LiteralPath $auditFile)[-1] } else { '' }); Marker = $(if (Test-Path -LiteralPath $mf) { Get-Content -Raw -LiteralPath $mf | ConvertFrom-Json } else { $null }); Logs = $logs }
     } finally {
         # a link the case made is taken away first, so that nothing is removed through it
@@ -8718,6 +9047,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 10, 11, 55, 58, 59; C1, C4, C5): a ref
     $r = Invoke-WrapperFlow -Fixture (New-WfFixture -Version '22.09.1.25') -Paths -Params @{ DryRun = $true }
     Assert-Equal "$($r.Exit)|$($r.Result.Refusal)|$($r.Result.PreflightOk)" '1|nopath|True' 'case 11: dry run: exit 1, PreflightOk'
     Assert-True ((Test-WfLine $r 'Running pre-flight checks...') -and (Test-WfLine $r "DRY RUN note: A real run would STOP here: $text")) "case 11: the pre-flight ran, the note: $($r.RunLog)"
+    Assert-True (Test-WfLine $r "DRY RUN complete - pre-flight passed, but a real run would STOP here: $text Installer NOT executed; services not touched.") "case 11: the DRY RUN complete line, the note in lower case in mid-sentence: $($r.RunLog)"
     Assert-Equal (@($r.Calls | Where-Object { $_ -match '^(stop|start|msiexec|installer) ' }) -join ',') '' 'case 11: nothing touched'
     # the 1.6.0 control: without the path data the connector is upgraded in place (its services stopped first, by its own names: C7)
     $r = Invoke-WrapperFlow -Fixture (New-WfFixture -Version '22.09.1.25')
@@ -9051,7 +9381,7 @@ Invoke-TestCase '1.7.0 (fix CS-2): file renames Windows already has pending insi
     Assert-True (@($r.Calls) -contains 'installer Access-Connector-Installer-26.10.0.0.exe') 'installed'
     Assert-Equal (@($r.Calls | Where-Object { $_ -like 'signs *' }).Count) 2 'the signs read twice, before and after the uninstall, as before'
     $r = Invoke-WrapperFlow -Fixture (New-WfFixture -More @{ SignsBefore = @{ Cbs = $false; Renames = @($ren[1]) } }) -Paths -Params @{ ForceUninstallAndReinstall = $true; DryRun = $true }
-    $line = "Windows already has 1 file rename(s) pending inside $root from before this run, so a restart is pending: $($ren[1]). A real run would go on; Windows carries them out at the next restart. To be safe, restart the server before this run."
+    $line = "Windows already has 1 file rename(s) pending inside $root from before this run, so a restart is pending: $($ren[1]). A real run would go on; Windows carries them out at the next restart. To be safe, restart the server before the real run."
     Assert-Equal "$($r.Exit)|$($r.Result.Action)" '0|uninstallreinstall' 'the dry run'
     Assert-True ($r.RunLog -match ('\[WARN \] ' + [regex]::Escape($line))) "the dry run's WARN line: $($r.RunLog)"
     Assert-Equal (@($r.Calls | Where-Object { $_ -like 'signs *' }) -join ',') "signs $root" 'the dry run reads the signs once'
@@ -9105,6 +9435,126 @@ Invoke-TestCase '1.7.0 (fix CS-5): -RemoveJava leaves a Java program whose locat
     Assert-Equal "$($r.Exit)|$(@($r.Result.JavaRemoved).Count)" '0|0' 'nothing of Java removed (1.7.0 before the fix: uninstalled)'
     Assert-True (-not (@($r.Calls) -contains "msiexec /x $($script:WfJava) /norestart")) "the Java program not uninstalled: $($r.Calls -join ', ')"
     Assert-True ($r.RunLog.Contains('Java 8 Update 361') -and $r.RunLog -match 'outside') "it is named as outside the connector's folder: $($r.RunLog)"
+}
+
+# ---------------------------------------------------------------- 1.7.0: the machine Path on the wrapper's run (2026-12-15)
+# The made-up server's machine Path is the lab's (Get-WfEnvKey, MachinePath of the fixture); the
+# folders that exist are the fixture's Folders. The case of 2026-12-15: a step from the earlier
+# generation to the current one, after which the old folder's OpenJDK/bin entry points nowhere.
+function New-WfPathFixture { param([string[]]$Folders = @('C:\Program Files\Access Connector\OpenJDK/bin', 'C:\Program Files\PowerShell\7\'), [hashtable]$More = @{})
+    # 24.07 of the earlier generation stepped to 24.12.1.0 of the current one (across the generations)
+    $f = New-WfFixture -Version '24.07.0.0' -More @{ MachinePath = $script:LabMachinePath; Folders = $Folders
+        AfterInstall = @{ Entries = @(@{ Name = 'Access Connector'; Version = '24.12.1.0'; Publisher = 'Omnissa, LLC'; Location = 'C:\Program Files\'; Key = '{99999999-2222-3333-4444-555555555555}' }); Services = @((New-WfService 'AccessDirectorySyncService' 'C:\Program Files\Access Connector' -State 'Stopped'), (New-WfService 'AccessUserAuthService' 'C:\Program Files\Access Connector' -State 'Stopped')) } }
+    foreach ($k in $More.Keys) { $f[$k] = $More[$k] }
+    $f }
+$script:LabPathAfter = '%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\;%SYSTEMROOT%\System32\OpenSSH\;C:\Program Files\PowerShell\7\;C:\Program Files\Access Connector\OpenJDK/bin'
+Invoke-TestCase '1.7.0 (2026-12-15): after an install that ended well, the wrapper removes the machine Path entries whose folder does not exist: the value before saved in the log folder first, the raw value written back with the same kind and read back, one OK line per entry and one INFO line naming the file, PathRemoved in its object and pathRemoved in the audit line' {
+    $r = Invoke-WrapperFlow -Fixture (New-WfPathFixture) -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
+    Assert-Equal "$($r.Exit)|$($r.Result.Action)" '0|upgrade' "the upgrade across the generations: $($r.RunLog)"
+    Assert-Equal $r.MachinePath $script:LabPathAfter 'the machine Path after: only the two entries gone, the rest byte for byte'
+    Assert-Equal (@($r.Result.PathRemoved) -join ' | ') '/bin | C:\Program Files\Workspace ONE Access\OpenJDK/bin' 'PathRemoved'
+    Assert-Equal (@($r.Calls | Where-Object { $_ -like 'path *' }) -join ',') 'path open write,path write Path ExpandString,path close' 'opened for writing once, written once with the kind it had (REG_EXPAND_SZ), closed'
+    $saved = @($r.Logs.Keys | Where-Object { $_ -match '^MachinePath_\d{8}_\d{6}\.txt$' })
+    Assert-Equal $saved.Count 1 "the value before saved in the log folder: $(@($r.Logs.Keys) -join ', ')"
+    Assert-True ($r.Logs[$saved[0]] -ceq $script:LabMachinePath) "the file holds the value before, as it was: [$($r.Logs[$saved[0]])]"
+    Assert-True ((Test-WfLine $r '[OK   ] Removed from the machine Path (its folder does not exist): /bin') -and (Test-WfLine $r '[OK   ] Removed from the machine Path (its folder does not exist): C:\Program Files\Workspace ONE Access\OpenJDK/bin')) "one OK line per entry: $($r.RunLog)"
+    Assert-True ($r.RunLog -match ('\[INFO \] The machine Path as it was before is saved in \S.*' + [regex]::Escape($saved[0]) + '\.')) 'the INFO line names the file'
+    Assert-True ($r.RunLog.IndexOf('Installer succeeded (exit 0).') -lt $r.RunLog.IndexOf('Removed from the machine Path') -and $r.RunLog.IndexOf('Removed from the machine Path') -lt $r.RunLog.IndexOf('Ensuring connector services are started...')) 'after the installer, before the services are started'
+    Assert-True ($r.Audit -match ' pathRemoved=2 ' -and $r.Audit -match ' outcome=SUCCESS ') "the audit line: $($r.Audit)"
+    # a value of the kind REG_SZ stays REG_SZ
+    $r = Invoke-WrapperFlow -Fixture (New-WfPathFixture -More @{ PathKind = 'String' }) -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
+    Assert-True ($r.Exit -eq 0 -and @($r.Calls) -contains 'path write Path String' -and $r.MachinePath -ceq $script:LabPathAfter) "REG_SZ written as REG_SZ: $($r.Calls -join ', ')"
+    # nothing to remove: nothing written, no file, nothing said
+    $r = Invoke-WrapperFlow -Fixture (New-WfPathFixture -Folders @('C:\Program Files\Access Connector\OpenJDK/bin', 'C:\bin') -More @{ MachinePath = 'C:\Tools;/bin;C:\Program Files\Access Connector\OpenJDK/bin' }) -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
+    Assert-Equal "$($r.Exit)|$(@($r.Calls | Where-Object { $_ -like 'path *' }) -join ',')|$($r.MachinePath)" '0|path open write,path close|C:\Tools;/bin;C:\Program Files\Access Connector\OpenJDK/bin' 'nothing to remove: read, nothing written'
+    Assert-True (-not @($r.Logs.Keys | Where-Object { $_ -like 'MachinePath_*' }).Count -and $r.RunLog -notmatch 'machine Path' -and @($r.Result.PathRemoved).Count -eq 0 -and $r.Audit -notmatch 'pathRemoved') "nothing to remove: no file, no line, nothing recorded: $($r.RunLog)"
+    # no Path value at all: nothing
+    $f = New-WfPathFixture; $f.Remove('MachinePath')
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
+    Assert-True ($r.Exit -eq 0 -and -not ($r.Calls -match '^path write') -and $r.RunLog -notmatch 'machine Path') 'no Path value: nothing written or said'
+}
+Invoke-TestCase '1.7.0 (2026-12-15): the machine Path is cleaned after a good install on every route (an in-between step, an upgrade within a generation, -ForceReinstall, route B after its fresh install, a fresh install; exit 3010 too), never after a failed install, a refusal, a skip or route B''s stop for a restart' {
+    $routes = @(
+        @{ What = 'an in-between step'; F = (New-WfFixture -Version '22.09.1.25' -More @{ AfterInstall = @{ Entries = @(@{ Name = 'Workspace ONE Access Connector'; Version = '24.7.0.0'; Publisher = 'VMware, Inc.'; Location = 'C:\Program Files\'; Key = $script:WfGuid }); Services = @((New-WfService 'DirectorySyncService' -State 'Stopped'), (New-WfService 'UserAuthService' -State 'Stopped')) } }); I = 'Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe'; P = @{ TargetVersion = '26.10' }; A = 'step' },
+        @{ What = 'an upgrade within the current generation'; F = (New-WfFixture -Version '24.12.1.0' -Product 'Access Connector'); I = 'Access-Connector-Installer-26.10.0.0.exe'; P = @{}; A = 'upgrade' },
+        @{ What = '-ForceReinstall'; F = (New-WfFixture -Version '26.10.0.0' -Product 'Access Connector'); I = 'Access-Connector-Installer-26.10.0.0.exe'; P = @{ ForceReinstall = $true }; A = 'forcereinstall' },
+        @{ What = 'route B'; F = (New-WfFixture); I = 'Access-Connector-Installer-26.10.0.0.exe'; P = @{ ForceUninstallAndReinstall = $true }; A = 'uninstallreinstall' },
+        @{ What = 'a fresh install'; F = (New-WfFixture -Product '' -Services @()); I = 'Access-Connector-Installer-26.10.0.0.exe'; P = @{}; A = 'fresh' },
+        @{ What = 'exit 3010'; F = (New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -More @{ InstallExit = 3010 }); I = 'Access-Connector-Installer-26.10.0.0.exe'; P = @{}; A = 'upgrade' })
+    foreach ($c in $routes) {
+        $c.F['MachinePath'] = $script:LabMachinePath; $c.F['Folders'] = @('C:\Program Files\Access Connector\OpenJDK/bin')
+        $r = Invoke-WrapperFlow -Fixture $c.F -Paths -Installer $c.I -Params $c.P
+        Assert-Equal "$($r.Exit)|$($r.Result.Action)" "$(if ($c.What -eq 'exit 3010') { 3010 } else { 0 })|$($c.A)" "$($c.What): the run: $($r.RunLog)"
+        Assert-True ($r.MachinePath -ceq $script:LabPathAfter -and (@($r.Result.PathRemoved) -join ' | ') -eq '/bin | C:\Program Files\Workspace ONE Access\OpenJDK/bin') "$($c.What): cleaned: $($r.MachinePath)"
+        Assert-True ($r.RunLog.IndexOf('Starting installer...') -lt $r.RunLog.IndexOf('Removed from the machine Path')) "$($c.What): after the installer"
+    }
+    # never: a failed install, a refusal, a skip, route B stopped for a restart
+    $never = @(
+        @{ What = 'a failed install'; F = (New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -More @{ InstallExit = 1603 }); P = @{}; Exit = 1603 },
+        @{ What = 'a refusal'; F = (New-WfFixture -Version '22.09.1.25'); P = @{}; Exit = 1 },
+        @{ What = 'a skip'; F = (New-WfFixture -Version '26.10.0.0' -Product 'Access Connector'); P = @{}; Exit = 0 },
+        @{ What = 'route B stopped for a restart'; F = (New-WfFixture -More @{ UninstallExit = @{ $script:WfGuid = 3010 } }); P = @{ ForceUninstallAndReinstall = $true }; Exit = 1 })
+    foreach ($c in $never) {
+        $c.F['MachinePath'] = $script:LabMachinePath; $c.F['Folders'] = @()
+        $r = Invoke-WrapperFlow -Fixture $c.F -Paths -Params $c.P
+        Assert-Equal $r.Exit $c.Exit "$($c.What): the exit code: $($r.RunLog)"
+        Assert-True (-not ($r.Calls -match '^path ') -and $r.MachinePath -ceq $script:LabMachinePath -and @($r.Result.PathRemoved).Count -eq 0 -and -not @($r.Logs.Keys | Where-Object { $_ -like 'MachinePath_*' }).Count) "$($c.What): the Path not opened, not changed: $($r.Calls -join ', ')"
+    }
+}
+Invoke-TestCase '1.7.0 (2026-12-15): a dry run changes nothing (the key opened for reading only): it names what a real run removes that is stale already, and, where the change removes the old product folder (across the generations, route B), the entries inside it, removed if that folder is gone after the install; not where a real run stops' {
+    # before the install the old folder is still there
+    $have = @('C:\Program Files\Workspace ONE Access\OpenJDK/bin', 'C:\Program Files\Access Connector\OpenJDK/bin')
+    $r = Invoke-WrapperFlow -Fixture (New-WfPathFixture -Folders $have) -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe' -Params @{ DryRun = $true }
+    Assert-Equal "$($r.Exit)|$(@($r.Calls | Where-Object { $_ -like 'path *' }) -join ',')|$($r.MachinePath)" "0|path open read,path close|$($script:LabMachinePath)" 'a dry run: read only, nothing written'
+    Assert-True (Test-WfLine $r '[INFO ] A real run removes from the machine Path (folder does not exist): /bin') "the stale entry: $($r.RunLog)"
+    Assert-True ($r.RunLog -notmatch 'unless the install puts its folder back') "the stale entries are outside the folder the install writes to: $($r.RunLog)"
+    Assert-True (Test-WfLine $r '[INFO ] A real run also removes the machine Path entries inside C:\Program Files\Workspace ONE Access after the install if that folder is gone by then: C:\Program Files\Workspace ONE Access\OpenJDK/bin.') "the entries inside the old folder: $($r.RunLog)"
+    Assert-True (-not @($r.Logs.Keys | Where-Object { $_ -like 'MachinePath_*' }).Count -and @($r.Result.PathRemoved).Count -eq 0 -and $r.RunLog -notmatch 'Removed from the machine Path' -and $r.Audit -notmatch 'pathRemoved') 'a dry run: no file, nothing removed or recorded'
+    # route B: the old folder named too
+    $f = New-WfFixture -More @{ MachinePath = $script:LabMachinePath; Folders = $have }
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ ForceUninstallAndReinstall = $true; DryRun = $true }
+    Assert-True ($r.Exit -eq 0 -and (Test-WfLine $r 'A real run also removes the machine Path entries inside C:\Program Files\Workspace ONE Access after the install if that folder is gone by then: C:\Program Files\Workspace ONE Access\OpenJDK/bin.') -and -not ($r.Calls -match '^path (open write|write)')) "route B, dry run: $($r.RunLog)"
+    # route B into the same generation's folder: no line for the folder, which the install fills again
+    $f = New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -More @{ MachinePath = $script:LabMachinePath; Folders = $have }
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ ForceUninstallAndReinstall = $true; DryRun = $true }
+    Assert-True ($r.Exit -eq 0 -and (Test-WfLine $r 'A real run removes from the machine Path (folder does not exist): /bin') -and $r.RunLog -notmatch 'A real run also removes') "route B within one generation, dry run: $($r.RunLog)"
+    # a stale entry inside the folder the install writes to: removed only if the install does not put its folder back
+    $f = New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -More @{ MachinePath = 'C:\Tools;C:\Program Files\Access Connector\OpenJDK/bin'; Folders = @() }
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ ForceUninstallAndReinstall = $true; DryRun = $true }
+    Assert-True ($r.Exit -eq 0 -and (Test-WfLine $r 'A real run removes from the machine Path, after the install, unless the install puts its folder back: C:\Program Files\Access Connector\OpenJDK/bin') -and $r.RunLog -notmatch 'removes from the machine Path \(folder does not exist\): C:') "inside the folder the install writes to: $($r.RunLog)"
+    # without the path data (an upgrade in place; route B needs it) the folder the install writes to is not known: every connector entry said so, no old-folder line
+    $f = New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -More @{ MachinePath = $script:LabMachinePath; Folders = @('C:\Program Files\Access Connector\OpenJDK/bin') }
+    $r = Invoke-WrapperFlow -Fixture $f -Params @{ DryRun = $true }
+    Assert-True ($r.Exit -eq 0 -and (Test-WfLine $r 'A real run removes from the machine Path, after the install, unless the install puts its folder back: C:\Program Files\Workspace ONE Access\OpenJDK/bin') -and (Test-WfLine $r 'A real run removes from the machine Path (folder does not exist): /bin') -and $r.RunLog -notmatch 'A real run also removes') "no path data, dry run: $($r.RunLog)"
+    # within one generation: no line for the folder, which stays
+    $f = New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -More @{ MachinePath = $script:LabMachinePath; Folders = $have }
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ DryRun = $true }
+    Assert-True ($r.Exit -eq 0 -and (Test-WfLine $r 'A real run removes from the machine Path (folder does not exist): /bin') -and $r.RunLog -notmatch 'A real run also removes') "within one generation, dry run: $($r.RunLog)"
+    # nothing stale and no folder removed: no line
+    $f = New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -More @{ MachinePath = 'C:\Tools;C:\Program Files\Access Connector\OpenJDK/bin'; Folders = $have }
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ DryRun = $true }
+    Assert-True ($r.Exit -eq 0 -and $r.RunLog -notmatch 'machine Path') 'nothing to say: no line'
+    # a connector a real run refuses or skips: no line, the key not opened
+    $f = New-WfFixture -Version '22.09.1.25' -More @{ MachinePath = $script:LabMachinePath; Folders = @() }
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ DryRun = $true }
+    Assert-True ($r.Exit -eq 1 -and -not ($r.Calls -match '^path ') -and $r.RunLog -notmatch 'machine Path') "a refusal, dry run: nothing of the Path: $($r.RunLog)"
+    $f = New-WfFixture -Version '26.10.0.0' -Product 'Access Connector' -More @{ MachinePath = $script:LabMachinePath; Folders = @() }
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ DryRun = $true }
+    Assert-True ($r.Exit -eq 0 -and -not ($r.Calls -match '^path ') -and $r.RunLog -notmatch 'machine Path') "a skip, dry run: nothing of the Path: $($r.RunLog)"
+}
+Invoke-TestCase '1.7.0 (2026-12-15): a machine Path that cannot be changed is one WARN line, the entries left as they are and the exit code unchanged; a value read back that differs is written back; PathRemoved stays empty' {
+    $r0 = Invoke-WrapperFlow -Fixture (New-WfPathFixture) -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
+    $r = Invoke-WrapperFlow -Fixture (New-WfPathFixture -More @{ PathWriteFails = $true }) -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
+    Assert-Equal "$($r.Exit)|$($r.Result.InstallExit)" "$($r0.Exit)|0" 'a write that fails: the exit code of the same run without the failure'
+    Assert-True (Test-WfLine $r '[WARN ] Could not change the machine Path: Access is denied (made up). The entries are left as they are.') "the WARN line: $($r.RunLog)"
+    Assert-Equal ([regex]::Matches($r.RunLog, 'Could not change the machine Path').Count) 1 'one WARN line'
+    Assert-True ($r.MachinePath -ceq $script:LabMachinePath -and @($r.Result.PathRemoved).Count -eq 0 -and $r.RunLog -notmatch 'Removed from the machine Path' -and $r.Audit -notmatch 'pathRemoved' -and @($r.Calls) -contains 'path close') "nothing changed or recorded, the key closed: $($r.Calls -join ', ')"
+    Assert-True ($r.Audit -match ' outcome=SUCCESS ' -and $r.RunLog -notmatch '\[ERROR') "not an error: $($r.Audit)"
+    # the value read back is not the one written: the value before is written back
+    $r = Invoke-WrapperFlow -Fixture (New-WfPathFixture -More @{ PathReadBack = 'C:\Tools' }) -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
+    Assert-True ($r.Exit -eq 0 -and (Test-WfLine $r '[WARN ] Could not change the machine Path: the value read back is not the one written. The entries are left as they are.')) "read back differs: the WARN line: $($r.RunLog)"
+    Assert-Equal (@($r.Calls | Where-Object { $_ -like 'path *' }) -join ',') 'path open write,path write Path ExpandString,path write Path ExpandString,path close' 'read back differs: written, then the value before written back'
+    Assert-True ($r.MachinePath -ceq $script:LabMachinePath -and @($r.Result.PathRemoved).Count -eq 0) 'read back differs: the value before again, nothing recorded'
 }
 
 # ---------------------------------------------------------------- 1.7.0: the real script with the path data
@@ -9175,8 +9625,8 @@ Invoke-TestCase '1.7.0 (contract 7, cases 16, 17, 63 and 73): an SSH dry run wit
         $r = Invoke-Tool @('-Fleet', 'v170', '-DryRun', '-AuditLog', $audit) -NoInput
         Assert-True ($r.Code -eq 1 -and $r.Text -match 'no terminal to type it in') "the run reaches the passwords: $($r.Text)"
         $order = @('SSH sign-in checked on 2 connector(s).', 'Reading what is installed on 2 connector(s), read-only...', 'Read 2 of 2 connector(s).', 'ROUTE (DRY RUN)', 'TENANT1 connector1.example.local has : 22.09.1.25 (Workspace ONE Access Connector)',
-            'route : THIS RUN REACHES 24.07, NOT 26.10.', 'TENANT1 connector2.example.local has : 24.12.1.0 (Access Connector)', 'route : UPGRADE IN PLACE to 26.10.', 'Note: A connector stepped to 24.07 stays on 24.07 until the next run.',
-            'On-premises Access: this run installs 26.10.', 'RECOMMENDED - not done by this tool (Access console and server)', 'no terminal to type it in')
+            'route : A REAL RUN REACHES 24.07, NOT 26.10.', 'TENANT1 connector2.example.local has : 24.12.1.0 (Access Connector)', 'route : UPGRADE IN PLACE to 26.10.', 'Note: After a real run, a connector stepped to 24.07 stays on 24.07 until the next run.',
+            'On-premises Access: a real run installs 26.10.', 'RECOMMENDED - not done by this tool (Access console and server)', 'no terminal to type it in')
         # (the screen text with its wrapping and padding folded to single spaces)
         $flat = $r.Text -replace '\s+', ' '
         $at = -1
@@ -9328,14 +9778,15 @@ function Invoke-ToolInProcess { param([hashtable]$ToolArgs, [string]$Cwd = $fd)
         $t = @($o | Where-Object { $_ -notmatch '^(EXIT_CODE|PROMPTS):' }) -join "`n"
         [pscustomobject]@{ Code = $code; Text = ($t -replace '\s*\n\s*', ' '); Prompts = $prompts }
     } finally { $ps.Dispose(); $rs.Dispose() } }
-function Set-CannedRun { param([string]$HostName, [string]$From, [string]$Status = 'Success', [string]$Message = '', [string]$Action = 'upgrade', [string]$Stopped = '')
-    # what the helper's run on that connector answers (its RESULT_JSON), made up
+function Set-CannedRun { param([string]$HostName, [string]$From, [string]$Status = 'Success', [string]$Message = '', [string]$Action = 'upgrade', [string]$Stopped = '', [bool]$DryRun = $false)
+    # what the helper's run on that connector answers (its RESULT_JSON), made up; -DryRun: a dry run's (nothing installed)
     $svc = { param([string]$G) @(foreach ($k in 'DirectorySyncService', 'UserAuthService') { [ordered]@{ Key = $k; Name = $(if ($G -eq 'earlier') { $k } else { 'Access' + $k }); Status = $(if ($k -eq $Stopped -and $G -eq 'current') { 'Stopped' } else { 'Running' }); Generation = $G; StartName = 'NT AUTHORITY\LocalService' } }) }
     $gFrom = $(if ($From -like '2[23].*' -or $From -like '24.7*' -or $From -like '24.07*') { 'earlier' } else { 'current' })
     $before = [ordered]@{ Computer = 'CONNECTOR'; InstalledVersion = $From; InstallRoot = $(if ($gFrom -eq 'earlier') { 'C:\Program Files\Workspace ONE Access' } else { 'C:\Program Files\Access Connector' }); Generation = $gFrom; ProductName = $(if ($gFrom -eq 'earlier') { 'Workspace ONE Access Connector' } else { 'Access Connector' }); Services = (& $svc $gFrom); Xml = @(); JavaCount = 2; JavaWithFlag = 0; KeytabBytes = -1; Cert = $null; FreeGB = 40; RebootPending = $false; WhoAmI = 'example\administrator' }
     $after = [ordered]@{} + $before; $after.InstalledVersion = '26.10.0.0'; $after.Generation = 'current'; $after.ProductName = 'Access Connector'; $after.InstallRoot = 'C:\Program Files\Access Connector'; $after.Services = (& $svc 'current')
+    if ($DryRun) { $after = $before }
     $w = 'the path data lists a hotfix for 26.10.0.0; this run will not apply it: the fleet file names no JavaPatchDir'
-    $res = [ordered]@{ Status = $Status; Computer = 'CONNECTOR'; Before = $before; After = $after; InstallerExit = 0; PatchExit = $null; Message = $(if ($Message) { $Message } else { $w }); DryRun = $false; Action = $Action; Refusal = ''; Generation = 'current'; NextStep = ''; RestartNeeded = $false; PatchDue = $true; PatchApplied = $false; JavaRemoved = @(); JavaLeft = @(); Warnings = @($w) }
+    $res = [ordered]@{ Status = $Status; Computer = 'CONNECTOR'; Before = $before; After = $after; InstallerExit = 0; PatchExit = $null; Message = $(if ($Message) { $Message } else { $w }); DryRun = $DryRun; Action = $Action; Refusal = ''; Generation = 'current'; NextStep = ''; RestartNeeded = $false; PatchDue = $true; PatchApplied = $false; JavaRemoved = @(); JavaLeft = @(); Warnings = @($w) }
     [IO.File]::WriteAllText((Join-Path $results "$HostName.run.json"), (ConvertTo-Json -InputObject $res -Depth 6 -Compress)) }
 Invoke-TestCase '1.7.0 (fix round): a real SSH run of the real script with upgrade-paths.psd1 goes through the read before YES, ROUTE, YES (-Yes), the password prompt, the start loop, the health gate and SUMMARY: each connector staged with its job.json and run once; a connector that does not succeed stops the run; a route B run carries the switch in job.json; a connector whose group installer''s version cannot be read is never contacted (fix OR-1); the password nowhere' {
     $audit = Join-Path $base 'audit-v170-real.log'
@@ -9413,6 +9864,45 @@ Invoke-TestCase '1.7.0 (fix round): a real SSH run of the real script with upgra
     }
 }
 
+Invoke-TestCase '1.7.0 (2026-12-15, dry-run words): an SSH dry run of the real script with a step, through the start loop and SUMMARY: ROUTE, the notes and the on-premises warning in the words of a dry run, "Dry run started on", and after SUMMARY the real run of the same command named as the next run; with -Parallel a real run of the command stops before YES, and the line after SUMMARY says so with no advice to run the same command; no text of a real run' {
+    try {
+        Set-V170Fleet -Steps "@('Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe')"; Set-FakeSsh @{ FAKE_DISCOVER_DIR = $script:V170Discover }; Use-PathsFile
+        Set-CannedRead 'connector1.example.local'; Set-CannedRead 'connector2.example.local' -Version '24.12.1.0' -Generation 'current'
+        Set-CannedRun 'connector1.example.local' -From '22.09.1.25' -Status 'DryRunPassed' -Message $script:StepNoteText -Action 'step' -DryRun $true
+        Set-CannedRun 'connector2.example.local' -From '24.12.1.0' -Status 'DryRunPassed' -Message 'pre-flight passed (made up)' -DryRun $true
+        foreach ($h in 'connector1.example.local', 'connector2.example.local') { Remove-Item -LiteralPath (Join-Path $remote $h) -Recurse -Force -ErrorAction SilentlyContinue }
+        Clear-Calls
+        $r = Invoke-ToolInProcess @{ Fleet = 'v170'; DryRun = $true }
+        $flat = $r.Text -replace '\s+', ' '
+        Assert-Equal $r.Code 0 "a dry run that passed: the exit code: $flat"
+        $order = @('ROUTE (DRY RUN)', 'route : A REAL RUN REACHES 24.07, NOT 26.10.', 'A. Step by step (a real run of this command): installs 24.07 in place. Check the connector, then run it again for 24.12.1.0, and again for 26.10.',
+            'Note: After a real run, a connector stepped to 24.07 stays on 24.07 until the next run.', 'On-premises Access: a real run installs 26.10.',
+            'TENANT1 / connector1.example.local', 'Dry run started on connector1.example.local (nothing is changed)...', "connector1.example.local: note - $($script:StepNoteText)",
+            'TENANT1 / connector2.example.local', 'Dry run started on connector2.example.local (nothing is changed)...',
+            ' SUMMARY ', 'connector1.example.local: A REAL RUN OF THIS COMMAND REACHES 24.07, NOT 26.10. Run it without -DryRun, then again for 24.12.1.0.')
+        $at = -1
+        foreach ($o in $order) { $i = $flat.IndexOf($o, $at + 1); Assert-True ($i -gt $at) "'$o' is not in its place: $flat"; $at = $i }
+        foreach ($no in 'THIS RUN', '(this run)', 'Upgrade started on', 'same command again', 'upgrading at the same time') { Assert-True (-not $flat.Contains($no)) "a dry run says '$no': $flat" }
+        $job = Get-Content -Raw -LiteralPath (Join-Path $remote 'connector1.example.local/ProgramData/AccessConnectorUpdate/job.json') | ConvertFrom-Json
+        Assert-Equal "$($job.DryRun)|$($job.StepVersion)|$($job.NextStep)" 'True|24.07|24.12.1.0' 'the job.json of the dry run'
+        # -Parallel: a real run of this command stops before YES (a step is not taken with it); the dry run says so and goes on
+        Clear-Calls
+        $r = Invoke-ToolInProcess @{ Fleet = 'v170'; DryRun = $true; Parallel = $true }
+        $flat = $r.Text -replace '\s+', ' '
+        Assert-Equal $r.Code 0 "-Parallel: the exit code: $flat"
+        $order = @('ROUTE (DRY RUN)', '[note] A real run would stop here: A step toward 26.10 is not taken with -Parallel: connector1.example.local.', '2 connectors are running the dry run at the same time.',
+            ' SUMMARY ', 'connector1.example.local: A REAL RUN OF THIS COMMAND STOPS BEFORE YES: a step is not taken with -Parallel. Run it without -Parallel and without -DryRun to reach 24.07, then again for 24.12.1.0.')
+        $at = -1
+        foreach ($o in $order) { $i = $flat.IndexOf($o, $at + 1); Assert-True ($i -gt $at) "-Parallel: '$o' is not in its place: $flat"; $at = $i }
+        foreach ($no in 'Run it without -DryRun,', 'A REAL RUN OF THIS COMMAND REACHES', 'A REAL RUN REACHES', '(a real run of this command)', 'After a real run, a connector', 'same command again', 'Upgrade started on', 'upgrading at the same time') { Assert-True (-not $flat.Contains($no)) "-Parallel: a dry run says '$no': $flat" }
+        # its ROUTE entry and step note say what a real run without -Parallel does (2026-12-15)
+        foreach ($yes in 'route : A REAL RUN OF THIS COMMAND STOPS BEFORE YES: a step is not taken with -Parallel. Without -Parallel a real run reaches 24.07, NOT 26.10.', 'A. Step by step (a real run without -Parallel): installs 24.07 in place.', 'Note: After a real run without -Parallel, a connector stepped to 24.07 stays on 24.07 until the next run.') { Assert-True ($flat.Contains($yes)) "-Parallel: a dry run does not say '$yes': $flat" }
+    } finally {
+        Use-PathsFile -None; Set-FakeSsh @{}
+        Set-CannedRead 'connector1.example.local'; Set-CannedRead 'connector2.example.local' -Version '24.12.1.0' -Generation 'current'
+        foreach ($h in 'connector1.example.local', 'connector2.example.local') { Remove-Item -LiteralPath (Join-Path $results "$h.run.json") -ErrorAction SilentlyContinue }
+    }
+}
 try { Remove-Item -LiteralPath $base -Recurse -Force } catch { "note: could not remove $base" }
 if ($script:Fails) { 'TESTS FAILED'; exit 1 }
 'ALL TESTS PASSED'

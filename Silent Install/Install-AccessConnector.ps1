@@ -563,6 +563,7 @@ function Show-Help {
     Write-UiText 'The version gate compares the installed connector with the installer (VERSION HANDLING). The connector services are stopped before the installer runs and started after it. -DryRun runs the pre-flight checks and prints the command (passwords masked), then stops; it runs them also for a connector a real run would skip or refuse, and says so in a "DRY RUN note" line.'
     Write-UiText 'After a successful install with the Kerberos Auth service, the keytab, the vendor''s krb5-setup.log and the certificate the service presents (by thumbprint, against the PFX) are checked. A missing or empty keytab is made with the unmodified vendor setupKerberos.ps1 under Windows PowerShell 5.1, which needs domain rights. After an upgrade, a certificate that is not the PFX''s is a warning: the installer does not carry a PFX through an upgrade (put it back with the fleet tool''s -Mode RepairCertificate). -SkipKeytab skips this step.'
     Write-UiText 'Every path is made absolute before the installer runs: its custom actions run as SYSTEM from C:\Windows\Installer, where a relative path would point elsewhere.'
+    Write-UiText 'After an install that ended well (exit 0, 3010 or 1641), the machine Path loses the entries whose folder does not exist: one inside a connector product folder (Access Connector, Workspace ONE Access) and written without a variable, which an installer that moves the connector leaves behind, and a bare /bin or \bin when the system drive has no \bin folder. Nothing else in the Path changes (an entry with a %VARIABLE% always stays); the value before is saved first (LOGGING). -DryRun names the entries a real run removes.'
     Write-UiSection 'PARAMETERS'
     Write-UiGroup 'Required (asked for when left out on a console)'
     Write-UiParam '-InstallerPath <path>' 'Full path or UNC path of the Access Connector installer (.exe). The version installed is this file''s: to install another version, point at another installer.'
@@ -663,11 +664,11 @@ function Show-Help {
     Write-UiParam '3010, 1641' 'Success; a reboot is required (3010) or was started (1641).'
     Write-UiParam 'Any other' 'The installer''s or msiexec''s own exit code: the install, or the uninstall of -ForceReinstall or -ForceUninstallAndReinstall, failed.'
     Write-UiText 'Every run (not -Help) also leaves the object $InstallAccessConnectorResult in the global scope, for a script that runs this one in the same PowerShell session, as the fleet helper does: its ServiceAccountRejected is true when the domain refused the service account''s live sign-in (-ValidateServiceAccount). It is set from the domain''s answer, not from a message, so a password masked in the messages cannot hide it.'
-    Write-UiText 'The object also holds what the version gate decided and read: Action, Refusal and RefusalText (a refusal touches nothing), PreflightOk, Generation, InstalledVersion, InstallerVersion and PathCheck; what -ForceUninstallAndReinstall did: Uninstalled, UninstallExit, UninstallLog, JavaNoted, JavaRemoved, JavaLeft, RestartNeeded, RestartReason, RestartText and Leftovers; InstallExit, the vendor installer''s own exit code once it has run (this script exits 1 when a check after a good install fails); the JAVA_HOME warnings (JavaHomeWarnings); and UpgradeRemoved and RemovedVersion when a failed upgrade left no connector installed. It holds no secret.'
+    Write-UiText 'The object also holds what the version gate decided and read: Action, Refusal and RefusalText (a refusal touches nothing), PreflightOk, Generation, InstalledVersion, InstallerVersion and PathCheck; what -ForceUninstallAndReinstall did: Uninstalled, UninstallExit, UninstallLog, JavaNoted, JavaRemoved, JavaLeft, RestartNeeded, RestartReason, RestartText and Leftovers; InstallExit, the vendor installer''s own exit code once it has run (this script exits 1 when a check after a good install fails); the JAVA_HOME warnings (JavaHomeWarnings); UpgradeRemoved and RemovedVersion when a failed upgrade left no connector installed; and PathRemoved, the machine Path entries removed after the install. It holds no secret.'
     Write-UiSection 'LOGGING'
-    Write-UiText 'In -LogPath, for each run: AccessConnector_Audit_<stamp>.log, this run''s own log (the settings, every check and step, the result; a dry run''s "DRY RUN note:" line, which the fleet helper reads); AccessConnector_MSI_<stamp>.log, the vendor installer''s verbose log; AccessConnector_Uninstall_<stamp>.log with -ForceReinstall or -ForceUninstallAndReinstall; AccessConnector_UninstallJava_<stamp>_<n>.log for each Java program -RemoveJava uninstalls; run-keytab_<stamp>.ps1 and keytab-console_<stamp>.log when the keytab is made.'
+    Write-UiText 'In -LogPath, for each run: AccessConnector_Audit_<stamp>.log, this run''s own log (the settings, every check and step, the result; a dry run''s "DRY RUN note:" line, which the fleet helper reads); AccessConnector_MSI_<stamp>.log, the vendor installer''s verbose log; AccessConnector_Uninstall_<stamp>.log with -ForceReinstall or -ForceUninstallAndReinstall; AccessConnector_UninstallJava_<stamp>_<n>.log for each Java program -RemoveJava uninstalls; run-keytab_<stamp>.ps1 and keytab-console_<stamp>.log when the keytab is made; MachinePath_<stamp>.txt, the machine Path as it was, when entries are removed from it.'
     Write-UiText 'State file: %ProgramData%\AccessConnectorUpgradeState\last-change.json, in a folder only Administrators and SYSTEM can use. A folder there that another account owns or has an entry in is not used, and a state file in a folder not locked so is ignored (a WARN line each). It records each stage of -ForceUninstallAndReinstall, and an upgrade that failed and left no connector; while it exists, a later install updates it. A later run reads it to say what the last run left, and to refuse an install until the server has restarted when the uninstall asked for a restart. It holds no secret, account name or host name.'
-    Write-UiText 'Audit log (-AuditLog; default Install-AccessConnector-audit.log in -LogPath): one key=value line per run on every exit path, appended, never truncated; its header line is written once. It holds the time, user, host, script, version, outcome (SUCCESS or FAILED), stage, mode, action, installed and installer versions, services, the service account''s name, exit code, this run''s own log, duration and, for a failure, the first error. When they apply it also holds the connector''s generation, the target of a step, the refusal code, the uninstall''s exit code, how many Java programs were removed and restartNeeded.'
+    Write-UiText 'Audit log (-AuditLog; default Install-AccessConnector-audit.log in -LogPath): one key=value line per run on every exit path, appended, never truncated; its header line is written once. It holds the time, user, host, script, version, outcome (SUCCESS or FAILED), stage, mode, action, installed and installer versions, services, the service account''s name, exit code, this run''s own log, duration and, for a failure, the first error. When they apply it also holds the connector''s generation, the target of a step, the refusal code, the uninstall''s exit code, how many Java programs were removed, restartNeeded and how many machine Path entries were removed (pathRemoved).'
     Write-UiText 'Error log (-ErrorLog; default Install-AccessConnector-errors.log in -LogPath): made at the first error only; each error with its time and stage, and for an unhandled error the line and stack trace.'
     Write-UiText 'Every message, on screen and in every log, is masked: a password is replaced with asterisks, also where the white space inside it was changed (two spaces made one, a tab, a line break). A password shorter than 4 characters, or of only white space, is masked only in the vendor installer''s logs below, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space. The vendor installer itself records the passwords it was given, base64-encoded, in its MSI and uninstall logs; after a real run this script replaces them there with asterisks and says how many.'
     Write-UiSection 'VERSION HANDLING'
@@ -873,6 +874,9 @@ function Write-AuditEntry { param([string]$Outcome, [int]$Exit, [string]$Detail)
         if ($rr -and $null -ne $rr.UninstallExit) { $f['uninstallExit'] = $rr.UninstallExit }
         $jr = @($rr.JavaRemoved | Where-Object { $_ }).Count
         if ($rr -and $jr) { $f['javaRemoved'] = $jr }
+        # how many machine Path entries were removed after the install (the entries: this run's own log)
+        $pr = @($rr.PathRemoved | Where-Object { $_ }).Count
+        if ($rr -and $pr) { $f['pathRemoved'] = $pr }
         if ($rr -and $rr.RestartNeeded) { $f['restartNeeded'] = 'True' }
         if ($script:ServicesText) { $f['services'] = $script:ServicesText }
         if ($script:AccountText) { $f['serviceAccount'] = $script:AccountText }
@@ -1509,8 +1513,8 @@ function Get-RestartSigns { param([string]$Folder)
 function Get-RenamesBeforeText { param($Signs, [string]$Folder, [switch]$DryRun)
     $ren = @(@($Signs.Renames) | Where-Object { $_ })
     if (-not $ren.Count) { return '' }
-    $goes = 'The run goes on'; if ($DryRun) { $goes = 'A real run would go on' }
-    return ("Windows already has $($ren.Count) file rename(s) pending inside $Folder from before this run, so a restart is pending: " + (@($ren | Select-Object -First 3) -join '; ') + ". $goes; Windows carries them out at the next restart. To be safe, restart the server before this run.")
+    $goes = 'The run goes on'; $restartBefore = 'this run'; if ($DryRun) { $goes = 'A real run would go on'; $restartBefore = 'the real run' }
+    return ("Windows already has $($ren.Count) file rename(s) pending inside $Folder from before this run, so a restart is pending: " + (@($ren | Select-Object -First 3) -join '; ') + ". $goes; Windows carries them out at the next restart. To be safe, restart the server before $restartBefore.")
 }
 
 # The restart rule after the uninstall of route B (4.7 step 7), pure, first match: the connector's
@@ -1563,9 +1567,11 @@ function Wait-ConnectorGone { param([string]$Generation, [int]$Seconds = 60)
     }
 }
 
-# What the uninstall of route B left (4.7 step 8), reported and never deleted: the product folder,
-# its OpenJDK folder (Screen $false: said once already), a machine JAVA_HOME without bin\java.exe,
-# and machine Path entries inside the product folder that no longer exist. Each: Text, Screen.
+# What the uninstall of route B left (4.7 step 8), reported: the product folder, its OpenJDK folder
+# (Screen $false: said once already) and a machine JAVA_HOME without bin\java.exe, which are never
+# deleted; and machine Path entries inside the product folder that no longer exist, which an
+# install that ends well removes if their folder is still missing then (Remove-StaleMachinePath),
+# except an entry written with a variable, which stays (Get-MachinePathPlan). Each: Text, Screen.
 function Get-Leftovers { param([string]$Folder)
     $out = @()
     if ($Folder -and (Test-Path -LiteralPath $Folder)) {
@@ -1575,13 +1581,156 @@ function Get-Leftovers { param([string]$Folder)
     }
     $info = Get-JavaHomeInfo -Accounts @()
     if ($info.Machine -and -not $info.MachineExists) { $out += [pscustomobject]@{ Text = "Left after the uninstall: the machine JAVA_HOME $($info.Machine) points at a folder without bin\java.exe; the new installer sets it again."; Screen = $true } }
-    $path = ''
-    try { $path = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name Path -ErrorAction Stop).Path } catch { }
+    # the raw value (variables not expanded), as Remove-StaleMachinePath reads it
+    $path = ''; $key = $null
+    try {
+        $key = Open-MachineEnvironmentKey -Writable $false
+        if ($key) { $path = [string]$key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+    } catch { $path = '' } finally { if ($key) { try { $key.Close() } catch { } } }
     foreach ($p in ($path -split ';')) {
         $e = $p.Trim().Trim('"')
-        if ($e -and (Test-InsideFolder $e $Folder) -and -not (Test-Path -LiteralPath $e)) { $out += [pscustomobject]@{ Text = "Left after the uninstall: the machine Path entry $e points at a folder that does not exist (left as it is)."; Screen = $true } }
+        if (-not $e) { continue }
+        $x = $e; $var = $e.Contains('%')
+        if ($var) { $x = [Environment]::ExpandEnvironmentVariables($e) }
+        if ((Test-InsideFolder $x $Folder) -and -not (Test-Path -LiteralPath $x)) {
+            $how = $(if ($var) { 'left as it is: it is written with a variable' } else { 'removed after a good install if that folder is still missing then' })
+            $out += [pscustomobject]@{ Text = "Left after the uninstall: the machine Path entry $e points at a folder that does not exist ($how)."; Screen = $true }
+        }
     }
     return $out
+}
+
+# The machine Path entries to remove after an install that ended well (owner's instruction of
+# 2026-12-15: a connector installer that moves the connector leaves the old folder's OpenJDK/bin
+# there), pure: from the raw value (REG_EXPAND_SZ, its variables not expanded), the product folder
+# names of the generation table (-Folders), the system drive (-SystemDrive, 'C:') and a test whether
+# a path exists (-Exists, a scriptblock). An entry goes only when (a) trimmed of spaces and
+# surrounding double quotes, it is a full local path (X:\...) written without a variable (an entry
+# with a '%' always stays: this process's copy of a variable such as JAVA_HOME can be older than the
+# machine's, which the installer has just set), a segment equal to a product folder name in any
+# letter case ('Access Connector Tools' is not 'Access Connector') and no '.' or '..' segment, and it
+# does not exist; or (b) it is '/bin' or '\bin' and <system drive>\bin does not exist. Everything else
+# stays as written: empty entries, duplicates, order, case and spacing. Returns Remove (each entry
+# removed, trimmed of spaces) and NewText (the value with only those elements dropped from its ';'
+# list, joined with ';' again; a trailing ';' stays). A test that throws counts as existing.
+function Get-MachinePathPlan {
+    param([string]$PathText, [string[]]$Folders, [string]$SystemDrive, [scriptblock]$Exists)
+    $names = @($Folders | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim() })
+    $keep = @(); $gone = @()
+    foreach ($part in ([string]$PathText).Split(';')) {
+        $drop = $false
+        $e = $part.Trim().Trim('"')
+        if ($e -eq '/bin' -or $e -eq '\bin') {
+            if ($SystemDrive -match '^[A-Za-z]:\\?$') {
+                $there = $true
+                try { $there = [bool](& $Exists ($SystemDrive.TrimEnd('\') + '\bin')) } catch { $there = $true }
+                $drop = -not $there
+            }
+        } elseif ($e -and -not $e.Contains('%')) {
+            $x = $e
+            if ($x -match '^[A-Za-z]:[\\/]') {
+                $segs = @($x -split '[\\/]')
+                $named = @($segs | Where-Object { $names -contains $_ }).Count
+                $dots = @($segs | Where-Object { $_ -eq '.' -or $_ -eq '..' }).Count
+                if ($named -and -not $dots) {
+                    $there = $true
+                    try { $there = [bool](& $Exists $x) } catch { $there = $true }
+                    $drop = -not $there
+                }
+            }
+        }
+        if ($drop) { $gone += $part.Trim() } else { $keep += $part }
+    }
+    return [pscustomobject]@{ Remove = @($gone); NewText = (@($keep) -join ';') }
+}
+
+# The machine environment key (HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment),
+# opened for reading, or for writing with -Writable $true; $null when it is not there. The caller
+# closes it.
+function Open-MachineEnvironmentKey { param([bool]$Writable)
+    return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $Writable) }
+
+# Whether a path of the machine Path exists (Get-MachinePathPlan's -Exists).
+function Test-MachinePathFolder { param([string]$Path)
+    return [bool](Test-Path -LiteralPath $Path) }
+
+# The test Get-MachinePathPlan is given on this server: the generation table's folder names, the
+# system drive, Test-MachinePathFolder.
+function Get-MachinePathPlanHere { param([string]$PathText)
+    return (Get-MachinePathPlan -PathText $PathText -Folders @($ConnectorGenerations | ForEach-Object { [string]$_.Folder }) -SystemDrive ([string]$env:SystemDrive) -Exists { param($p) Test-MachinePathFolder $p }) }
+
+# After an install that ended well (exit 0, 3010 or 1641; never on a dry run, a failed install or a
+# run that stopped before the install): removes the machine Path entries Get-MachinePathPlan names.
+# The raw value is read (variables not expanded) and written back with the same kind (REG_EXPAND_SZ
+# stays REG_EXPAND_SZ; [Environment]::SetEnvironmentVariable would not keep it), after the value
+# before is saved in -SaveFile; then read back and compared. Nothing to remove: nothing written,
+# nothing said. Running programs keep their copy until they restart; no change is broadcast (the
+# entries pointed nowhere). An error is one WARN line and the run's exit code stays; when the value
+# read back is not the one written, the value before is written back. Returns the entries removed.
+function Remove-StaleMachinePath { param([string]$SaveFile)
+    $key = $null; $old = $null; $kind = $null; $written = $false
+    try {
+        $key = Open-MachineEnvironmentKey -Writable $true
+        if (-not $key) { throw 'its registry key could not be opened' }
+        $old = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $old) { return @() }
+        $kind = $key.GetValueKind('Path')
+        if ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString -and $kind -ne [Microsoft.Win32.RegistryValueKind]::String) { throw "the value is of the kind $kind, not a string" }
+        $plan = Get-MachinePathPlanHere -PathText ([string]$old)
+        $gone = @($plan.Remove)
+        if (-not $gone.Count) { return @() }
+        Set-Content -LiteralPath $SaveFile -Value ([string]$old) -Encoding UTF8 -NoNewline -ErrorAction Stop
+        $key.SetValue('Path', [string]$plan.NewText, $kind)
+        $written = $true
+        $back = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ([string]$back -cne [string]$plan.NewText) { throw 'the value read back is not the one written' }
+        foreach ($e in $gone) { Write-Audit -Level OK -Message "Removed from the machine Path (its folder does not exist): $e" }
+        Write-Audit -Level INFO -Message "The machine Path as it was before is saved in $SaveFile."
+        return $gone
+    } catch {
+        # a .NET method's own message, not PowerShell's 'Exception calling "SetValue" ...' around it
+        $ex = $_.Exception
+        if ($ex -is [System.Management.Automation.MethodInvocationException] -and $ex.InnerException) { $ex = $ex.InnerException }
+        $why = ((Protect-Text ([string]$ex.Message)) -replace '\s+', ' ').Trim().TrimEnd('.')
+        if ($written) {
+            $undone = $false
+            try { $key.SetValue('Path', [string]$old, $kind); $undone = $true } catch { }
+            if (-not $undone) {
+                Write-Audit -Level WARN -Message "Could not change the machine Path: $why, and the value before could not be written back. It is saved in $SaveFile; put it back by hand."
+                return @()
+            }
+        }
+        Write-Audit -Level WARN -Message "Could not change the machine Path: $why. The entries are left as they are."
+        return @()
+    } finally { if ($key) { try { $key.Close() } catch { } } }
+}
+
+# -DryRun (nothing is changed; the key is opened for reading only): the machine Path entries a real
+# run removes after the install, as the value reads now. -NewFolder is the product folder the install
+# writes to ('' when not known): an entry inside it, or any connector entry when it is not known, is
+# removed only if the install has not put its folder back, and is said so. With -OldFolder (the
+# change takes that product folder away: route B, or an upgrade or step, into another generation's
+# folder) the entries inside it, which a real run removes too if that folder is gone after the install.
+function Write-MachinePathDryRun { param([string]$OldFolder, [string]$NewFolder)
+    $key = $null; $raw = $null
+    try {
+        $key = Open-MachineEnvironmentKey -Writable $false
+        if ($key) { $raw = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+    } catch { $raw = $null } finally { if ($key) { try { $key.Close() } catch { } } }
+    if ($null -eq $raw) { return }
+    $plan = Get-MachinePathPlanHere -PathText ([string]$raw)
+    foreach ($e in @($plan.Remove)) {
+        $bare = ($e -eq '/bin' -or $e -eq '\bin')
+        if (-not $bare -and (-not $NewFolder -or (Test-InsideFolder $e.Trim('"') $NewFolder))) { Write-Audit -Level INFO -Message "A real run removes from the machine Path, after the install, unless the install puts its folder back: $e" }
+        else { Write-Audit -Level INFO -Message "A real run removes from the machine Path (folder does not exist): $e" }
+    }
+    if (-not $OldFolder) { return }
+    $inside = @()
+    foreach ($part in ([string]$raw).Split(';')) {
+        $e = $part.Trim().Trim('"')
+        if ($e -and -not $e.Contains('%') -and @($plan.Remove) -notcontains $part.Trim() -and (Test-InsideFolder $e $OldFolder)) { $inside += $part.Trim() }
+    }
+    if ($inside.Count) { Write-Audit -Level INFO -Message ("A real run also removes the machine Path entries inside $OldFolder after the install if that folder is gone by then: " + ($inside -join '; ') + '.') }
 }
 
 # JAVA_HOME, read only (4.9): the machine value, and for each account a connector service runs as
@@ -2111,7 +2260,7 @@ $global:InstallAccessConnectorResult = [pscustomobject]@{ Version = $script:Vers
 $global:InstallAccessConnectorResult | Add-Member -NotePropertyMembers ([ordered]@{ Action = ''; Refusal = ''; RefusalText = ''; PreflightOk = $null
     Generation = ''; InstalledVersion = ''; InstallerVersion = ''; PathCheck = ''; Uninstalled = $false; UninstallExit = $null; UninstallLog = ''
     JavaNoted = @(); JavaRemoved = @(); JavaLeft = @(); RestartNeeded = $false; RestartReason = ''; RestartText = ''; Leftovers = @()
-    JavaHomeWarnings = @(); UpgradeRemoved = $false; RemovedVersion = ''; InstallExit = $null })
+    JavaHomeWarnings = @(); UpgradeRemoved = $false; RemovedVersion = ''; InstallExit = $null; PathRemoved = @() })
 $script:RunResult = $global:InstallAccessConnectorResult
 
 # --- logs: -LogPath, then the audit and error logs ---------------------------
@@ -2562,9 +2711,31 @@ try {
             if ($renamesBefore) { Write-Audit -Level WARN -Message $renamesBefore }
         }
         elseif ($isUpgrade) { Write-JavaHomeBefore -Products $products -Route 'A' -Crossing $crossing }
+        # the machine Path entries a real run removes after the install (read only here); not where a
+        # real run skips or stops, which installs nothing
+        if (-not $blocked -and -not $refused -and -not $skip) {
+            # the folder the install writes to: <-InstallDir or C:\Program Files>\<the folder of the
+            # generation of the installer's entry in the path data>; '' without that entry
+            $pathNewFolder = ''
+            if ($null -ne $pathData -and $gateArgs.InstallerVersionText) {
+                foreach ($pe in @($pathData.Paths)) {
+                    if (Test-VersionCovers ([string]$pe.Version) $gateArgs.InstallerVersionText) {
+                        $prow = @($ConnectorGenerations | Where-Object { $_.Product -eq [string]$pe.Product })
+                        if ($prow.Count) { $pathBase = 'C:\Program Files'; if ($InstallDir) { $pathBase = $InstallDir }; $pathNewFolder = $pathBase.TrimEnd('\') + '\' + $prow[0].Folder }
+                        break
+                    }
+                }
+            }
+            # the installed product folder, where route B or a step takes the connector out of it
+            # into another folder (not known without the installer's entry: no line)
+            $pathOldFolder = ''
+            if ($installedInfo -and $products.Root -and ($uninstallReinstall -or $crossing) -and $pathNewFolder -and -not (Test-InsideFolder $products.Root $pathNewFolder)) { $pathOldFolder = $products.Root }
+            Write-MachinePathDryRun -OldFolder $pathOldFolder -NewFolder $pathNewFolder
+        }
         if ($preflightOk) { $script:Stage = 'dryrun' }
         if ($preflightOk -and ($blocked -or $refused)) {
-            Write-Audit -Level ERROR -Message "DRY RUN complete - pre-flight passed, but $realRunNote Installer NOT executed; services not touched."
+            # the note in mid-sentence: its first letter in lower case ('but a real run would STOP here: ...')
+            Write-Audit -Level ERROR -Message "DRY RUN complete - pre-flight passed, but $($realRunNote.Substring(0, 1).ToLowerInvariant() + $realRunNote.Substring(1)) Installer NOT executed; services not touched."
             Write-Audit -Level WARN -Message "DRY RUN note: $realRunNote"
             $exitCode = 1
         } elseif ($preflightOk) {
@@ -2662,7 +2833,8 @@ try {
                     Write-Audit -Level ERROR -Message $restart.Text
                     $script:Stage = 'restart'; $exitCode = 1; $proceedInstall = $false
                 } else {
-                    # what the uninstall left: reported, never deleted
+                    # what the uninstall left: reported; machine Path entries that still point nowhere
+                    # after the install are removed then (Remove-StaleMachinePath), nothing else
                     $left = @(Get-Leftovers -Folder $root)
                     foreach ($l in $left) { if ($l.Screen) { Write-Audit -Level WARN -Message $l.Text } }
                     $script:RunResult.Leftovers = @($left | ForEach-Object { $_.Text })
@@ -2719,6 +2891,11 @@ try {
                 }
                 elseif (-not $installedInfo -and $marker -and $marker.Route -eq 'uninstallreinstall') { Write-UpgradeMarker -Word 'install-failed' -Data $markerData }
             }
+
+            # The machine Path after an install that ended well, on every route: the entries whose
+            # folder does not exist (Get-MachinePathPlan) are removed, the value before saved in the
+            # log folder (Remove-StaleMachinePath). An error there is a warning; the exit code stays.
+            if ($exitCode -in 0,3010,1641) { $script:RunResult.PathRemoved = @(Remove-StaleMachinePath -SaveFile (Join-Path $LogPath "MachinePath_$stamp.txt")) }
 
             if ($exitCode -eq 0) {
                 $script:Stage = 'services'
