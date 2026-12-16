@@ -664,7 +664,7 @@ function Show-Help {
     Write-UiParam '3010, 1641' 'Success; a reboot is required (3010) or was started (1641).'
     Write-UiParam 'Any other' 'The installer''s or msiexec''s own exit code: the install, or the uninstall of -ForceReinstall or -ForceUninstallAndReinstall, failed.'
     Write-UiText 'Every run (not -Help) also leaves the object $InstallAccessConnectorResult in the global scope, for a script that runs this one in the same PowerShell session, as the fleet helper does: its ServiceAccountRejected is true when the domain refused the service account''s live sign-in (-ValidateServiceAccount). It is set from the domain''s answer, not from a message, so a password masked in the messages cannot hide it.'
-    Write-UiText 'The object also holds what the version gate decided and read: Action, Refusal and RefusalText (a refusal touches nothing), PreflightOk, Generation, InstalledVersion, InstallerVersion and PathCheck; what -ForceUninstallAndReinstall did: Uninstalled, UninstallExit, UninstallLog, JavaNoted, JavaRemoved, JavaLeft, RestartNeeded, RestartReason, RestartText and Leftovers; InstallExit, the vendor installer''s own exit code once it has run (this script exits 1 when a check after a good install fails); the JAVA_HOME warnings (JavaHomeWarnings); UpgradeRemoved and RemovedVersion when a failed upgrade left no connector installed; and PathRemoved, the machine Path entries removed after the install. It holds no secret.'
+    Write-UiText 'The object also holds what the version gate decided and read: Action, Refusal and RefusalText (a refusal touches nothing), PreflightOk, Generation, InstalledVersion, InstallerVersion and PathCheck; what -ForceUninstallAndReinstall did: Uninstalled, UninstallExit, UninstallLog, JavaNoted, JavaRemoved, JavaLeft, RestartNeeded, RestartReason, RestartText and Leftovers; InstallExit, the vendor installer''s own exit code once it has run (this script exits 1 when a check after a good install fails); the JAVA_HOME warnings (JavaHomeWarnings); UpgradeRemoved and RemovedVersion when a failed upgrade left no connector installed; and PathRemoved, the machine Path entries removed after the install. PathProblem holds the warning when that change failed. After an install that ended well, Leftovers and JavaHomeWarnings hold only what is still so: they are checked again then, and the run log keeps every warning as it was said and says what changed (After the install: ...). It holds no secret.'
     Write-UiSection 'LOGGING'
     Write-UiText 'In -LogPath, for each run: AccessConnector_Audit_<stamp>.log, this run''s own log (the settings, every check and step, the result; a dry run''s "DRY RUN note:" line, which the fleet helper reads); AccessConnector_MSI_<stamp>.log, the vendor installer''s verbose log; AccessConnector_Uninstall_<stamp>.log with -ForceReinstall or -ForceUninstallAndReinstall; AccessConnector_UninstallJava_<stamp>_<n>.log for each Java program -RemoveJava uninstalls; run-keytab_<stamp>.ps1 and keytab-console_<stamp>.log when the keytab is made; MachinePath_<stamp>.txt, the machine Path as it was, when entries are removed from it.'
     Write-UiText 'State file: %ProgramData%\AccessConnectorUpgradeState\last-change.json, in a folder only Administrators and SYSTEM can use. A folder there that another account owns or has an entry in is not used, and a state file in a folder not locked so is ignored (a WARN line each). It records each stage of -ForceUninstallAndReinstall, and an upgrade that failed and left no connector; while it exists, a later install updates it. A later run reads it to say what the last run left, and to refuse an install until the server has restarted when the uninstall asked for a restart. It holds no secret, account name or host name.'
@@ -1571,16 +1571,17 @@ function Wait-ConnectorGone { param([string]$Generation, [int]$Seconds = 60)
 # (Screen $false: said once already) and a machine JAVA_HOME without bin\java.exe, which are never
 # deleted; and machine Path entries inside the product folder that no longer exist, which an
 # install that ends well removes if their folder is still missing then (Remove-StaleMachinePath),
-# except an entry written with a variable, which stays (Get-MachinePathPlan). Each: Text, Screen.
+# except an entry written with a variable, which stays (Get-MachinePathPlan). Each: Text, Screen,
+# Kind and Subject (for Get-WarningsAfterInstall).
 function Get-Leftovers { param([string]$Folder)
     $out = @()
     if ($Folder -and (Test-Path -LiteralPath $Folder)) {
-        $out += [pscustomobject]@{ Text = "Left after the uninstall: the folder $Folder (left as it is)."; Screen = $true }
+        $out += [pscustomobject]@{ Text = "Left after the uninstall: the folder $Folder (left as it is)."; Screen = $true; Kind = 'folder'; Subject = $Folder }
         $jdk = $Folder.TrimEnd('\') + '\OpenJDK'
-        if (Test-Path -LiteralPath $jdk) { $out += [pscustomobject]@{ Text = "Left after the uninstall: the OpenJDK folder $jdk (left as it is)."; Screen = $false } }
+        if (Test-Path -LiteralPath $jdk) { $out += [pscustomobject]@{ Text = "Left after the uninstall: the OpenJDK folder $jdk (left as it is)."; Screen = $false; Kind = 'openjdk'; Subject = $jdk } }
     }
     $info = Get-JavaHomeInfo -Accounts @()
-    if ($info.Machine -and -not $info.MachineExists) { $out += [pscustomobject]@{ Text = "Left after the uninstall: the machine JAVA_HOME $($info.Machine) points at a folder without bin\java.exe; the new installer sets it again."; Screen = $true } }
+    if ($info.Machine -and -not $info.MachineExists) { $out += [pscustomobject]@{ Text = "Left after the uninstall: the machine JAVA_HOME $($info.Machine) points at a folder without bin\java.exe; the new installer sets it again."; Screen = $true; Kind = 'javahome'; Subject = [string]$info.Machine } }
     # the raw value (variables not expanded), as Remove-StaleMachinePath reads it
     $path = ''; $key = $null
     try {
@@ -1594,7 +1595,7 @@ function Get-Leftovers { param([string]$Folder)
         if ($var) { $x = [Environment]::ExpandEnvironmentVariables($e) }
         if ((Test-InsideFolder $x $Folder) -and -not (Test-Path -LiteralPath $x)) {
             $how = $(if ($var) { 'left as it is: it is written with a variable' } else { 'removed after a good install if that folder is still missing then' })
-            $out += [pscustomobject]@{ Text = "Left after the uninstall: the machine Path entry $e points at a folder that does not exist ($how)."; Screen = $true }
+            $out += [pscustomobject]@{ Text = "Left after the uninstall: the machine Path entry $e points at a folder that does not exist ($how)."; Screen = $true; Kind = $(if ($var) { 'pathvar' } else { 'path' }); Subject = $e }
         }
     }
     return $out
@@ -1654,6 +1655,21 @@ function Open-MachineEnvironmentKey { param([bool]$Writable)
 function Test-MachinePathFolder { param([string]$Path)
     return [bool](Test-Path -LiteralPath $Path) }
 
+# Get-WarningsAfterInstall's -Expand: each %NAME% of a text with the value the machine has now, else
+# this process's; a name with neither stays as written. A value is used trimmed of spaces and double
+# quotes. The machine's values now, not this process's copy, which predates the installer.
+function Expand-MachineText { param([string]$Text)
+    $out = ''; $at = 0
+    foreach ($m in @([regex]::Matches([string]$Text, '%([^%;]+)%'))) {
+        $out += $Text.Substring($at, $m.Index - $at)
+        $name = $m.Groups[1].Value
+        $v = [string][Environment]::GetEnvironmentVariable($name, [EnvironmentVariableTarget]::Machine)
+        if (-not $v) { $v = [string][Environment]::GetEnvironmentVariable($name, [EnvironmentVariableTarget]::Process) }
+        if ($v) { $out += $v.Trim().Trim('"') } else { $out += $m.Value }
+        $at = $m.Index + $m.Length
+    }
+    return ($out + ([string]$Text).Substring($at)) }
+
 # The test Get-MachinePathPlan is given on this server: the generation table's folder names, the
 # system drive, Test-MachinePathFolder.
 function Get-MachinePathPlanHere { param([string]$PathText)
@@ -1665,8 +1681,9 @@ function Get-MachinePathPlanHere { param([string]$PathText)
 # stays REG_EXPAND_SZ; [Environment]::SetEnvironmentVariable would not keep it), after the value
 # before is saved in -SaveFile; then read back and compared. Nothing to remove: nothing written,
 # nothing said. Running programs keep their copy until they restart; no change is broadcast (the
-# entries pointed nowhere). An error is one WARN line and the run's exit code stays; when the value
-# read back is not the one written, the value before is written back. Returns the entries removed.
+# entries pointed nowhere). An error is one WARN line, also kept in the result (PathProblem), and the
+# run's exit code stays; when the value read back is not the one written, the value before is
+# written back. Returns the entries removed.
 function Remove-StaleMachinePath { param([string]$SaveFile)
     $key = $null; $old = $null; $kind = $null; $written = $false
     try {
@@ -1692,15 +1709,20 @@ function Remove-StaleMachinePath { param([string]$SaveFile)
         $ex = $_.Exception
         if ($ex -is [System.Management.Automation.MethodInvocationException] -and $ex.InnerException) { $ex = $ex.InnerException }
         $why = ((Protect-Text ([string]$ex.Message)) -replace '\s+', ' ').Trim().TrimEnd('.')
+        # the failure is also in the result (PathProblem), for the summary
         if ($written) {
             $undone = $false
             try { $key.SetValue('Path', [string]$old, $kind); $undone = $true } catch { }
             if (-not $undone) {
-                Write-Audit -Level WARN -Message "Could not change the machine Path: $why, and the value before could not be written back. It is saved in $SaveFile; put it back by hand."
+                $t = "Could not change the machine Path: $why, and the value before could not be written back. It is saved in $SaveFile; put it back by hand."
+                Write-Audit -Level WARN -Message $t
+                if ($script:RunResult) { $script:RunResult.PathProblem = $t }
                 return @()
             }
         }
-        Write-Audit -Level WARN -Message "Could not change the machine Path: $why. The entries are left as they are."
+        $t = "Could not change the machine Path: $why. The entries are left as they are."
+        Write-Audit -Level WARN -Message $t
+        if ($script:RunResult) { $script:RunResult.PathProblem = $t }
         return @()
     } finally { if ($key) { try { $key.Close() } catch { } } }
 }
@@ -1735,8 +1757,11 @@ function Write-MachinePathDryRun { param([string]$OldFolder, [string]$NewFolder)
 
 # JAVA_HOME, read only (4.9): the machine value, and for each account a connector service runs as
 # (not LocalSystem, NT AUTHORITY or NT SERVICE) the account's own value, which can be read only while
-# its profile is loaded; each with whether bin\java.exe is there. Nothing is changed. A path is
-# printed; it is not a secret.
+# its profile is loaded; each with whether bin\java.exe is there. An account's Environment key
+# without JAVA_HOME, or no such key while its profile is loaded, is no value of its own; any other
+# failed read (the profile unloaded since, access refused) leaves it not Readable, so that a warning
+# said before the install is kept after it, never dropped. Nothing is changed. A path is printed;
+# it is not a secret.
 function Get-JavaHomeInfo { param([string[]]$Accounts)
     $info = [pscustomobject]@{ Machine = ''; MachineExists = $false; Accounts = @() }
     try { $info.Machine = [string](Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name JAVA_HOME -ErrorAction Stop).JAVA_HOME } catch { }
@@ -1746,7 +1771,13 @@ function Get-JavaHomeInfo { param([string[]]$Accounts)
         try { $one.Sid = (New-Object System.Security.Principal.NTAccount($a)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { }
         if ($one.Sid) { $one.Readable = [bool](Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $one.Sid)) }
         if ($one.Readable) {
-            try { $one.Value = [string](Get-ItemProperty -LiteralPath ('Registry::HKEY_USERS\' + $one.Sid + '\Environment') -Name JAVA_HOME -ErrorAction Stop).JAVA_HOME } catch { }
+            $hive = 'Registry::HKEY_USERS\' + $one.Sid; $envKey = $null
+            try {
+                $envKey = Get-Item -LiteralPath ($hive + '\Environment') -ErrorAction Stop
+                $one.Value = [string]$envKey.GetValue('JAVA_HOME', '')
+            } catch {
+                if ($_.Exception -isnot [System.Management.Automation.ItemNotFoundException] -or -not (Test-Path -LiteralPath $hive)) { $one.Readable = $false }
+            } finally { if ($envKey) { try { $envKey.Close() } catch { } } }
             if ($one.Value) { $one.Exists = [bool](Test-Path -LiteralPath ($one.Value.Trim().Trim('"').TrimEnd('\') + '\bin\java.exe')) }
         }
         $info.Accounts += $one
@@ -1759,7 +1790,8 @@ function Get-JavaHomeInfo { param([string[]]$Accounts)
 # folder about to be removed. Route 'A' (an in-place upgrade or step): a value without bin\java.exe,
 # or one inside the product folder when the step crosses the generations (-Crossing). An account
 # whose value cannot be read is said in both. Each: Text (the paragraph), Commands (the lines to
-# check and fix it, as printed), Line (the one-line form for JavaHomeWarnings).
+# check and fix it, as printed), Line (the one-line form for JavaHomeWarnings), Account (the account
+# as given; empty for the machine value).
 function Get-JavaHomeBeforeWarnings { param($Info, [string]$Route, [string]$Folder, [bool]$Crossing)
     $out = @()
     $fix = 'This tool does not change it. To check and fix it on the connector:'
@@ -1768,7 +1800,7 @@ function Get-JavaHomeBeforeWarnings { param($Info, [string]$Route, [string]$Fold
         $acct = [string]$a.Account; $v = [string]$a.Value
         $cmds = @("    runas /user:$acct cmd.exe", '    reg query HKCU\Environment /v JAVA_HOME', '    reg delete HKCU\Environment /v JAVA_HOME /f', '    then restart the server.')
         if (-not $a.Readable) {
-            $out += [pscustomobject]@{ Text = "JAVA_HOME of the service account $acct could not be read (its profile is not loaded). If a service does not start after this change, check it:"; Commands = $cmds; Line = "JAVA_HOME of $acct could not be read" }
+            $out += [pscustomobject]@{ Text = "JAVA_HOME of the service account $acct could not be read (its profile is not loaded). If a service does not start after this change, check it:"; Commands = $cmds; Line = "JAVA_HOME of $acct could not be read"; Account = $acct }
             continue
         }
         if (-not $v) { continue }
@@ -1781,7 +1813,7 @@ function Get-JavaHomeBeforeWarnings { param($Info, [string]$Route, [string]$Fold
         } elseif (-not $a.Exists) {
             $t = "JAVA_HOME of the service account $acct is $v, and no bin\java.exe is there. A service that runs as this account may not start after this step. $fix"
         }
-        if ($t) { $out += [pscustomobject]@{ Text = $t; Commands = $cmds; Line = "JAVA_HOME of $acct is ${v}: check it (see the run log)" } }
+        if ($t) { $out += [pscustomobject]@{ Text = $t; Commands = $cmds; Line = "JAVA_HOME of $acct is ${v}: check it (see the run log)"; Account = $acct } }
     }
     $m = [string]$Info.Machine
     if ($m) {
@@ -1793,20 +1825,159 @@ function Get-JavaHomeBeforeWarnings { param($Info, [string]$Route, [string]$Fold
         } elseif (-not $Info.MachineExists) {
             $t = "The machine JAVA_HOME is $m, and no bin\java.exe is there. The installer sets the machine value again; if a service does not start afterwards, check it with:"
         }
-        if ($t) { $out += [pscustomobject]@{ Text = $t; Commands = $machineCmd; Line = "JAVA_HOME of the machine is ${m}: check it (see the run log)" } }
+        if ($t) { $out += [pscustomobject]@{ Text = $t; Commands = $machineCmd; Line = "JAVA_HOME of the machine is ${m}: check it (see the run log)"; Account = '' } }
     }
     return $out
 }
 
 # Prints the JAVA_HOME warnings before the change, while the services still run (4.9): each paragraph
-# as a WARN line, then its commands as they are; the one-line forms go to JavaHomeWarnings.
+# as a WARN line, then its commands as they are; the one-line forms go to JavaHomeWarnings, and each
+# whole warning to $script:JavaHomeSaid, for the check after the install
+# (Update-WarningsAfterInstall).
 function Write-JavaHomeBefore { param($Products, [string]$Route, [bool]$Crossing)
     $accts = @($Products.Services | Where-Object { $_ -and $_.Generation -eq $Products.Generation } | ForEach-Object { [string]$_.StartName })
     $info = Get-JavaHomeInfo -Accounts $accts
     foreach ($w in @(Get-JavaHomeBeforeWarnings -Info $info -Route $Route -Folder $Products.Root -Crossing $Crossing)) {
         Write-Audit -Level WARN -Message $w.Text
         foreach ($c in @($w.Commands)) { Add-AuditRaw $c }
-        if ($script:RunResult) { $script:RunResult.JavaHomeWarnings = @($script:RunResult.JavaHomeWarnings) + @($w.Line) }
+        if ($script:RunResult) {
+            $script:RunResult.JavaHomeWarnings = @($script:RunResult.JavaHomeWarnings) + @($w.Line)
+            $script:JavaHomeSaid = @($script:JavaHomeSaid) + @($w)
+        }
+    }
+}
+
+# After an install that ended well, pure: what this run warned of before the install, judged again
+# from what is so now (the owner's request of 2026-12-16). -Left: route B's leftovers (Get-Leftovers:
+# Text, Kind, Subject); -JavaSaid: the JAVA_HOME warnings said before (Get-JavaHomeBeforeWarnings:
+# Account, Line); -Now: JAVA_HOME now (Get-JavaHomeInfo, read for the accounts warned of); -PathText:
+# the raw machine Path now ($null: not read); -Removed: the entries this run removed from it
+# (PathRemoved); -Root: the connector's folder now; -PathExists and -FolderExists, whether a folder
+# exists (a test that throws counts as missing for a Path entry, as there for a folder); -Expand, a
+# Path entry written with a variable expanded with the machine's values now. Path entries are
+# compared trimmed of spaces and double quotes, in any letter case. A JAVA_HOME is right when
+# bin\java.exe is there and it lies inside the connector's folder now. What is still so is kept, in
+# the words of now; what is not is dropped, with an OK line; the machine is judged once, last.
+# Returns Leftovers and JavaHomeWarnings (in the order said) and Said, the run-log lines (Level,
+# Text, Commands).
+function Get-WarningsAfterInstall {
+    param($Left, $JavaSaid, $Now, $PathText, [string[]]$Removed, [string]$Root, [scriptblock]$PathExists, [scriptblock]$FolderExists, [scriptblock]$Expand)
+    $parts = @()
+    if ($null -ne $PathText) { $parts = @(([string]$PathText).Split(';') | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ }) }
+    $gone = @(@($Removed) | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim().Trim('"') })
+    $lo = @(); $jo = @(); $said = @(); $machineSaid = $false
+    $say = { param([string]$Level, [string]$Text, [string[]]$Commands) [pscustomobject]@{ Level = $Level; Text = $Text; Commands = @($Commands | Where-Object { $_ }) } }
+    foreach ($l in @($Left)) {
+        if ($null -eq $l) { continue }
+        $k = [string]$l.Kind; $s = [string]$l.Subject
+        if ($k -eq 'javahome') { $machineSaid = $true; continue }
+        if ($k -eq 'folder' -or $k -eq 'openjdk') {
+            if (Test-InsideFolder $s $Root) {
+                if ($k -eq 'folder') { $said += & $say 'OK' "After the install: $s is the connector's folder again." }
+                continue
+            }
+            $there = $true
+            try { $there = [bool](& $FolderExists $s) } catch { $there = $true }
+            if (-not $there) { $said += & $say 'OK' "After the install: $s is no longer there."; continue }
+            $lo += [string]$l.Text; continue
+        }
+        if (($k -eq 'path' -or $k -eq 'pathvar') -and $null -ne $PathText) {
+            if (-not @($parts | Where-Object { $_ -eq $s }).Count) {
+                if ($gone -notcontains $s) { $said += & $say 'OK' "After the install: the machine Path entry $s is no longer there." }
+                continue
+            }
+            $x = $s
+            if ($k -eq 'pathvar') { try { $x = [string](& $Expand $s) } catch { $x = '' } }
+            $there = $false
+            if ($x) { try { $there = [bool](& $PathExists $x) } catch { $there = $false } }
+            if ($there) {
+                if ($k -eq 'path') { $said += & $say 'OK' "After the install: the folder of the machine Path entry $s is there again." }
+                else { $said += & $say 'OK' "After the install: the machine Path entry $s points at a folder that exists now." }
+                continue
+            }
+            if ($k -eq 'path') {
+                $lo += "Left after the uninstall: the machine Path entry $s points at a folder that does not exist (not removed: see the run log)."
+                $said += & $say 'WARN' "After the install: the machine Path entry $s still points at a folder that does not exist; it was not removed."
+            } else { $lo += [string]$l.Text }
+            continue
+        }
+        $lo += [string]$l.Text
+    }
+    $accounts = @(@($Now.Accounts) | Where-Object { $_ })
+    $fix = 'This tool does not change it. To check and fix it on the connector:'
+    foreach ($w in @($JavaSaid)) {
+        if ($null -eq $w) { continue }
+        $a = [string]$w.Account
+        if (-not $a) { $machineSaid = $true; continue }
+        $cmds = @("    runas /user:$a cmd.exe", '    reg query HKCU\Environment /v JAVA_HOME', '    reg delete HKCU\Environment /v JAVA_HOME /f', '    then restart the server.')
+        $n = $null
+        foreach ($c in $accounts) { if ([string]$c.Account -eq $a) { $n = $c; break } }
+        if ($null -eq $n -or -not $n.Readable) {
+            $jo += [string]$w.Line
+            $said += & $say 'WARN' "After the install: JAVA_HOME of the service account $a could not be read (its profile is not loaded). If a service does not start, check it:" $cmds
+            continue
+        }
+        $v = [string]$n.Value
+        if (-not $v) { $said += & $say 'OK' "After the install: the service account $a has no JAVA_HOME of its own."; continue }
+        if ($n.Exists -and (Test-InsideFolder $v $Root)) { $said += & $say 'OK' "After the install: JAVA_HOME of the service account $a is $v, and bin\java.exe is there."; continue }
+        $jo += "JAVA_HOME of $a is ${v}: check it (see the run log)"
+        if (-not $n.Exists) { $said += & $say 'WARN' "After the install: JAVA_HOME of the service account $a is $v. No bin\java.exe is there, and a service that runs as this account does not start. $fix" $cmds }
+        else { $said += & $say 'WARN' "After the install: JAVA_HOME of the service account $a is $v. It wins over the machine value, so a service that runs as this account uses that Java, not the connector's. $fix" $cmds }
+    }
+    if ($machineSaid) {
+        $m = [string]$Now.Machine
+        $machineCmd = @('    reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v JAVA_HOME')
+        if ($m -and $Now.MachineExists -and (Test-InsideFolder $m $Root)) { $said += & $say 'OK' "After the install: the machine JAVA_HOME is $m, and bin\java.exe is there." }
+        elseif (-not $m) {
+            $jo += 'JAVA_HOME of the machine is not set: check it (see the run log)'
+            $said += & $say 'WARN' 'After the install: the machine JAVA_HOME is not set, so the connector services cannot start Java. Check it with:' $machineCmd
+        } else {
+            $jo += "JAVA_HOME of the machine is ${m}: check it (see the run log)"
+            if (-not $Now.MachineExists) { $said += & $say 'WARN' "After the install: the machine JAVA_HOME is $m. No bin\java.exe is there, so the connector services cannot start Java. Check it with:" $machineCmd }
+            else { $said += & $say 'WARN' "After the install: the machine JAVA_HOME is $m, outside the connector's folder $Root, so the connector services start that Java, not the connector's. Check it with:" $machineCmd }
+        }
+    }
+    return [pscustomobject]@{ Leftovers = @($lo); JavaHomeWarnings = @($jo); Said = @($said) }
+}
+
+# After an install that ended well (from the finally block, also when this script then exits 1),
+# read only: what this run warned of before the install (the JAVA_HOME warnings, route B's
+# leftovers) is checked again (Get-WarningsAfterInstall). The run log keeps every earlier line as it
+# was said and gets a line starting 'After the install:' for each item judged again (what the run
+# put right itself, and what stays word for word, get none); the result's Leftovers and
+# JavaHomeWarnings keep only what is still so. Nothing warned of: nothing read, nothing said. Any
+# error is one WARN line and the result keeps them as said. It never changes the exit code. Its
+# lines come after the run's last ones: the service list (installer exit 0), the Reboot pending
+# WARN (3010, 1641; no service started), or the ERROR lines of an error.
+function Update-WarningsAfterInstall {
+    if (-not $script:RunResult) { return }
+    $ls = @(@($script:LeftSaid) | Where-Object { $_ }); $js = @(@($script:JavaHomeSaid) | Where-Object { $_ })
+    if (-not $ls.Count -and -not $js.Count) { return }
+    try {
+        $p = Get-ConnectorProducts
+        if (-not $p.Highest -or -not [string]$p.Root) { throw 'no connector is registered now' }
+        $now = Get-JavaHomeInfo -Accounts @($js | ForEach-Object { [string]$_.Account } | Where-Object { $_ })
+        # the raw machine Path (variables not expanded), read only when a Path entry was reported
+        $raw = $null
+        if (@($ls | Where-Object { $_.Kind -eq 'path' -or $_.Kind -eq 'pathvar' }).Count) {
+            $key = $null
+            try {
+                $key = Open-MachineEnvironmentKey -Writable $false
+                if ($key) { $raw = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+            } catch { $raw = $null } finally { if ($key) { try { $key.Close() } catch { } } }
+        }
+        $r = Get-WarningsAfterInstall -Left $ls -JavaSaid $js -Now $now -PathText $raw -Removed @($script:RunResult.PathRemoved) -Root ([string]$p.Root) -PathExists { param($x) Test-MachinePathFolder $x } -FolderExists { param($x) Test-Path -LiteralPath $x } -Expand { param($x) Expand-MachineText $x }
+        foreach ($s in @($r.Said)) {
+            Write-Audit -Level $s.Level -Message $s.Text
+            foreach ($c in @($s.Commands)) { Add-AuditRaw $c }
+        }
+        $script:RunResult.Leftovers = @($r.Leftovers); $script:RunResult.JavaHomeWarnings = @($r.JavaHomeWarnings)
+    } catch {
+        # a .NET method's own message, not PowerShell's 'Exception calling ...' around it
+        $ex = $_.Exception
+        if ($ex -is [System.Management.Automation.MethodInvocationException] -and $ex.InnerException) { $ex = $ex.InnerException }
+        $why = ((Protect-Text ([string]$ex.Message)) -replace '\s+', ' ').Trim().TrimEnd('.')
+        Write-Audit -Level WARN -Message "The warnings above could not be checked again after the install: $why. The result keeps them as said."
     }
 }
 
@@ -2260,8 +2431,11 @@ $global:InstallAccessConnectorResult = [pscustomobject]@{ Version = $script:Vers
 $global:InstallAccessConnectorResult | Add-Member -NotePropertyMembers ([ordered]@{ Action = ''; Refusal = ''; RefusalText = ''; PreflightOk = $null
     Generation = ''; InstalledVersion = ''; InstallerVersion = ''; PathCheck = ''; Uninstalled = $false; UninstallExit = $null; UninstallLog = ''
     JavaNoted = @(); JavaRemoved = @(); JavaLeft = @(); RestartNeeded = $false; RestartReason = ''; RestartText = ''; Leftovers = @()
-    JavaHomeWarnings = @(); UpgradeRemoved = $false; RemovedVersion = ''; InstallExit = $null; PathRemoved = @() })
+    JavaHomeWarnings = @(); UpgradeRemoved = $false; RemovedVersion = ''; InstallExit = $null; PathRemoved = @(); PathProblem = '' })
 $script:RunResult = $global:InstallAccessConnectorResult
+# What this run warned of before the install (the JAVA_HOME warnings whole, route B's leftovers),
+# checked again after an install that ended well (Update-WarningsAfterInstall).
+$script:JavaHomeSaid = @(); $script:LeftSaid = @()
 
 # --- logs: -LogPath, then the audit and error logs ---------------------------
 # Before the main try, so that every later step can log. A folder or log switch that cannot be
@@ -2833,11 +3007,18 @@ try {
                     Write-Audit -Level ERROR -Message $restart.Text
                     $script:Stage = 'restart'; $exitCode = 1; $proceedInstall = $false
                 } else {
-                    # what the uninstall left: reported; machine Path entries that still point nowhere
-                    # after the install are removed then (Remove-StaleMachinePath), nothing else
+                    # what the uninstall left: reported; the machine JAVA_HOME is said once (its line
+                    # among the JAVA_HOME warnings goes when the leftover line names it); after an
+                    # install that ended well all of it is checked again (Update-WarningsAfterInstall),
+                    # and Path entries that still point nowhere are removed (Remove-StaleMachinePath)
                     $left = @(Get-Leftovers -Folder $root)
                     foreach ($l in $left) { if ($l.Screen) { Write-Audit -Level WARN -Message $l.Text } }
                     $script:RunResult.Leftovers = @($left | ForEach-Object { $_.Text })
+                    $script:LeftSaid = $left
+                    if (@($left | Where-Object { $_.Kind -eq 'javahome' }).Count) {
+                        $mLines = @($script:JavaHomeSaid | Where-Object { $_ -and -not $_.Account } | ForEach-Object { [string]$_.Line })
+                        $script:RunResult.JavaHomeWarnings = @(@($script:RunResult.JavaHomeWarnings) | Where-Object { $mLines -notcontains $_ })
+                    }
                     # a fresh install from here on: a served certificate that is not the PFX's is an error
                     $isUpgrade = $false
                     Write-Audit -Level INFO -Message "No restart is needed: installing $installerVer fresh now."
@@ -3027,6 +3208,13 @@ catch {
     $exitCode = 1
 }
 finally {
+    # After an install that ended well (whatever this script's own exit), what this run warned of
+    # before the install is checked again (the owner's request of 2026-12-16). The result keeps only
+    # what is still so; the lines said before stay in the run log as said. It runs here so that the
+    # services have been started after an installer exit 0 (a service account's profile is then more
+    # likely loaded; after 3010 or 1641 none is started), and also after a later check failed or
+    # threw.
+    if (-not $DryRun -and $script:RunResult -and (@(0, 3010, 1641) -contains $script:RunResult.InstallExit)) { Update-WarningsAfterInstall }
     # The vendor installer records the passwords it was given, base64-encoded, in its own MSI and
     # uninstall logs. Replace them with asterisks there now, as the fleet helper does afterwards
     # (it then finds nothing left), so that a run by hand leaves none either. The count only;

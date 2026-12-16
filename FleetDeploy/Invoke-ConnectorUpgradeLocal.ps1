@@ -201,7 +201,7 @@ function Show-Help {
     Write-UiCmd '    Select-Object -Last 5 -ExpandProperty Line'
     Write-UiSection 'OUTPUT'
     Write-UiText 'Progress on screen, a result.json in the Logs folder, and a final line starting RESULT_JSON: that the orchestrator parses. When the work runs in the run-as task (-RunAsTask or -RunAsUser; not a certificate repair, which runs without it, nor an upgrade with -Schedule, where -RunAsUser is the scheduled job''s account), also a line RUNAS_TASK_STARTED once that task has started, which the orchestrator waits for. When the task could not be started, the RESULT_JSON line carries TaskNotStarted: true where Windows refused to register it with the account given (the one step that hands Windows the account''s password), false where it was not started for a reason of this server''s own, which no wrong password causes (an earlier run''s task still running here, the staging folder not locked, and the like). When the domain refused the service account''s sign-in in the live check of Install-AccessConnector.ps1, the result carries ServiceAccountRejected (true), taken from the object that script leaves, not from its text; when that script left none (one before 1.6.0) and its dry run failed with that check asked for, ServiceAccountUnknown (true). Where -AllowPasswordsInEventLog let the run go on, the result names the event logs that may keep the passwords (PasswordsInEventLog), and carries PasswordsInPowerShellLog (true) when the PowerShell event log is one of them. Exit code 0 = success, 1 = failed.'
-    Write-UiText 'The result also carries Action (what the installer script decided), Refusal (why a connector was refused, nothing touched: Blocked), Generation, NextStep and the message RUN AGAIN after an in-between step, RestartNeeded (status RestartNeeded: the uninstall needs a restart, nothing installed), PatchDue and PatchApplied, JavaRemoved, JavaLeft, PathRemoved (the machine Path entries the installer script removed after a good install, their folders gone) and Warnings.'
+    Write-UiText 'The result also carries Action (what the installer script decided), Refusal (why a connector was refused, nothing touched: Blocked), Generation, NextStep and the message RUN AGAIN after an in-between step, RestartNeeded (status RestartNeeded: the uninstall needs a restart, nothing installed), PatchDue and PatchApplied, JavaRemoved, JavaLeft, PathRemoved (the machine Path entries the installer script removed after a good install, their folders gone) and Warnings: what is still so after the run, including a failed machine Path change; after a good install the installer script''s warnings are checked again first.'
     Write-UiSection 'LOGGING'
     Write-UiText 'Audit log (-AuditLog; default Logs\connector-upgrade-audit.log beside this script): one key=value line per run, appended, never truncated, under a header line written once when the file is made. A run refused for its switches says why in its detail. Error log (-ErrorLog; default Logs\connector-upgrade-errors.log): the detail of each failure, one line each, appended; where an error was caught, also its line, statement and call stack. Passwords are masked in both, as on screen, also where the white space inside one was changed (two spaces made one, a tab, a line break). A password shorter than 4 characters, or of only white space, is masked only in the vendor installer''s logs, because anywhere else it cannot be told from ordinary text; and where the white space inside a password was changed, it is found only when it has 4 or more characters that are not white space.'
     Write-UiText 'The vendor installer records the passwords it was given, base64-encoded, in its own AccessConnector_MSI log. After every install this script replaces them with asterisks in the logs in its Logs folder.'
@@ -1675,10 +1675,11 @@ function Get-JavaHomeInfo { param([string[]]$Accounts = @())
     # and for each account in $Accounts (the StartName of a connector service; LocalSystem and the
     # NT AUTHORITY and NT SERVICE accounts are left out) its own value, which wins over the
     # machine's and can be read only while its profile is loaded (Readable). Exists:
-    # <value>\bin\java.exe is there. A path is printed, never a secret.
+    # <value>\bin\java.exe is there, the value trimmed of spaces and double quotes first, as the
+    # installer script tests it (Value itself is kept as read). A path is printed, never a secret.
     $mv = ''
     try { $mv = [string](Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name JAVA_HOME -ErrorAction Stop).JAVA_HOME } catch { $mv = '' }
-    $machine = [pscustomobject]@{ Value = $mv; Exists = ([bool]$mv -and (Test-Path -LiteralPath ($mv.TrimEnd('\') + '\bin\java.exe'))) }
+    $machine = [pscustomobject]@{ Value = $mv; Exists = ([bool]$mv -and (Test-Path -LiteralPath ($mv.Trim().Trim('"').TrimEnd('\') + '\bin\java.exe'))) }
     $list = @()
     foreach ($a in @($Accounts | Where-Object { $_ -and [string]$_ -notmatch '^(?i)(localsystem|nt authority\\.*|nt service\\.*)$' })) {
         $name = [string]$a
@@ -1689,7 +1690,7 @@ function Get-JavaHomeInfo { param([string[]]$Accounts = @())
             $readable = [bool](Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $sid))
             if ($readable) { try { $v = [string](Get-ItemProperty -LiteralPath ('Registry::HKEY_USERS\' + $sid + '\Environment') -Name JAVA_HOME -ErrorAction Stop).JAVA_HOME } catch { $v = '' } }
         }
-        $list += [pscustomobject]@{ Account = [string]$a; Sid = $sid; Readable = $readable; Value = $v; Exists = ([bool]$v -and (Test-Path -LiteralPath ($v.TrimEnd('\') + '\bin\java.exe'))) }
+        $list += [pscustomobject]@{ Account = [string]$a; Sid = $sid; Readable = $readable; Value = $v; Exists = ([bool]$v -and (Test-Path -LiteralPath ($v.Trim().Trim('"').TrimEnd('\') + '\bin\java.exe'))) }
     }
     return [pscustomobject]@{ Machine = $machine; Accounts = @($list) }
 }
@@ -2567,7 +2568,9 @@ $svcUnknown = [bool]($null -eq $wrapperSaid -and $splat.ValidateServiceAccount -
 # judged (a wrapper before 1.7.0 leaves none of it): its action, a refusal (nothing touched), a
 # stop for a restart after its uninstall (Get-WrapperOutcome below), the Java entries it removed or
 # left, and its warnings (what an uninstall left, JAVA_HOME before the change), which go into this
-# result's Warnings and its message.
+# result's Warnings and its message. After an install that ended well, the wrapper's lists hold
+# only what is still so (it checks them again); PathProblem is a failed machine Path change (a
+# wrapper without the field adds nothing).
 $wRefused = $false; $wRestart = $false; $warnings = @()
 if ($null -ne $wrapperSaid) {
     $result.Action = [string]$wrapperSaid.Action
@@ -2577,7 +2580,7 @@ if ($null -ne $wrapperSaid) {
     $result.JavaLeft = @(@($wrapperSaid.JavaLeft) | Where-Object { $_ } | ForEach-Object { [string]$_ })
     # the machine Path entries the wrapper removed after a good install (none from one before that)
     $result.PathRemoved = @(@($wrapperSaid.PathRemoved) | Where-Object { $_ } | ForEach-Object { [string]$_ })
-    foreach ($t in @(@($wrapperSaid.Leftovers) + @($wrapperSaid.JavaHomeWarnings))) { if ($t) { $warnings += [string]$t } }
+    foreach ($t in @(@($wrapperSaid.Leftovers) + @($wrapperSaid.JavaHomeWarnings) + @([string]$wrapperSaid.PathProblem))) { if ($t) { $warnings += [string]$t } }
     foreach ($t in @($result.JavaLeft)) { $warnings += ('Java entry left installed: ' + $t) }
 }
 # Install-AccessConnector.ps1 also returns non-zero when the installer itself succeeded but one of
@@ -2754,10 +2757,11 @@ if ($running -lt $expected.Count) {
         $a = ([string]$s.StartName).Trim()
         if ($a -and $accts -notcontains $a) { $accts += $a }
     }
+    # (each one-line form once: the installer script's check after the install may have kept the same)
     foreach ($jw in @(Get-JavaHomeAfterWarnings -Info (Get-JavaHomeInfo -Accounts $accts))) {
         Say $jw.Text 'WARN'
         foreach ($c in @($jw.Commands)) { Write-Host (Protect-Text ('    ' + $c)) }
-        $warnings += $jw.Short
+        if (@($warnings) -notcontains $jw.Short) { $warnings += $jw.Short }
     }
 }
 if ($hotAsked -and -not $flagsOk) { $problems += "java processes with flag $($after.JavaWithFlag)/$($after.JavaCount)" }
@@ -2782,8 +2786,9 @@ if ($result.InstallerExit -in 3010, 1641) {
     $problems += 'the installer needs this server restarted: restart it, then run -Mode Verify (and -Mode RepairKeytab if the keytab is empty)'
 }
 
-# 1.7.0: every warning of this run (the wrapper's, the hotfix, the certificate on an in-between
-# step, JAVA_HOME) is in Warnings and also at the end of the message, so the summary carries it.
+# 1.7.0: every warning still so at the end of the run is in Warnings and also at the end of the
+# message, so the summary carries it: the wrapper's (checked again after a good install), a failed
+# machine Path change, the hotfix line, the certificate skip at a step, and JAVA_HOME, each once.
 $result.Warnings = @($warnings)
 if ($problems.Count) {
     $result.Status = 'Unhealthy'; $result.Message = ($problems -join '; ')

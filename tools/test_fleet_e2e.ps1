@@ -5342,27 +5342,37 @@ Invoke-TestCase '1.7.0 (contract 7, cases 46-47): JAVA_HOME before the change (G
     $fix = 'This tool does not change it. To check and fix it on the connector:'
     $show = { param($W) @($W | ForEach-Object { $_.Text + ' >> ' + (@($_.Commands) -join '|') + ' >> ' + $_.Line }) -join ' || ' }
     # route B
+    # (1.7.0, 2026-12-16: each also names its account, empty for the machine value, for the check after the install)
+    $acctOf = { param($W) @($W | ForEach-Object { '[' + [string]$_.Account + ']' }) -join ',' }
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @((& $acct "$f\OpenJDK"))) -Route 'B' -Folder $f -Crossing $false
     Assert-Equal (& $show $w) "JAVA_HOME of the service account EXAMPLE\svc-access is $f\OpenJDK. After this change that folder is gone, and a service that runs as this account will not start. $fix >> $cmds >> JAVA_HOME of EXAMPLE\svc-access is $f\OpenJDK: check it (see the run log)" 'route B, the account value inside the folder (text 1)'
+    Assert-Equal (& $acctOf $w) '[EXAMPLE\svc-access]' 'route B, the account value inside the folder: Account'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @((& $acct 'C:\Program Files\Java\jre8'))) -Route 'B' -Folder $f -Crossing $false
     Assert-Equal (& $show $w) "JAVA_HOME of the service account EXAMPLE\svc-access is C:\Program Files\Java\jre8. It wins over the machine value, so after this change a service that runs as this account uses that Java, not the connector's. $fix >> $cmds >> JAVA_HOME of EXAMPLE\svc-access is C:\Program Files\Java\jre8: check it (see the run log)" 'route B, the account value elsewhere (text 2)'
+    Assert-Equal (& $acctOf $w) '[EXAMPLE\svc-access]' 'route B, the account value elsewhere: Account'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @() "$f\OpenJDK") -Route 'B' -Folder $f -Crossing $false
     Assert-Equal (& $show $w) "The machine JAVA_HOME is $f\OpenJDK, inside the folder this change removes. The installer sets the machine value again; if a service does not start afterwards, check it with: >>     reg query `"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`" /v JAVA_HOME >> JAVA_HOME of the machine is $f\OpenJDK: check it (see the run log)" 'route B, the machine value inside the folder'
+    Assert-Equal (& $acctOf $w) '[]' 'route B, the machine value: Account empty'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @() 'C:\Program Files\Java\jre8') -Route 'B' -Folder $f -Crossing $false
     Assert-Equal @($w).Count 0 'route B, a machine value elsewhere: nothing'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @((& $acct '' $false $false))) -Route 'B' -Folder $f -Crossing $false
     Assert-Equal (& $show $w) "JAVA_HOME of the service account EXAMPLE\svc-access could not be read (its profile is not loaded). If a service does not start after this change, check it: >> $cmds >> JAVA_HOME of EXAMPLE\svc-access could not be read" 'route B, the profile not loaded'
+    Assert-Equal (& $acctOf $w) '[EXAMPLE\svc-access]' 'route B, the profile not loaded: Account'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @((& $acct ''))) -Route 'B' -Folder $f -Crossing $false
     Assert-Equal @($w).Count 0 'route B, an account with no JAVA_HOME of its own: nothing'
     # route A
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @((& $acct "$f\OpenJDK"))) -Route 'A' -Folder $f -Crossing $true
     Assert-Equal (& $show $w) "JAVA_HOME of the service account EXAMPLE\svc-access is $f\OpenJDK. After this step the connector's Java is in another folder, and a service that runs as this account will not start. $fix >> $cmds >> JAVA_HOME of EXAMPLE\svc-access is $f\OpenJDK: check it (see the run log)" 'route A across the generations, the account value inside the old folder'
+    Assert-Equal (& $acctOf $w) '[EXAMPLE\svc-access]' 'route A across the generations, the account value: Account'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @() "$f\OpenJDK") -Route 'A' -Folder $f -Crossing $true
     Assert-Equal (& $show $w) "The machine JAVA_HOME is $f\OpenJDK. After this step the connector's Java is in another folder. The installer sets the machine value again; if a service does not start afterwards, check it with: >>     reg query `"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`" /v JAVA_HOME >> JAVA_HOME of the machine is $f\OpenJDK: check it (see the run log)" 'route A across the generations, the machine value'
+    Assert-Equal (& $acctOf $w) '[]' 'route A across the generations, the machine value: Account empty'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @((& $acct 'C:\Old\OpenJDK' $false))) -Route 'A' -Folder $f -Crossing $false
     Assert-Equal (& $show $w) "JAVA_HOME of the service account EXAMPLE\svc-access is C:\Old\OpenJDK, and no bin\java.exe is there. A service that runs as this account may not start after this step. $fix >> $cmds >> JAVA_HOME of EXAMPLE\svc-access is C:\Old\OpenJDK: check it (see the run log)" 'route A, an account value without bin\java.exe'
+    Assert-Equal (& $acctOf $w) '[EXAMPLE\svc-access]' 'route A, an account value without bin\java.exe: Account'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @() 'C:\Old\OpenJDK' $false) -Route 'A' -Folder $f -Crossing $false
     Assert-Equal (& $show $w) "The machine JAVA_HOME is C:\Old\OpenJDK, and no bin\java.exe is there. The installer sets the machine value again; if a service does not start afterwards, check it with: >>     reg query `"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`" /v JAVA_HOME >> JAVA_HOME of the machine is C:\Old\OpenJDK: check it (see the run log)" 'route A, a machine value without bin\java.exe'
+    Assert-Equal (& $acctOf $w) '[]' 'route A, a machine value without bin\java.exe: Account empty'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @((& $acct "$f\OpenJDK")) "$f\OpenJDK") -Route 'A' -Folder $f -Crossing $false
     Assert-Equal @($w).Count 0 'route A within one generation, good values: nothing'
     $w = Get-JavaHomeBeforeWarnings -Info (& $info @((& $acct '' $false $false))) -Route 'A' -Folder $f -Crossing $false
@@ -6737,7 +6747,7 @@ function New-WrapperSaid { param([hashtable]$Set = @{})
     # $global:InstallAccessConnectorResult as a 1.7.0 wrapper leaves it (every field at its default;
     # InstallExit, the vendor installer's own exit code, 1.7.0 fix: $null until the installer ran)
     $o = [pscustomobject]@{ Version = '1.7.0'; ServiceAccountRejected = $false; Action = ''; Refusal = ''; RefusalText = ''; PreflightOk = $true; Generation = ''; InstalledVersion = ''; InstallerVersion = ''; PathCheck = ''
-        Uninstalled = $false; UninstallExit = $null; UninstallLog = ''; JavaNoted = @(); JavaRemoved = @(); JavaLeft = @(); RestartNeeded = $false; RestartReason = ''; RestartText = ''; Leftovers = @(); JavaHomeWarnings = @(); UpgradeRemoved = $false; RemovedVersion = ''; InstallExit = $null; PathRemoved = @() }
+        Uninstalled = $false; UninstallExit = $null; UninstallLog = ''; JavaNoted = @(); JavaRemoved = @(); JavaLeft = @(); RestartNeeded = $false; RestartReason = ''; RestartText = ''; Leftovers = @(); JavaHomeWarnings = @(); UpgradeRemoved = $false; RemovedVersion = ''; InstallExit = $null; PathRemoved = @(); PathProblem = '' }
     foreach ($k in $Set.Keys) { $o.$k = $Set[$k] }
     $o }
 function Invoke-HelperTail { param($Job, $Wrapper, [int]$Exit = 0, [object[]]$States, $BeforeState = $null, $JavaHome = $null, [bool]$PatchStaged = $true, [bool]$CertCapable = $true, [string]$DryNote = '', [object[]]$RestoreNotes = @('the keytab copy was put back'), [bool]$WithPfx = $false)
@@ -6917,6 +6927,18 @@ Invoke-TestCase '1.7.0 (contract 7, cases 24, 43 and 48; 4.4.5, 4.9): the helper
     $want43 = @('Left after the uninstall: the folder C:\Program Files\Workspace ONE Access (left as it is).', 'JAVA_HOME of EXAMPLE\svc-access could not be read', "Java entry left installed: $left")
     Assert-Equal "$($r.Result.Status)|$(@($r.Result.Warnings) -join ' / ')|$(@($r.Result.JavaLeft) -join ',')" ("Success|" + ($want43 -join ' / ') + "|$left") 'case 43: Success, the warnings, JavaLeft'
     Assert-Equal $r.Result.Message ($want43 -join '; ') 'case 43: the warnings in the message'
+    # (1.7.0, 2026-12-16) a failed machine Path change of the wrapper (PathProblem): in Warnings after
+    # its JAVA_HOME warnings and before the Java entry left, and in the message; a wrapper without the
+    # field adds nothing
+    $pp = 'Could not change the machine Path: Access is denied (made up). The entries are left as they are.'
+    $w43 = @{ Action = 'uninstallreinstall'; Uninstalled = $true; UninstallExit = 0; InstallExit = 0; JavaLeft = @($left); Leftovers = @('Left after the uninstall: the folder C:\Program Files\Workspace ONE Access (left as it is).'); JavaHomeWarnings = @('JAVA_HOME of EXAMPLE\svc-access could not be read'); PathProblem = $pp }
+    $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ForceUninstallAndReinstall = $true; RemoveJava = $true; ApplyJavaPatch = $true }) -Wrapper (New-WrapperSaid $w43) -Exit 0 -States @((New-HelperState -V '23.09.0.0' -G 'earlier'), (New-HelperState -V '26.10.0.0'))
+    $wantPp = @($want43[0], $want43[1], $pp, $want43[2])
+    Assert-Equal "$($r.Result.Status)|$(@($r.Result.Warnings) -join ' / ')" ("Success|" + ($wantPp -join ' / ')) 'case 43, PathProblem: in Warnings, in this order'
+    Assert-Equal $r.Result.Message ($wantPp -join '; ') 'case 43, PathProblem: in the message'
+    $wOld = New-WrapperSaid $w43; $wOld.PSObject.Properties.Remove('PathProblem')
+    $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ForceUninstallAndReinstall = $true; RemoveJava = $true; ApplyJavaPatch = $true }) -Wrapper $wOld -Exit 0 -States @((New-HelperState -V '23.09.0.0' -G 'earlier'), (New-HelperState -V '26.10.0.0'))
+    Assert-Equal "$($r.Result.Status)|$($r.Result.Message)" ("Success|" + ($want43 -join '; ')) 'case 43, a wrapper without PathProblem: nothing added'
     # case 48: a service not running at the end: its account's JAVA_HOME read, the warning and its one-line form
     $jh = [pscustomobject]@{ Machine = [pscustomobject]@{ Value = 'C:\Program Files\Access Connector\OpenJDK'; Exists = $true }; Accounts = @([pscustomobject]@{ Account = 'EXAMPLE\svc-access'; Sid = 'S-1-5-21-1-2-3-1001'; Readable = $true; Value = 'C:\Program Files\Workspace ONE Access\OpenJDK'; Exists = $false }) }
     $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ApplyJavaPatch = $true }) -Wrapper (New-WrapperSaid @{ Action = 'upgrade' }) -Exit 0 -JavaHome $jh -States @((New-HelperState -V '24.12.1.0'), (New-HelperState -V '26.10.0.0' -Stopped 'UserAuthService' -StartName 'EXAMPLE\svc-access'))
@@ -6924,6 +6946,13 @@ Invoke-TestCase '1.7.0 (contract 7, cases 24, 43 and 48; 4.4.5, 4.9): the helper
     Assert-True ($r.Lines -ccontains '[WARN] JAVA_HOME of the service account EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK. No bin\java.exe is there, and a service that runs as this account does not start.' -and $r.Lines -ccontains '    runas /user:EXAMPLE\svc-access cmd.exe') "case 48: the warning and its commands: $($r.Lines -join ' | ')"
     Assert-Equal "$($r.Result.Status)|$(@($r.Result.Warnings) -join ' / ')" 'Unhealthy|JAVA_HOME of EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK: check it (see the run log)' 'case 48: Unhealthy, the one-line form in Warnings'
     Assert-True ($r.Result.Message -like 'only 1 of 2 services running; JAVA_HOME of EXAMPLE\svc-access is *') "case 48: the message: $($r.Result.Message)"
+    # (1.7.0, 2026-12-16) the same one-line form already among the wrapper's warnings (its check after
+    # the install kept it): once in Warnings and once in the message; the screen WARN as before
+    $kept = 'JAVA_HOME of EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK: check it (see the run log)'
+    $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ApplyJavaPatch = $true }) -Wrapper (New-WrapperSaid @{ Action = 'upgrade'; InstallExit = 0; JavaHomeWarnings = @($kept) }) -Exit 0 -JavaHome $jh -States @((New-HelperState -V '24.12.1.0'), (New-HelperState -V '26.10.0.0' -Stopped 'UserAuthService' -StartName 'EXAMPLE\svc-access'))
+    Assert-Equal "$($r.Result.Status)|$(@($r.Result.Warnings) -join ' / ')" "Unhealthy|$kept" 'case 48, said by the wrapper too: once in Warnings'
+    Assert-Equal ([regex]::Matches([string]$r.Result.Message, [regex]::Escape($kept)).Count) 1 "case 48, said by the wrapper too: once in the message: $($r.Result.Message)"
+    Assert-True ($r.Lines -ccontains '[WARN] JAVA_HOME of the service account EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK. No bin\java.exe is there, and a service that runs as this account does not start.' -and $r.Lines -ccontains '    runas /user:EXAMPLE\svc-access cmd.exe') "case 48, said by the wrapper too: the screen WARN and its commands: $($r.Lines -join ' | ')"
     $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ApplyJavaPatch = $true }) -Wrapper (New-WrapperSaid @{ Action = 'upgrade' }) -Exit 0 -JavaHome $jh -States @((New-HelperState -V '24.12.1.0'), (New-HelperState -V '26.10.0.0'))
     Assert-True ($r.Result.Status -eq 'Success' -and -not ($r.Calls -match '^javahome')) 'case 48: all services running: no read'
 }
@@ -7051,7 +7080,8 @@ Invoke-TestCase '1.7.0 (contract 7, cases 78 and 79; A8): the help of the three 
         helper = @('Get-JobInstallerVersion', 'Test-RouteBApplies', 'Get-FipsRefusal', 'Complete-Refusal', 'Get-RunAgainText', 'Get-StepDryRunNote', 'Get-WrapperOutcome', 'Get-HotfixDecision', 'Test-CertCapability', 'Get-JavaHomeInfo', 'Get-JavaHomeAfterWarnings', 'Get-ConnectorState', 'Get-KeytabRepairPlan', 'Invoke-CertificateRepair')
         wrapper = @('Get-PathRule', 'Get-ConnectorProducts', 'Get-PathDataProblem', 'Get-GateDecision', 'Select-JavaEntries', 'Get-RestartSigns', 'Get-RestartDecision', 'Wait-ConnectorGone', 'Get-Leftovers', 'Get-JavaHomeInfo', 'Get-JavaHomeBeforeWarnings', 'Write-RouteBNotes', 'Read-UpgradeMarker', 'Write-UpgradeMarker',
             'Test-InsideFolder', 'Get-RenamesBeforeText', 'Test-IsLink', 'Get-AccountText', 'Get-MarkerFolderProblems', 'Get-MarkerFolder', 'Get-WindowsBuild',
-            'Get-MachinePathPlan', 'Open-MachineEnvironmentKey', 'Test-MachinePathFolder', 'Get-MachinePathPlanHere', 'Remove-StaleMachinePath', 'Write-MachinePathDryRun') }
+            'Get-MachinePathPlan', 'Open-MachineEnvironmentKey', 'Test-MachinePathFolder', 'Get-MachinePathPlanHere', 'Remove-StaleMachinePath', 'Write-MachinePathDryRun',
+            'Expand-MachineText', 'Get-WarningsAfterInstall', 'Update-WarningsAfterInstall') }
     foreach ($of in $new.Keys) {
         $tk = $null; $pe = $null
         $null = [System.Management.Automation.Language.Parser]::ParseInput((Get-FnText $of $new[$of]), [ref]$tk, [ref]$pe)
@@ -7794,10 +7824,13 @@ Invoke-TestCase '1.7.0 (2026-12-15): route B''s leftover line for a machine Path
         $left = @(Get-Leftovers -Folder 'C:\Program Files\Workspace ONE Access')
         Assert-Equal (@($left | ForEach-Object { $_.Text }) -join ' | ') 'Left after the uninstall: the machine Path entry C:\Program Files\Workspace ONE Access\OpenJDK/bin points at a folder that does not exist (removed after a good install if that folder is still missing then). | Left after the uninstall: the machine Path entry %WS1HOME%\bin points at a folder that does not exist (left as it is: it is written with a variable).' 'the Path entry lines'
         Assert-Equal ($opened -join ',') 'open False,close' 'the key opened for reading only, and closed'
+        # (1.7.0, 2026-12-16: each also says what it is about, for the check after the install)
+        Assert-Equal (@($left | ForEach-Object { "$($_.Kind)|$($_.Subject)" }) -join ' / ') 'path|C:\Program Files\Workspace ONE Access\OpenJDK/bin / pathvar|%WS1HOME%\bin' 'the Path entry lines: Kind and Subject'
     } finally { Remove-Item Env:WS1HOME -ErrorAction SilentlyContinue }
     $there.Folder = $true
     $left = @(Get-Leftovers -Folder 'C:\Program Files\Workspace ONE Access')
     Assert-Equal (@($left | ForEach-Object { $_.Text })[0]) 'Left after the uninstall: the folder C:\Program Files\Workspace ONE Access (left as it is).' 'the folder line, unchanged'
+    Assert-Equal "$($left[0].Kind)|$($left[0].Subject)" 'folder|C:\Program Files\Workspace ONE Access' 'the folder line: Kind and Subject'
 }
 Invoke-TestCase '1.7.0 (2026-12-15): the helper copies the machine Path entries the wrapper removed (PathRemoved) into its result, and so into result.json; none from a wrapper before that, and none on a dry run' {
     $paths = ConvertTo-WireData (Get-PathData)
@@ -7818,6 +7851,236 @@ Invoke-TestCase '1.7.0 (2026-12-15): the helper copies the machine Path entries 
     Assert-True ($r.Result.Status -eq 'DryRunPassed' -and $null -ne $r.Result.PSObject.Properties['PathRemoved'] -and @($r.Result.PathRemoved).Count -eq 0) "a dry run: an empty list: $($r.Result.Status)"
     # the helper's own text: the field set at the start of the run and copied from the wrapper's object
     Assert-True ($helperText.Contains('JavaLeft=@(); PathRemoved=@(); Warnings=@() }') -and $helperText.Contains('$result.PathRemoved = @(@($wrapperSaid.PathRemoved) | Where-Object { $_ } | ForEach-Object { [string]$_ })')) 'the helper sets PathRemoved in every result of its main run'
+}
+
+# ================================================================ 1.7.0: the warnings checked again after a good install (unit cases)
+# Seen in the lab's route B run of 2026-12-15: the summary, its CSV and result.json kept the warnings
+# said before the install (the machine JAVA_HOME the installer set again, the old OpenJDK/bin Path
+# entry the run removed) as if they were still open. The owner's request of 2026-12-16: after an
+# install that ended well the wrapper checks them again (Get-WarningsAfterInstall, pure; here with
+# stand-ins for its tests and its expansion), and its result keeps only what is still so.
+Invoke-TestCase '1.7.0 (2026-12-16): after a good install Get-WarningsAfterInstall keeps only what is still so, in the words of now' {
+    . ([scriptblock]::Create((Get-FnText wrapper @('Test-InsideFolder', 'Get-WarningsAfterInstall'))))
+    $root = 'C:\Program Files\Access Connector'; $old = 'C:\Program Files\Workspace ONE Access'
+    $newJdk = "$root\OpenJDK"; $oldJdk = "$old\OpenJDK"; $entry = "$oldJdk/bin"
+    $acct = 'EXAMPLE\svc-access'
+    $asked = @{ Path = [System.Collections.Generic.List[string]]::new(); Folder = [System.Collections.Generic.List[string]]::new(); Expand = [System.Collections.Generic.List[string]]::new() }
+    $fs = @{ Path = @(); Folder = @(); PathThrows = $false; FolderThrows = $false; ExpandThrows = $false; Expanded = @{} }
+    $stPath = { param($x) $asked.Path.Add([string]$x); if ($fs.PathThrows) { throw 'made up' }; @($fs.Path) -contains $x }
+    $stFolder = { param($x) $asked.Folder.Add([string]$x); if ($fs.FolderThrows) { throw 'made up' }; @($fs.Folder) -contains $x }
+    $stExpand = { param($x) $asked.Expand.Add([string]$x); if ($fs.ExpandThrows) { throw 'made up' }; $(if ($fs.Expanded.ContainsKey($x)) { $fs.Expanded[$x] } else { $x }) }
+    $reset = { foreach ($k in 'Path', 'Folder', 'Expand') { $asked[$k].Clear() }; $fs.Path = @(); $fs.Folder = @(); $fs.PathThrows = $false; $fs.FolderThrows = $false; $fs.ExpandThrows = $false; $fs.Expanded = @{} }
+    $nowOf = { param([string]$Machine, [bool]$MachineExists, $Accounts) [pscustomobject]@{ Machine = $Machine; MachineExists = $MachineExists; Accounts = @($Accounts | Where-Object { $_ }) } }
+    $acctNow = { param([string]$Value, [bool]$Exists = $true, [bool]$Readable = $true, [string]$Account = $acct) [pscustomobject]@{ Account = $Account; Sid = 'S-1-5-21-1-2-3-1001'; Readable = $Readable; Value = $Value; Exists = $Exists } }
+    $check = { param($Left, $JavaSaid, $Now, $PathText, [string[]]$Removed, [string]$Root)
+        Get-WarningsAfterInstall -Left @($Left) -JavaSaid @($JavaSaid) -Now $Now -PathText $PathText -Removed @($Removed) -Root $Root -PathExists $stPath -FolderExists $stFolder -Expand $stExpand }
+    $saidOf = { param($R) @($R.Said | ForEach-Object { "$($_.Level)|$($_.Text)|$(@($_.Commands) -join '/')" }) -join ' || ' }
+    $mCmd = '    reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v JAVA_HOME'
+    $aCmds = "    runas /user:$acct cmd.exe/    reg query HKCU\Environment /v JAVA_HOME/    reg delete HKCU\Environment /v JAVA_HOME /f/    then restart the server."
+    $fix = 'This tool does not change it. To check and fix it on the connector:'
+    # what route B said before the install (Get-Leftovers, Get-JavaHomeBeforeWarnings), made up as they make them
+    $lJava = [pscustomobject]@{ Text = "Left after the uninstall: the machine JAVA_HOME $oldJdk points at a folder without bin\java.exe; the new installer sets it again."; Screen = $true; Kind = 'javahome'; Subject = $oldJdk }
+    $lPath = [pscustomobject]@{ Text = "Left after the uninstall: the machine Path entry $entry points at a folder that does not exist (removed after a good install if that folder is still missing then)."; Screen = $true; Kind = 'path'; Subject = $entry }
+    $lVar = [pscustomobject]@{ Text = 'Left after the uninstall: the machine Path entry %JAVA_HOME%\bin points at a folder that does not exist (left as it is: it is written with a variable).'; Screen = $true; Kind = 'pathvar'; Subject = '%JAVA_HOME%\bin' }
+    $lFolder = { param([string]$F) [pscustomobject]@{ Text = "Left after the uninstall: the folder $F (left as it is)."; Screen = $true; Kind = 'folder'; Subject = $F } }
+    $lJdk = { param([string]$F) [pscustomobject]@{ Text = "Left after the uninstall: the OpenJDK folder $F\OpenJDK (left as it is)."; Screen = $false; Kind = 'openjdk'; Subject = "$F\OpenJDK" } }
+    $wMachine = [pscustomobject]@{ Text = "The machine JAVA_HOME is $oldJdk, inside the folder this change removes. (made up)"; Commands = @($mCmd); Line = "JAVA_HOME of the machine is ${oldJdk}: check it (see the run log)"; Account = '' }
+    $wAcct = { param([string]$Value = $oldJdk, [string]$Account = $acct) [pscustomobject]@{ Text = '(made up)'; Commands = @(); Line = "JAVA_HOME of $Account is ${Value}: check it (see the run log)"; Account = $Account } }
+    $okMachine = "OK|After the install: the machine JAVA_HOME is $newJdk, and bin\java.exe is there.|"
+    $mLine = { param([string]$V) "JAVA_HOME of the machine is ${V}: check it (see the run log)" }
+    # (a) the B2 replay: the installer set the machine JAVA_HOME in the new folder, the run removed the Path entry
+    & $reset
+    $r = & $check @($lJava, $lPath) @($wMachine) (& $nowOf $newJdk $true @()) 'C:\Windows;C:\Program Files\Access Connector\OpenJDK/bin' @($entry) $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(@($r.JavaHomeWarnings).Count)" '0|0' '(a) the B2 replay: both lists empty'
+    Assert-Equal (& $saidOf $r) $okMachine '(a) the B2 replay: the machine OK line only (the Path entry removed by this run: no line)'
+    # (b) the machine value now the old folder, missing
+    $r = & $check @($lJava) @($wMachine) (& $nowOf $oldJdk $false @()) $null @() $root
+    Assert-Equal (@($r.JavaHomeWarnings) -join ' / ') (& $mLine $oldJdk) '(b) the old folder, missing: its one-line form'
+    Assert-Equal (& $saidOf $r) "WARN|After the install: the machine JAVA_HOME is $oldJdk. No bin\java.exe is there, so the connector services cannot start Java. Check it with:|$mCmd" '(b) the WARN and the reg query command'
+    Assert-Equal @($r.Leftovers).Count 0 '(b) the leftover line itself goes'
+    # (c) bin\java.exe there, outside the connector's folder
+    $r = & $check @($lJava) @($wMachine) (& $nowOf 'C:\Program Files\Java\jdk-17' $true @()) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings) -join ' / ')|$(& $saidOf $r)" ((& $mLine 'C:\Program Files\Java\jdk-17') + "|WARN|After the install: the machine JAVA_HOME is C:\Program Files\Java\jdk-17, outside the connector's folder C:\Program Files\Access Connector, so the connector services start that Java, not the connector's. Check it with:|$mCmd") '(c) outside the connector''s folder'
+    # (d) no value
+    $r = & $check @() @($wMachine) (& $nowOf '' $false @()) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings) -join ' / ')|$(& $saidOf $r)" "JAVA_HOME of the machine is not set: check it (see the run log)|WARN|After the install: the machine JAVA_HOME is not set, so the connector services cannot start Java. Check it with:|$mCmd" '(d) not set'
+    # (e) the leftover line only, nothing said before: dropped when good, one machine line when not
+    $r = & $check @($lJava) @() (& $nowOf $newJdk $true @()) $null @() $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(@($r.JavaHomeWarnings).Count)|$(& $saidOf $r)" "0|0|$okMachine" '(e) the leftover only, good now'
+    $r = & $check @($lJava) @() (& $nowOf $oldJdk $false @()) $null @() $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(@($r.JavaHomeWarnings) -join ' / ')|$(@($r.Said).Count)" ('0|' + (& $mLine $oldJdk) + '|1') '(e) the leftover only, bad now: one machine line'
+    # (f) the machine said twice (the leftover and the earlier warning): judged once
+    $r = & $check @($lJava) @($wMachine) (& $nowOf $oldJdk $false @()) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings).Count)|$(@($r.Said).Count)" '1|1' '(f) the machine judged once'
+    # (g) a literal Path entry still there, its folder missing, matched quoted and in another letter case
+    & $reset
+    $r = & $check @($lPath) @() (& $nowOf '' $false @()) ('C:\Windows;"' + $entry.ToUpperInvariant() + '"') @() $root
+    $still = "Left after the uninstall: the machine Path entry $entry points at a folder that does not exist (not removed: see the run log)."
+    $stillSaid = "WARN|After the install: the machine Path entry $entry still points at a folder that does not exist; it was not removed.|"
+    Assert-Equal "$(@($r.Leftovers) -join ' / ')|$(& $saidOf $r)" "$still|$stillSaid" '(g) still there, its folder missing: reworded, with the WARN'
+    Assert-Equal ($asked.Path -join ',') $entry '(g) the folder of the entry as written is tested'
+    $fs.PathThrows = $true
+    $r = & $check @($lPath) @() (& $nowOf '' $false @()) "C:\Windows;$entry" @() $root
+    Assert-Equal "$(@($r.Leftovers) -join ' / ')|$(& $saidOf $r)" "$still|$stillSaid" '(g) a test that throws counts as missing'
+    # (h) its folder exists again
+    & $reset; $fs.Path = @($entry)
+    $r = & $check @($lPath) @() (& $nowOf '' $false @()) "C:\Windows;$entry" @() $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(& $saidOf $r)" "0|OK|After the install: the folder of the machine Path entry $entry is there again.|" '(h) its folder there again'
+    # (i) gone: removed by this run (also given quoted): no line; gone otherwise: its OK line
+    & $reset
+    $r = & $check @($lPath) @() (& $nowOf '' $false @()) 'C:\Windows' @("`"$entry`"") $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(@($r.Said).Count)|$($asked.Path.Count)" '0|0|0' '(i) removed by this run: no line, nothing tested'
+    $r = & $check @($lPath) @() (& $nowOf '' $false @()) 'C:\Windows' @() $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(& $saidOf $r)" "0|OK|After the install: the machine Path entry $entry is no longer there.|" '(i) gone, not by this run'
+    # (j) the Path not read: every Path line kept word for word, nothing said or tested
+    $r = & $check @($lPath, $lVar) @() (& $nowOf '' $false @()) $null @() $root
+    Assert-Equal "$(@($r.Leftovers) -join ' / ')|$(@($r.Said).Count)|$($asked.Path.Count)|$($asked.Expand.Count)" "$($lPath.Text) / $($lVar.Text)|0|0|0" '(j) the Path not read'
+    # (k) an entry written with a variable: expanded with the machine's values now, then tested
+    & $reset; $fs.Expanded = @{ '%JAVA_HOME%\bin' = "$newJdk\bin" }; $fs.Path = @("$newJdk\bin")
+    $r = & $check @($lVar) @() (& $nowOf '' $false @()) "C:\Windows;%JAVA_HOME%\bin" @() $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(& $saidOf $r)" '0|OK|After the install: the machine Path entry %JAVA_HOME%\bin points at a folder that exists now.|' '(k) its folder exists now'
+    Assert-Equal "$($asked.Expand -join ',')|$($asked.Path -join ',')" "%JAVA_HOME%\bin|$newJdk\bin" '(k) the expansion is what is tested'
+    $fs.Path = @()
+    $r = & $check @($lVar) @() (& $nowOf '' $false @()) "C:\Windows;%JAVA_HOME%\bin" @() $root
+    Assert-Equal "$(@($r.Leftovers) -join ' / ')|$(@($r.Said).Count)" "$($lVar.Text)|0" '(k) its folder missing: kept word for word, no line'
+    & $reset; $fs.ExpandThrows = $true
+    $r = & $check @($lVar) @() (& $nowOf '' $false @()) "C:\Windows;%JAVA_HOME%\bin" @() $root
+    Assert-Equal "$(@($r.Leftovers) -join ' / ')|$(@($r.Said).Count)|$($asked.Path.Count)" "$($lVar.Text)|0|0" '(k) the expansion throws: kept word for word'
+    & $reset
+    $r = & $check @($lVar) @() (& $nowOf '' $false @()) 'C:\Windows' @() $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(& $saidOf $r)" '0|OK|After the install: the machine Path entry %JAVA_HOME%\bin is no longer there.|' '(k) gone: dropped'
+    # (l) the folder and its OpenJDK folder
+    & $reset
+    $r = & $check @((& $lFolder $root), (& $lJdk $root)) @() (& $nowOf '' $false @()) $null @() $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(& $saidOf $r)|$($asked.Folder.Count)" "0|OK|After the install: $root is the connector's folder again.||0" '(l) the connector''s folder again: one OK line'
+    $fs.Folder = @($old, "$old\OpenJDK")
+    $r = & $check @((& $lFolder $old), (& $lJdk $old)) @() (& $nowOf '' $false @()) $null @() $root
+    Assert-Equal "$(@($r.Leftovers) -join ' / ')|$(@($r.Said).Count)" "$((& $lFolder $old).Text) / $((& $lJdk $old).Text)|0" '(l) still there, another folder: kept'
+    $fs.Folder = @()
+    $r = & $check @((& $lFolder $old), (& $lJdk $old)) @() (& $nowOf '' $false @()) $null @() $root
+    Assert-Equal "$(@($r.Leftovers).Count)|$(& $saidOf $r)" "0|OK|After the install: $old is no longer there.| || OK|After the install: $old\OpenJDK is no longer there.|" '(l) gone: each dropped with its line'
+    $fs.FolderThrows = $true
+    $r = & $check @((& $lFolder $old)) @() (& $nowOf '' $false @()) $null @() $root
+    Assert-Equal "$(@($r.Leftovers) -join ' / ')|$(@($r.Said).Count)" "$((& $lFolder $old).Text)|0" '(l) a test that throws: kept'
+    # (m) the service accounts warned of, read again
+    & $reset
+    $r = & $check @() @((& $wAcct)) (& $nowOf $newJdk $true @((& $acctNow $newJdk))) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings).Count)|$(& $saidOf $r)" "0|OK|After the install: JAVA_HOME of the service account $acct is $newJdk, and bin\java.exe is there.|" '(m) the value in the new folder: dropped'
+    $r = & $check @() @((& $wAcct)) (& $nowOf $newJdk $true @((& $acctNow ''))) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings).Count)|$(& $saidOf $r)" "0|OK|After the install: the service account $acct has no JAVA_HOME of its own.|" '(m) no value of its own: dropped'
+    $r = & $check @() @((& $wAcct 'C:\Program Files\Java\jre8')) (& $nowOf $newJdk $true @((& $acctNow 'C:\Program Files\Java\jre8'))) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings) -join ' / ')|$(& $saidOf $r)" "JAVA_HOME of $acct is C:\Program Files\Java\jre8: check it (see the run log)|WARN|After the install: JAVA_HOME of the service account $acct is C:\Program Files\Java\jre8. It wins over the machine value, so a service that runs as this account uses that Java, not the connector's. $fix|$aCmds" '(m) a Java outside the connector''s folder: kept, It wins'
+    $r = & $check @() @((& $wAcct)) (& $nowOf $newJdk $true @((& $acctNow $oldJdk $false))) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings) -join ' / ')|$(& $saidOf $r)" "JAVA_HOME of $acct is ${oldJdk}: check it (see the run log)|WARN|After the install: JAVA_HOME of the service account $acct is $oldJdk. No bin\java.exe is there, and a service that runs as this account does not start. $fix|$aCmds" '(m) no bin\java.exe: kept, with the four commands'
+    $unread = "WARN|After the install: JAVA_HOME of the service account $acct could not be read (its profile is not loaded). If a service does not start, check it:|$aCmds"
+    $r = & $check @() @((& $wAcct)) (& $nowOf $newJdk $true @((& $acctNow '' $false $false))) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings) -join ' / ')|$(& $saidOf $r)" "$((& $wAcct).Line)|$unread" '(m) not readable now: the earlier line word for word'
+    $r = & $check @() @((& $wAcct)) (& $nowOf $newJdk $true @()) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings) -join ' / ')|$(& $saidOf $r)" "$((& $wAcct).Line)|$unread" '(m) not read now at all: the earlier line word for word'
+    $wUnread = [pscustomobject]@{ Text = '(made up)'; Commands = @(); Line = "JAVA_HOME of $acct could not be read"; Account = $acct }
+    $r = & $check @() @($wUnread) (& $nowOf $newJdk $true @((& $acctNow $newJdk))) $null @() $root
+    Assert-Equal "$(@($r.JavaHomeWarnings).Count)|$(@($r.Said | Where-Object { $_.Level -eq 'OK' }).Count)" '0|1' '(m) could not be read before, readable and good now: dropped'
+    $r = & $check @() @((& $wAcct)) (& $nowOf $newJdk $true @((& $acctNow 'D:\Java\gone' $false))) $null @() $root
+    Assert-Equal (@($r.JavaHomeWarnings) -join ' / ') "JAVA_HOME of $acct is D:\Java\gone: check it (see the run log)" '(m) another bad value now: the line names the value now'
+    # (n) the order: leftovers as said; accounts as said; the machine line last
+    & $reset; $fs.Folder = @($old)
+    $other = 'EXAMPLE\svc-other'
+    $r = & $check @((& $lFolder $old), $lPath, $lJava) @((& $wAcct), $wMachine, (& $wAcct $oldJdk $other)) (& $nowOf $oldJdk $false @((& $acctNow $oldJdk $false), (& $acctNow 'C:\Program Files\Java\jre8' $true $true $other))) "C:\Windows;$entry" @() $root
+    Assert-Equal (@($r.Leftovers) -join ' / ') "$((& $lFolder $old).Text) / $still" '(n) the leftovers in the order said'
+    Assert-Equal (@($r.JavaHomeWarnings) -join ' / ') "JAVA_HOME of $acct is ${oldJdk}: check it (see the run log) / JAVA_HOME of $other is C:\Program Files\Java\jre8: check it (see the run log) / $(& $mLine $oldJdk)" '(n) the accounts in the order said, the machine last'
+    Assert-Equal (@($r.Said | ForEach-Object { $_.Level }) -join ',') 'WARN,WARN,WARN,WARN' '(n) the lines'
+    Assert-True ($r.Said[0].Text -like '*Path entry*' -and $r.Said[1].Text -like "*$acct is*" -and $r.Said[2].Text -like "*$other is*" -and $r.Said[3].Text -like '*the machine JAVA_HOME*') "(n) the lines in that order: $(& $saidOf $r)"
+    # (o) an object without Kind: kept
+    $r = & $check @([pscustomobject]@{ Text = 'Left after the uninstall: something else (made up).' }) @() (& $nowOf '' $false @()) 'C:\Windows' @() $root
+    Assert-Equal "$(@($r.Leftovers) -join ' / ')|$(@($r.Said).Count)" 'Left after the uninstall: something else (made up).|0' '(o) an object without Kind: kept'
+    # (p) pure: no read of its own
+    Assert-True ((Get-FnText wrapper @('Get-WarningsAfterInstall')) -notmatch '(?i)Test-Path|Get-Item|Get-ItemProperty|Registry|\$env:|\[Environment\]') 'Get-WarningsAfterInstall reads nothing itself'
+}
+Invoke-TestCase '1.7.0 (2026-12-16): Expand-MachineText expands each %NAME% with the machine''s value now, else this process''s (on this Mac the Machine target returns nothing, so the process value set here is used); an unknown name stays as written; two in one entry both expand; a quoted value is trimmed' {
+    . ([scriptblock]::Create((Get-FnText wrapper @('Expand-MachineText'))))
+    $env:ACU_TEST_JH = 'C:\Program Files\Access Connector\OpenJDK'; $env:ACU_TEST_Q = ' "C:\Program Files\Access Connector" '; $env:ACU_TEST_SUB = 'OpenJDK'
+    try {
+        Assert-Equal (Expand-MachineText '%ACU_TEST_JH%\bin') 'C:\Program Files\Access Connector\OpenJDK\bin' 'a process variable'
+        Assert-Equal (Expand-MachineText '%ACU_TEST_NOT_SET_X%\bin') '%ACU_TEST_NOT_SET_X%\bin' 'an unknown name stays as written'
+        Assert-Equal (Expand-MachineText '%ACU_TEST_Q%\%ACU_TEST_SUB%\bin') 'C:\Program Files\Access Connector\OpenJDK\bin' 'two variables in one entry; a quoted value trimmed'
+        Assert-Equal (Expand-MachineText 'C:\Tools;%ACU_TEST_JH%') 'C:\Tools;C:\Program Files\Access Connector\OpenJDK' 'text around it stays'
+        Assert-Equal "$(Expand-MachineText 'C:\Tools')|$(Expand-MachineText '')|$(Expand-MachineText '50%')" 'C:\Tools||50%' 'no variable'
+    } finally { Remove-Item Env:ACU_TEST_JH, Env:ACU_TEST_Q, Env:ACU_TEST_SUB -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase '1.7.0 (2026-12-16): the helper''s Get-JavaHomeInfo tests bin\java.exe with the value trimmed of spaces and double quotes, as the installer script does, for the machine and for a service account; its Value stays as read' {
+    . ([scriptblock]::Create((Get-FnText helper 'Get-JavaHomeInfo')))
+    # (the stand-ins' values are not named $mv or $v, variables of the function itself; V: the
+    # machine's value, A: the service account's own, its profile loaded under the SID made up here)
+    $jhValue = @{ V = '"C:\Program Files\Access Connector\OpenJDK"'; A = '' }
+    function Get-ItemProperty { param($LiteralPath, $Name, $ErrorAction) if ([string]$LiteralPath -clike 'Registry::HKEY_USERS\*') { [pscustomobject]@{ JAVA_HOME = $jhValue.A } } else { [pscustomobject]@{ JAVA_HOME = $jhValue.V } } }
+    function Test-Path { param($LiteralPath) [string]$LiteralPath -ceq 'C:\Program Files\Access Connector\OpenJDK\bin\java.exe' -or [string]$LiteralPath -ceq 'Registry::HKEY_USERS\S-1-5-21-1-2-3-1001' }
+    function New-Object { param($TypeName, $ArgumentList) $o = [pscustomobject]@{ Of = [string]$ArgumentList }; $o | Add-Member -MemberType ScriptMethod -Name Translate -Value { param($To) [pscustomobject]@{ Value = 'S-1-5-21-1-2-3-1001' } }; $o }
+    $i = Get-JavaHomeInfo -Accounts @()
+    Assert-Equal "$($i.Machine.Value)|$($i.Machine.Exists)" '"C:\Program Files\Access Connector\OpenJDK"|True' 'a quoted value'
+    $jhValue.V = ' C:\Program Files\Access Connector\OpenJDK\ '
+    $i = Get-JavaHomeInfo -Accounts @()
+    Assert-Equal "$($i.Machine.Value)|$($i.Machine.Exists)" ' C:\Program Files\Access Connector\OpenJDK\ |True' 'spaces and a trailing backslash'
+    $jhValue.V = 'C:\Program Files\Workspace ONE Access\OpenJDK'
+    $i = Get-JavaHomeInfo -Accounts @()
+    Assert-Equal "$($i.Machine.Value)|$($i.Machine.Exists)" 'C:\Program Files\Workspace ONE Access\OpenJDK|False' 'no bin\java.exe there'
+    # a service account's own value: the same test (the built-in account left out)
+    $acctOf = { param([string]$Own) $jhValue.A = $Own; $i = Get-JavaHomeInfo -Accounts @('EXAMPLE\svc-access', 'NT AUTHORITY\LocalService'); "$(@($i.Accounts).Count)|$(@($i.Accounts)[0].Account)|$(@($i.Accounts)[0].Readable)|$(@($i.Accounts)[0].Value)|$(@($i.Accounts)[0].Exists)" }
+    Assert-Equal (& $acctOf '"C:\Program Files\Access Connector\OpenJDK"') '1|EXAMPLE\svc-access|True|"C:\Program Files\Access Connector\OpenJDK"|True' 'a service account: a quoted value'
+    Assert-Equal (& $acctOf ' C:\Program Files\Access Connector\OpenJDK\ ') '1|EXAMPLE\svc-access|True| C:\Program Files\Access Connector\OpenJDK\ |True' 'a service account: spaces and a trailing backslash'
+    Assert-Equal (& $acctOf 'C:\Program Files\Workspace ONE Access\OpenJDK') '1|EXAMPLE\svc-access|True|C:\Program Files\Workspace ONE Access\OpenJDK|False' 'a service account: no bin\java.exe there'
+}
+Invoke-TestCase '1.7.0 (2026-12-16, review): the wrapper''s Get-JavaHomeInfo tells a service account with no JAVA_HOME of its own (its Environment key without the value, or no such key while the profile is loaded) from one whose value could not be read (access refused, or the profile unloaded since): only the second is not Readable, and after a good install Get-WarningsAfterInstall keeps its line as said' {
+    . ([scriptblock]::Create((Get-FnText wrapper @('Get-JavaHomeInfo', 'Test-InsideFolder', 'Get-WarningsAfterInstall'))))
+    # (the stand-ins read only $wjReg and $wjHive, which the functions do not use; Hive: the answers
+    # of the next looks at the profile's hive, $true when none is left)
+    $wjHive = 'Registry::HKEY_USERS\S-1-5-21-1-2-3-1001'
+    $wjReg = @{ Env = 'value'; Value = ''; Hive = [System.Collections.Generic.List[bool]]::new(); Asked = [System.Collections.Generic.List[string]]::new(); Closed = [System.Collections.Generic.List[string]]::new() }
+    function New-Object { param($TypeName, $ArgumentList) $o = [pscustomobject]@{ Of = [string]$ArgumentList }; $o | Add-Member -MemberType ScriptMethod -Name Translate -Value { param($To) [pscustomobject]@{ Value = 'S-1-5-21-1-2-3-1001' } }; $o }
+    function Get-ItemProperty { param($LiteralPath, $Name, $ErrorAction) throw 'no machine value (made up)' }
+    function Test-Path { param($LiteralPath)
+        if ([string]$LiteralPath -ceq $wjHive) { $wjReg.Asked.Add('hive'); if ($wjReg.Hive.Count) { $h = $wjReg.Hive[0]; $wjReg.Hive.RemoveAt(0); return $h }; return $true }
+        [string]$LiteralPath -ceq 'C:\Program Files\Access Connector\OpenJDK\bin\java.exe' }
+    function Get-Item { param($LiteralPath, $ErrorAction)
+        $wjReg.Asked.Add('key ' + [string]$LiteralPath)
+        if ($wjReg.Env -eq 'nokey') { throw [System.Management.Automation.ItemNotFoundException]::new('Cannot find path (made up).') }
+        if ($wjReg.Env -eq 'denied') { throw [System.Security.SecurityException]::new('Requested registry access is not allowed (made up).') }
+        $k = [pscustomobject]@{ Has = ($wjReg.Env -eq 'value'); Val = [string]$wjReg.Value }
+        $k | Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($N, $D) if ($N -ceq 'JAVA_HOME' -and $this.Has) { $this.Val } else { $D } }
+        $k | Add-Member -MemberType ScriptMethod -Name Close -Value { $wjReg.Closed.Add('closed') }
+        $k }
+    $wjRead = { param([string]$Env, [bool[]]$Hive = @(), [string]$Value = '')
+        $wjReg.Env = $Env; $wjReg.Value = $Value; $wjReg.Hive.Clear(); foreach ($x in $Hive) { $wjReg.Hive.Add($x) }; $wjReg.Asked.Clear(); $wjReg.Closed.Clear()
+        Get-JavaHomeInfo -Accounts @('EXAMPLE\svc-access') }
+    $show = { param($I) $c = @($I.Accounts)[0]; "$($I.Machine)|$(@($I.Accounts).Count)|$($c.Readable)|$($c.Value)|$($c.Exists)" }
+    $i = & $wjRead 'value' @() 'C:\Program Files\Access Connector\OpenJDK'
+    Assert-Equal (& $show $i) '|1|True|C:\Program Files\Access Connector\OpenJDK|True' 'a value of its own'
+    Assert-Equal "$($wjReg.Asked -join ',')|$($wjReg.Closed.Count)" "hive,key $wjHive\Environment|1" 'a value of its own: the hive, then its Environment key, closed'
+    $none = & $wjRead 'none'
+    Assert-Equal (& $show $none) '|1|True||False' 'the Environment key without JAVA_HOME: no value of its own'
+    $i = & $wjRead 'nokey' @($true, $true)
+    Assert-Equal (& $show $i) '|1|True||False' 'no Environment key while the profile is loaded: no value of its own'
+    $i = & $wjRead 'nokey' @($true, $false)
+    Assert-Equal (& $show $i) '|1|False||False' 'no Environment key because the profile was unloaded since: not Readable'
+    $denied = & $wjRead 'denied'
+    Assert-Equal (& $show $denied) '|1|False||False' 'a read refused: not Readable'
+    $i = & $wjRead 'value' @($false) 'C:\Program Files\Access Connector\OpenJDK'
+    Assert-Equal "$(& $show $i)|$($wjReg.Asked -join ',')" '|1|False||False|hive' 'the profile not loaded: not Readable, its key not opened'
+    # after a good install: the account's line said before the install is kept when the read is refused, dropped when it has no value
+    $said = [pscustomobject]@{ Text = '(made up)'; Commands = @(); Line = 'JAVA_HOME of EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK: check it (see the run log)'; Account = 'EXAMPLE\svc-access' }
+    $after = { param($Now) Get-WarningsAfterInstall -Left @() -JavaSaid @($said) -Now $Now -PathText $null -Removed @() -Root 'C:\Program Files\Access Connector' -PathExists { param($x) $false } -FolderExists { param($x) $false } -Expand { param($x) $x } }
+    $r = & $after $denied
+    Assert-Equal "$(@($r.JavaHomeWarnings) -join ' / ')|$(@($r.Said | ForEach-Object { $_.Level + ' ' + $_.Text }) -join ' / ')" "$($said.Line)|WARN After the install: JAVA_HOME of the service account EXAMPLE\svc-access could not be read (its profile is not loaded). If a service does not start, check it:" 'a read refused after the install: the line kept as said, with its WARN'
+    $r = & $after $none
+    Assert-Equal "$(@($r.JavaHomeWarnings).Count)|$(@($r.Said | ForEach-Object { $_.Level + ' ' + $_.Text }) -join ' / ')" '0|OK After the install: the service account EXAMPLE\svc-access has no JAVA_HOME of its own.' 'no value of its own after the install: dropped, with its OK line'
+}
+Invoke-TestCase '1.7.0 (2026-12-16): SUMMARY prints a Success row whose message is empty (every warning put right by the run) with no message line, and the CSV Message empty' {
+    $r1 = [pscustomobject]@{ Tenant = 'TENANT1'; Connector = 'connector1.example.local'; Status = 'Success'; From = '21.08.0.1'; To = '26.05.0.0'; InstallerExit = 0; PatchExit = 0; Message = '' }
+    $s = Invoke-Summary -Rows @($r1) -ResultOf @{ $r1 = [pscustomobject]@{ PatchDue = $false; PatchApplied = $true; After = $null } }
+    $mine = @($s.Out | Where-Object { $_ -like '*connector1.example.local*' })
+    Assert-True ($mine.Count -eq 1 -and $mine[0].StartsWith('<ok>    connector1.example.local') -and $mine[0].EndsWith('21.08.0.1 -> 26.05.0.0')) "the row: $($s.Out -join ' | ')"
+    $at = [array]::IndexOf(@($s.Out), $mine[0])
+    Assert-True ($at -ge 0 -and ($at + 1 -ge @($s.Out).Count -or -not ([string]@($s.Out)[$at + 1]).StartsWith('<ok>      '))) "no message line under the row: $($s.Out -join ' | ')"
+    Assert-True ($s.Exit -eq 0 -and $s.Csv[1].EndsWith(',""')) "the CSV row: Message empty: $($s.Csv[1])"
 }
 
 # ================================================================ the real script (not on Windows)
@@ -8898,7 +9161,15 @@ function global:Get-WfServices {
         $gone = ($st.RemovedAt -ge 0 -and @($global:WfFx.Remove) -contains $_.Name -and [int]$global:WfFx.GoneAfterSec -ge 0 -and ($st.Fake - $st.RemovedAt) -ge [int]$global:WfFx.GoneAfterSec)
         -not $gone } | ForEach-Object { [pscustomobject]@{ Name = $_.Name; State = [string]$st.Status[$_.Name]; StartName = $_.StartName; PathName = $_.PathName } }) }
 function global:Get-WfSigns { param([string]$Folder) $global:WfCalls.Add("signs $Folder"); $s = $(if ($global:WfState.RemovedAt -ge 0) { $global:WfFx.SignsAfter } else { $global:WfFx.SignsBefore }); [pscustomobject]@{ Cbs = [bool]$s.Cbs; Renames = @($s.Renames | Where-Object { $_ }) } }
-function global:Get-WfJavaHome { param([string[]]$Accounts) $j = $global:WfFx.JavaHome; [pscustomobject]@{ Machine = [string]$j.Machine; MachineExists = [bool]$j.MachineExists; Accounts = @(@($j.Accounts) | Where-Object { $_ } | ForEach-Object { [pscustomobject]$_ }) } }
+# JAVA_HOME as the server has it at each phase (1.7.0, 2026-12-16): JavaHomeAfter once the installer
+# ended well (JavaHomeAfterThrows: the read throws then), else JavaHomeAfterUninstall once the
+# connector was uninstalled, else JavaHome; a fixture without these keys answers JavaHome throughout.
+function global:Get-WfJavaHome { param([string[]]$Accounts)
+    $fx = $global:WfFx; $st = $global:WfState; $j = $fx.JavaHome
+    if ($st.Installed -and $fx.JavaHomeAfterThrows) { throw 'JAVA_HOME could not be read (made up).' }
+    if ($st.Installed -and $fx.ContainsKey('JavaHomeAfter') -and $null -ne $fx.JavaHomeAfter) { $j = $fx.JavaHomeAfter }
+    elseif ($st.RemovedAt -ge 0 -and $fx.ContainsKey('JavaHomeAfterUninstall') -and $null -ne $fx.JavaHomeAfterUninstall) { $j = $fx.JavaHomeAfterUninstall }
+    [pscustomobject]@{ Machine = [string]$j.Machine; MachineExists = [bool]$j.MachineExists; Accounts = @(@($j.Accounts) | Where-Object { $_ } | ForEach-Object { [pscustomobject]$_ }) } }
 function global:Get-WfConnRoot { param([string]$Generation) $global:WfFx.ConnRoot }
 function global:Get-WfBuild { if ($global:WfFx.ContainsKey('WindowsBuild')) { [int]$global:WfFx.WindowsBuild } else { 20348 } }
 # The machine environment key as a model: MachinePath of the fixture (the raw value; none: no Path
@@ -8945,6 +9216,7 @@ function global:Start-Process { param($FilePath, $ArgumentList, [switch]$Wait, [
         return [pscustomobject]@{ ExitCode = $exit } }
     $global:WfCalls.Add('installer ' + (Split-Path -Leaf ([string]$FilePath)))
     $exit = [int]$global:WfFx.InstallExit
+    if ($exit -in 0, 3010, 1641) { $st.Installed = $true }
     $after = $(if ($exit -in 0, 3010, 1641) { $global:WfFx.AfterInstall } else { $global:WfFx.AfterFailed })
     if ($null -ne $after) {
         $st.Entries.Clear(); foreach ($e in @($after.Entries)) { if ($e) { $st.Entries.Add($e) } }
@@ -9302,6 +9574,16 @@ Invoke-TestCase '1.7.0 (contract 7, cases 46 and 47; 4.9): JAVA_HOME before the 
     Assert-True ((Test-WfLine $r '    runas /user:EXAMPLE\svc-access cmd.exe') -and (Test-WfLine $r '    reg delete HKCU\Environment /v JAVA_HOME /f')) 'case 47: the commands'
     Assert-Equal (@($r.Result.JavaHomeWarnings) -join ' | ') 'JAVA_HOME of EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK: check it (see the run log)' 'case 47: JavaHomeWarnings'
     Assert-True ($r.RunLog.IndexOf("After this step the connector's Java is in another folder") -lt $r.RunLog.IndexOf('Stopping connector services before install...')) 'case 47: said while the services still run'
+    # (1.7.0, 2026-12-16) checked again after the install: the account's value in the new folder is
+    # dropped with its OK line; the old folder, missing then, is kept with the WARN
+    $f2 = @{} + $f; $f2.JavaHomeAfter = (& $acct 'C:\Program Files\Access Connector\OpenJDK')
+    $r = Invoke-WrapperFlow -Fixture $f2 -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe' -Params @{ Services = @('DirectorySyncService') }
+    Assert-True ($r.Exit -eq 0 -and @($r.Result.JavaHomeWarnings).Count -eq 0 -and (Test-WfLine $r '[OK   ] After the install: JAVA_HOME of the service account EXAMPLE\svc-access is C:\Program Files\Access Connector\OpenJDK, and bin\java.exe is there.')) "case 47, the value in the new folder after the install: $($r.RunLog)"
+    Assert-True (Test-WfLine $r "JAVA_HOME of the service account EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK. After this step the connector's Java is in another folder") 'case 47: the earlier WARN still in the run log'
+    $gone = & $acct 'C:\Program Files\Workspace ONE Access\OpenJDK'; $gone.Accounts[0].Exists = $false; $f2.JavaHomeAfter = $gone
+    $r = Invoke-WrapperFlow -Fixture $f2 -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe' -Params @{ Services = @('DirectorySyncService') }
+    Assert-Equal (@($r.Result.JavaHomeWarnings) -join ' | ') 'JAVA_HOME of EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK: check it (see the run log)' 'case 47, the old folder missing after the install: the line kept'
+    Assert-True ((Test-WfLine $r '[WARN ] After the install: JAVA_HOME of the service account EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK. No bin\java.exe is there, and a service that runs as this account does not start. This tool does not change it. To check and fix it on the connector:') -and ([regex]::Matches($r.RunLog, [regex]::Escape('    runas /user:EXAMPLE\svc-access cmd.exe')).Count -eq 2)) "case 47, the old folder missing: the WARN with its commands: $($r.RunLog)"
     # within one generation, a good value: nothing
     $f = New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -Services @('DirectorySyncService') -More @{ JavaHome = (& $acct 'C:\Program Files\Access Connector\OpenJDK') }
     $f.Services = @((New-WfService 'AccessDirectorySyncService' 'C:\Program Files\Access Connector' -StartName 'EXAMPLE\svc-access'))
@@ -9333,7 +9615,12 @@ Invoke-TestCase '1.7.0 (contract 7, case 26; 4.6, 5.12.5, 5.12.7): route B repor
         $f.JavaHome = @{ Machine = 'C:\Program Files\Java\gone'; MachineExists = $false; Accounts = @() }
         $r2 = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ ForceUninstallAndReinstall = $true; Services = @('DirectorySyncService') }
         $jl = 'Left after the uninstall: the machine JAVA_HOME C:\Program Files\Java\gone points at a folder without bin\java.exe; the new installer sets it again.'
-        Assert-True ($r2.Exit -eq 0 -and (Test-WfLine $r2 $jl) -and @($r2.Result.Leftovers) -contains $jl) "5.12.7: the machine JAVA_HOME left: $($r2.RunLog)"
+        Assert-True ($r2.Exit -eq 0 -and (Test-WfLine $r2 $jl)) "5.12.7: the machine JAVA_HOME left (said as it was): $($r2.RunLog)"
+        # (1.7.0, 2026-12-16: checked again after the install; still missing there (the fixture does not
+        # change it): the leftover line goes, the machine line stays, with the WARN after the install)
+        Assert-True (@($r2.Result.Leftovers) -notcontains $jl) "the leftover line is not kept after the install: $(@($r2.Result.Leftovers) -join ' / ')"
+        Assert-Equal (@($r2.Result.JavaHomeWarnings) -join ' / ') 'JAVA_HOME of the machine is C:\Program Files\Java\gone: check it (see the run log)' 'the machine line after the install'
+        Assert-True (Test-WfLine $r2 'After the install: the machine JAVA_HOME is C:\Program Files\Java\gone. No bin\java.exe is there, so the connector services cannot start Java. Check it with:') "the WARN after the install: $($r2.RunLog)"
         Assert-True (-not ($r2.Calls -match '(?i)setx|JAVA_HOME|reg (add|delete)')) 'JAVA_HOME is not changed'
         $icacls = @($r.Calls | Where-Object { $_ -like 'icacls *' })
         Assert-True ($icacls.Count -ge 1 -and $icacls[0] -like 'icacls *AccessConnectorUpgradeState /inheritance:r /grant:r `*S-1-5-32-544:(OI)(CI)F `*S-1-5-18:(OI)(CI)F /L /Q') "4.6: the lock: $($icacls -join ' | ')"
@@ -9550,11 +9837,171 @@ Invoke-TestCase '1.7.0 (2026-12-15): a machine Path that cannot be changed is on
     Assert-Equal ([regex]::Matches($r.RunLog, 'Could not change the machine Path').Count) 1 'one WARN line'
     Assert-True ($r.MachinePath -ceq $script:LabMachinePath -and @($r.Result.PathRemoved).Count -eq 0 -and $r.RunLog -notmatch 'Removed from the machine Path' -and $r.Audit -notmatch 'pathRemoved' -and @($r.Calls) -contains 'path close') "nothing changed or recorded, the key closed: $($r.Calls -join ', ')"
     Assert-True ($r.Audit -match ' outcome=SUCCESS ' -and $r.RunLog -notmatch '\[ERROR') "not an error: $($r.Audit)"
+    # (1.7.0, 2026-12-16) the failure is also in the result (PathProblem), for the summary; a run with
+    # nothing to report leaves it empty
+    Assert-Equal $r.Result.PathProblem 'Could not change the machine Path: Access is denied (made up). The entries are left as they are.' 'PathProblem: the WARN text'
+    Assert-Equal "[$($r0.Result.PathProblem)]" '[]' 'PathProblem: empty without the failure'
     # the value read back is not the one written: the value before is written back
     $r = Invoke-WrapperFlow -Fixture (New-WfPathFixture -More @{ PathReadBack = 'C:\Tools' }) -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
     Assert-True ($r.Exit -eq 0 -and (Test-WfLine $r '[WARN ] Could not change the machine Path: the value read back is not the one written. The entries are left as they are.')) "read back differs: the WARN line: $($r.RunLog)"
+    Assert-Equal $r.Result.PathProblem 'Could not change the machine Path: the value read back is not the one written. The entries are left as they are.' 'read back differs: PathProblem'
     Assert-Equal (@($r.Calls | Where-Object { $_ -like 'path *' }) -join ',') 'path open write,path write Path ExpandString,path write Path ExpandString,path close' 'read back differs: written, then the value before written back'
     Assert-True ($r.MachinePath -ceq $script:LabMachinePath -and @($r.Result.PathRemoved).Count -eq 0) 'read back differs: the value before again, nothing recorded'
+}
+
+# ---------------------------------------------------------------- 1.7.0 (2026-12-16): the warnings checked again after a good install, on the wrapper's run
+# The lab's route B run of 2026-12-15 (21.08.0.1 to 26.05.0.0, -RemoveJava) made up: before the
+# uninstall the machine JAVA_HOME is the old folder's OpenJDK (bin\java.exe there); the uninstall
+# takes the old folder away (JAVA_HOME then points at a folder without it, and the old OpenJDK/bin
+# Path entry at a folder that does not exist); the installer sets JAVA_HOME in the new folder.
+$script:B2Old = 'C:\Program Files\Workspace ONE Access'; $script:B2Entry = 'C:\Program Files\Workspace ONE Access\OpenJDK/bin'
+function New-WfB2Fixture { param([hashtable]$More = @{})
+    $f = New-WfFixture -Version '21.08.0.1' -More @{ MachinePath = ('C:\Windows;' + $script:B2Entry); Folders = @()
+        JavaHome = @{ Machine = "$($script:B2Old)\OpenJDK"; MachineExists = $true; Accounts = @() }
+        JavaHomeAfterUninstall = @{ Machine = "$($script:B2Old)\OpenJDK"; MachineExists = $false; Accounts = @() }
+        JavaHomeAfter = @{ Machine = 'C:\Program Files\Access Connector\OpenJDK'; MachineExists = $true; Accounts = @() }
+        AfterInstall = @{ Entries = @(@{ Name = 'Access Connector'; Version = '26.5.0.0'; Publisher = 'Omnissa, LLC'; Location = 'C:\Program Files\'; Key = '{99999999-2222-3333-4444-555555555555}' }); Services = @((New-WfService 'AccessDirectorySyncService' 'C:\Program Files\Access Connector' -State 'Stopped'), (New-WfService 'AccessUserAuthService' 'C:\Program Files\Access Connector' -State 'Stopped')) } }
+    foreach ($k in $More.Keys) { $f[$k] = $More[$k] }
+    $f }
+function Invoke-WfB2 { param([hashtable]$Fixture, [hashtable]$Params = @{})
+    $p = @{ ForceUninstallAndReinstall = $true; RemoveJava = $true }; foreach ($k in $Params.Keys) { $p[$k] = $Params[$k] }
+    Invoke-WrapperFlow -Fixture $Fixture -Paths -Installer 'Access-Connector-Installer-26.05.0.0.exe' -Params $p }
+function New-WrapperSaidOf { param($Result)
+    # the helper's view of what a wrapper run left ($global:InstallAccessConnectorResult, read back)
+    New-WrapperSaid @{ Action = [string]$Result.Action; Uninstalled = [bool]$Result.Uninstalled; UninstallExit = $Result.UninstallExit; InstallExit = $Result.InstallExit
+        Leftovers = @(@($Result.Leftovers) | Where-Object { $_ }); JavaHomeWarnings = @(@($Result.JavaHomeWarnings) | Where-Object { $_ }); PathRemoved = @(@($Result.PathRemoved) | Where-Object { $_ }); PathProblem = [string]$Result.PathProblem } }
+$script:B2MachineSaid = "The machine JAVA_HOME is $($script:B2Old)\OpenJDK, inside the folder this change removes. The installer sets the machine value again; if a service does not start afterwards, check it with:"
+$script:B2LeftJava = "Left after the uninstall: the machine JAVA_HOME $($script:B2Old)\OpenJDK points at a folder without bin\java.exe; the new installer sets it again."
+$script:B2LeftPath = "Left after the uninstall: the machine Path entry $($script:B2Entry) points at a folder that does not exist (removed after a good install if that folder is still missing then)."
+$script:B2MachineLine = "JAVA_HOME of the machine is $($script:B2Old)\OpenJDK: check it (see the run log)"
+Invoke-TestCase '1.7.0 (2026-12-16): the wrapper''s run: after a good route B the result keeps only what is still so (the lab route B run of 2026-12-15); the run log keeps every line as said' {
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture)
+    Assert-Equal "$($r.Exit)|$($r.Result.Action)|$($r.Result.InstallExit)|$(@($r.Result.PathRemoved) -join ' / ')" "0|uninstallreinstall|0|$($script:B2Entry)" "the run: $($r.RunLog)"
+    Assert-Equal "$(@($r.Result.Leftovers).Count)|$(@($r.Result.JavaHomeWarnings).Count)|[$($r.Result.PathProblem)]" '0|0|[]' 'Leftovers and JavaHomeWarnings empty, PathProblem empty'
+    foreach ($l in $script:B2MachineSaid, $script:B2LeftJava, $script:B2LeftPath) { Assert-True (Test-WfLine $r $l) "the run log keeps, as said: $l" }
+    $ok = '[OK   ] After the install: the machine JAVA_HOME is C:\Program Files\Access Connector\OpenJDK, and bin\java.exe is there.'
+    $at = @($r.RunLog.IndexOf('Removed from the machine Path'), $r.RunLog.IndexOf('Ensuring connector services are started...'), $r.RunLog.IndexOf($ok), $r.RunLog.IndexOf(' Result   :'))
+    Assert-True ($at[0] -ge 0 -and $at[0] -lt $at[1] -and $at[1] -lt $at[2] -and $at[2] -lt $at[3]) "the order: removed, services, the OK line, the footer: $($at -join ',')"
+    Assert-Equal ([regex]::Matches($r.RunLog, 'After the install:').Count) 1 'one line after the install'
+    Assert-True (-not ($r.RunLog -match ('After the install:[^\r\n]*' + [regex]::Escape($script:B2Entry)))) 'no After the install line names the Path entry (removed by this run)'
+    Assert-True ((@($r.Calls | Where-Object { $_ -like 'path *' }) -join ',').EndsWith('path open write,path write Path ExpandString,path close,path open read,path close')) "the Path read again after the cleanup, for reading: $(@($r.Calls | Where-Object { $_ -like 'path *' }) -join ',')"
+    # the helper after it: Success, no message, no warning
+    $h = Invoke-HelperTail -Job (New-HelperJob @{ ForceUninstallAndReinstall = $true; RemoveJava = $true }) -Wrapper (New-WrapperSaidOf $r.Result) -Exit 0 -States @((New-HelperState -V '21.08.0.1' -G 'earlier'), (New-HelperState -V '26.10.0.0'))
+    Assert-Equal "$($h.Result.Status)|$($h.Result.Message)|$(@($h.Result.Warnings).Count)" 'Success||0' 'the helper: Success, no message, no warning'
+    # the installer did not set JAVA_HOME: the machine line stays (in the words of now), the leftover line goes
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ JavaHomeAfter = @{ Machine = "$($script:B2Old)\OpenJDK"; MachineExists = $false; Accounts = @() } })
+    Assert-Equal "$($r.Exit)|$(@($r.Result.JavaHomeWarnings) -join ' / ')|$(@($r.Result.Leftovers).Count)" "0|$($script:B2MachineLine)|0" 'JAVA_HOME not set again: the machine line, no leftover'
+    Assert-True ((Test-WfLine $r "[WARN ] After the install: the machine JAVA_HOME is $($script:B2Old)\OpenJDK. No bin\java.exe is there, so the connector services cannot start Java. Check it with:") -and ([regex]::Matches($r.RunLog, [regex]::Escape('    reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v JAVA_HOME')).Count -eq 2)) "the WARN after the install and its reg query line: $($r.RunLog)"
+    # the Path cannot be changed: the entry reworded, the WARN after the install, PathProblem; the exit code as without the failure
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ PathWriteFails = $true })
+    $pp = 'Could not change the machine Path: Access is denied (made up). The entries are left as they are.'
+    $still = "Left after the uninstall: the machine Path entry $($script:B2Entry) points at a folder that does not exist (not removed: see the run log)."
+    Assert-Equal "$($r.Exit)|$($r.Result.PathProblem)|$(@($r.Result.Leftovers) -join ' / ')|$(@($r.Result.JavaHomeWarnings).Count)" "0|$pp|$still|0" 'the Path write fails: PathProblem, the entry reworded, the exit code unchanged'
+    Assert-True (Test-WfLine $r "[WARN ] After the install: the machine Path entry $($script:B2Entry) still points at a folder that does not exist; it was not removed.") "the WARN after the install: $($r.RunLog)"
+    $h = Invoke-HelperTail -Job (New-HelperJob @{ ForceUninstallAndReinstall = $true; RemoveJava = $true }) -Wrapper (New-WrapperSaidOf $r.Result) -Exit 0 -States @((New-HelperState -V '21.08.0.1' -G 'earlier'), (New-HelperState -V '26.10.0.0'))
+    Assert-Equal "$($h.Result.Status)|$(@($h.Result.Warnings) -join ' / ')|$($h.Result.Message)" "Success|$still / $pp|$still; $pp" 'the helper: the reworded entry, then PathProblem, in Warnings and the message'
+    # the check itself fails (JAVA_HOME cannot be read then): one WARN, the lists as said (the machine said once), exit 0
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ JavaHomeAfterThrows = $true })
+    Assert-Equal ([regex]::Matches($r.RunLog, '\[WARN \] The warnings above could not be checked again after the install: .* The result keeps them as said\.').Count) 1 "one WARN for the check that failed: $($r.RunLog)"
+    Assert-True (Test-WfLine $r 'The warnings above could not be checked again after the install: JAVA_HOME could not be read (made up). The result keeps them as said.') 'its reason, without the full stop of its own'
+    Assert-Equal "$($r.Exit)|$(@($r.Result.Leftovers) -join ' / ')|$(@($r.Result.JavaHomeWarnings).Count)" "0|$($script:B2LeftJava) / $($script:B2LeftPath)|0" 'the check failed: exit 0, the leftovers as said, the machine line said once'
+    # a service account: its value in the new folder after the install is dropped; unchanged and missing, kept
+    $svcAcct = { param([string]$V, [bool]$E) @{ Account = 'EXAMPLE\svc-access'; Sid = 'S-1-5-21-1-2-3-1001'; Readable = $true; Value = $V; Exists = $E } }
+    $f = New-WfB2Fixture -More @{ JavaHome = @{ Machine = ''; MachineExists = $false; Accounts = @((& $svcAcct "$($script:B2Old)\OpenJDK" $true)) }; JavaHomeAfterUninstall = $null
+        JavaHomeAfter = @{ Machine = 'C:\Program Files\Access Connector\OpenJDK'; MachineExists = $true; Accounts = @((& $svcAcct 'C:\Program Files\Access Connector\OpenJDK' $true)) } }
+    $f.Services = @((New-WfService 'DirectorySyncService' -StartName 'EXAMPLE\svc-access'), (New-WfService 'UserAuthService' -StartName 'EXAMPLE\svc-access'))
+    $r = Invoke-WfB2 -Fixture $f
+    Assert-True ((Test-WfLine $r "JAVA_HOME of the service account EXAMPLE\svc-access is $($script:B2Old)\OpenJDK. After this change that folder is gone") -and (Test-WfLine $r '[OK   ] After the install: JAVA_HOME of the service account EXAMPLE\svc-access is C:\Program Files\Access Connector\OpenJDK, and bin\java.exe is there.')) "a service account set again: the earlier WARN kept in the log, the OK line: $($r.RunLog)"
+    Assert-Equal "$($r.Exit)|$(@($r.Result.JavaHomeWarnings).Count)" '0|0' 'a service account set again: dropped'
+    $f.JavaHomeAfter = @{ Machine = 'C:\Program Files\Access Connector\OpenJDK'; MachineExists = $true; Accounts = @((& $svcAcct "$($script:B2Old)\OpenJDK" $false)) }
+    $r = Invoke-WfB2 -Fixture $f
+    Assert-Equal (@($r.Result.JavaHomeWarnings) -join ' / ') "JAVA_HOME of EXAMPLE\svc-access is $($script:B2Old)\OpenJDK: check it (see the run log)" 'a service account unchanged, its folder gone: kept'
+    Assert-True (Test-WfLine $r "[WARN ] After the install: JAVA_HOME of the service account EXAMPLE\svc-access is $($script:B2Old)\OpenJDK. No bin\java.exe is there, and a service that runs as this account does not start.") "its WARN after the install: $($r.RunLog)"
+}
+Invoke-TestCase '1.7.0 (2026-12-16): the runs that never check again: route B whose install fails (the lists as said, the machine said once; the helper''s F12 message carries the leftovers), a restart stop after the uninstall, and dry runs (route B, the case 47 step)' {
+    # route B, the installer fails (1603): no After the install line; the leftovers word for word; the machine line said once
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ InstallExit = 1603; AfterFailed = @{ Entries = @(); Services = @() } })
+    Assert-Equal "$($r.Exit)|$($r.Result.InstallExit)" '1603|1603' 'the install failed'
+    Assert-True ($r.RunLog -notmatch 'After the install:') "no line after the install: $($r.RunLog)"
+    Assert-Equal "$(@($r.Result.Leftovers) -join ' / ')|$(@($r.Result.JavaHomeWarnings).Count)" "$($script:B2LeftJava) / $($script:B2LeftPath)|0" 'the leftovers as said; the machine line said once (as a leftover)'
+    $h = Invoke-HelperTail -Job (New-HelperJob @{ ForceUninstallAndReinstall = $true; RemoveJava = $true }) -Wrapper (New-WrapperSaidOf $r.Result) -Exit 1603 -States @((New-HelperState -V '21.08.0.1' -G 'earlier'), (New-HelperState -V '' -G '' -Services @())) -RestoreNotes @()
+    $f12 = 'installer exit 1603; the connector was uninstalled and the install failed: no connector is installed. Fix the cause, then run the same command again: it installs fresh. If the installer log shows the configuration file was rejected, generate a new file in the Access console, put it where the fleet entry names it, and run again. This tool cannot generate it.'
+    Assert-Equal "$($h.Result.Status)|$($h.Result.Message)" "Failed|$f12; $($script:B2LeftJava); $($script:B2LeftPath)" 'F12: the message, then the two leftover lines'
+    # route B stopped for a restart (uninstall exit 3010): nothing checked; the machine line kept; no leftovers
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ UninstallExit = @{ $script:WfGuid = 3010 } })
+    Assert-Equal "$($r.Exit)|$($r.Result.RestartNeeded)|$(@($r.Result.JavaHomeWarnings) -join ' / ')|$(@($r.Result.Leftovers).Count)" "1|True|$($script:B2MachineLine)|0" 'a restart stop: the machine line kept, no leftovers'
+    Assert-True ($r.RunLog -notmatch 'After the install:' -and -not ($r.Calls -match '^path ')) "a restart stop: nothing checked: $($r.Calls -join ', ')"
+    # the dry run of route B: the lists as today, no line after the install
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture) -Params @{ DryRun = $true }
+    Assert-Equal "$($r.Exit)|$(@($r.Result.JavaHomeWarnings) -join ' / ')|$(@($r.Result.Leftovers).Count)" "0|$($script:B2MachineLine)|0" 'a dry run of route B: the machine line as today'
+    Assert-True ($r.RunLog -notmatch 'After the install:') 'a dry run of route B: no line after the install'
+    # the dry run of the case 47 step (across the generations, a service account's value inside the old folder)
+    $acctJh = @{ Machine = 'C:\Program Files\Access Connector\OpenJDK'; MachineExists = $true; Accounts = @(@{ Account = 'EXAMPLE\svc-access'; Sid = 'S-1-5-21-1-2-3-1001'; Readable = $true; Value = 'C:\Program Files\Workspace ONE Access\OpenJDK'; Exists = $true }) }
+    $f = New-WfFixture -Version '24.07.0.0' -Services @('DirectorySyncService') -More @{ JavaHome = $acctJh; JavaHomeAfter = @{ Machine = 'C:\Program Files\Access Connector\OpenJDK'; MachineExists = $true; Accounts = @() }
+        AfterInstall = @{ Entries = @(@{ Name = 'Access Connector'; Version = '24.12.1.0'; Publisher = 'Omnissa, LLC'; Location = 'C:\Program Files\'; Key = '{99999999-2222-3333-4444-555555555555}' }); Services = @((New-WfService 'AccessDirectorySyncService' 'C:\Program Files\Access Connector' -State 'Stopped')) } }
+    $f.Services = @((New-WfService 'DirectorySyncService' -StartName 'EXAMPLE\svc-access'))
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe' -Params @{ Services = @('DirectorySyncService'); DryRun = $true }
+    Assert-Equal "$($r.Exit)|$(@($r.Result.JavaHomeWarnings) -join ' / ')" '0|JAVA_HOME of EXAMPLE\svc-access is C:\Program Files\Workspace ONE Access\OpenJDK: check it (see the run log)' 'a dry run of the step: the account line as today'
+    Assert-True ($r.RunLog -notmatch 'After the install:') 'a dry run of the step: no line after the install'
+}
+Invoke-TestCase '1.7.0 (2026-12-16): the wrapper''s run: route A across the generations (the lab''s step of 2026-12-15 from 24.07.0.0 to 24.12.1.0): the machine JAVA_HOME inside the old folder, set again in the new one by the installer, leaves JavaHomeWarnings; the earlier WARN stays in the run log, the OK line after it' {
+    $f = New-WfFixture -Version '24.07.0.0' -More @{ JavaHome = @{ Machine = 'C:\Program Files\Workspace ONE Access\OpenJDK'; MachineExists = $true; Accounts = @() }
+        JavaHomeAfter = @{ Machine = 'C:\Program Files\Access Connector\OpenJDK'; MachineExists = $true; Accounts = @() }
+        AfterInstall = @{ Entries = @(@{ Name = 'Access Connector'; Version = '24.12.1.0'; Publisher = 'Omnissa, LLC'; Location = 'C:\Program Files\'; Key = '{99999999-2222-3333-4444-555555555555}' }); Services = @((New-WfService 'AccessDirectorySyncService' 'C:\Program Files\Access Connector' -State 'Stopped'), (New-WfService 'AccessUserAuthService' 'C:\Program Files\Access Connector' -State 'Stopped')) } }
+    $r = Invoke-WrapperFlow -Fixture $f -Paths -Installer 'Access-Connector-Installer-24.12.1.0.exe'
+    $before = "The machine JAVA_HOME is C:\Program Files\Workspace ONE Access\OpenJDK. After this step the connector's Java is in another folder."
+    $ok = '[OK   ] After the install: the machine JAVA_HOME is C:\Program Files\Access Connector\OpenJDK, and bin\java.exe is there.'
+    Assert-Equal "$($r.Exit)|$($r.Result.Action)|$(@($r.Result.JavaHomeWarnings).Count)" '0|upgrade|0' "the step: JavaHomeWarnings empty: $($r.RunLog)"
+    Assert-True ((Test-WfLine $r $before) -and (Test-WfLine $r $ok) -and $r.RunLog.IndexOf($before) -lt $r.RunLog.IndexOf($ok)) "the earlier WARN, then the OK line: $($r.RunLog)"
+    Assert-True (-not ($r.Calls -match '^path open read')) 'nothing of the Path reported: the Path not read again'
+}
+Invoke-TestCase '1.7.0 (2026-12-16): the wrapper''s run: route B within one generation (the install fills the same folder again): the folder and its OpenJDK folder are dropped with one OK line, the Path entry with "is there again"' {
+    $scratch = Join-Path $script:WfDir ('samegen-' + [guid]::NewGuid().ToString('N'))
+    $conn = $scratch + '\Access Connector'
+    $null = New-Item -ItemType Directory -Force -Path (Join-Path $scratch 'Access Connector/OpenJDK')
+    $entry = "$conn\OpenJDK/bin"
+    try {
+        $svc = @((New-WfService 'AccessDirectorySyncService' $conn), (New-WfService 'AccessUserAuthService' $conn))
+        $f = New-WfFixture -Version '24.12.1.0' -Product 'Access Connector' -More @{ MachinePath = "C:\Windows;$entry"; Folders = @($entry)
+            AfterInstall = @{ Entries = @(@{ Name = 'Access Connector'; Version = '26.10.0.0'; Publisher = 'Omnissa, LLC'; Location = 'C:\Program Files\'; Key = '{99999999-2222-3333-4444-555555555555}' }); Services = @((New-WfService 'AccessDirectorySyncService' $conn -State 'Stopped'), (New-WfService 'AccessUserAuthService' $conn -State 'Stopped')) } }
+        $f.Services = $svc
+        $r = Invoke-WrapperFlow -Fixture $f -Paths -Params @{ ForceUninstallAndReinstall = $true }
+        Assert-Equal "$($r.Exit)|$($r.Result.Action)" '0|uninstallreinstall' "route B within one generation: $($r.RunLog)"
+        foreach ($l in "Left after the uninstall: the folder $conn (left as it is).", "Left after the uninstall: the machine Path entry $entry points at a folder that does not exist (removed after a good install if that folder is still missing then).") { Assert-True (Test-WfLine $r $l) "said after the uninstall: $l" }
+        Assert-True ((Test-WfLine $r "[OK   ] After the install: $conn is the connector's folder again.") -and (Test-WfLine $r "[OK   ] After the install: the folder of the machine Path entry $entry is there again.")) "the OK lines: $($r.RunLog)"
+        Assert-Equal ([regex]::Matches($r.RunLog, 'After the install:').Count) 2 'two lines after the install (the OpenJDK folder has none of its own)'
+        Assert-Equal "$(@($r.Result.Leftovers).Count)|$(@($r.Result.JavaHomeWarnings).Count)|$(@($r.Result.PathRemoved).Count)" '0|0|0' 'nothing left in the result'
+    } finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Invoke-TestCase '1.7.0 (2026-12-16): a good installer exit, then the wrapper exits 1 (a service does not start): the check runs from finally, after the service line; the helper then says the machine JAVA_HOME once, with its own WARN on screen' {
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ FailStart = @('AccessUserAuthService'); JavaHomeAfter = @{ Machine = "$($script:B2Old)\OpenJDK"; MachineExists = $false; Accounts = @() } })
+    $warn = "[WARN ] After the install: the machine JAVA_HOME is $($script:B2Old)\OpenJDK. No bin\java.exe is there, so the connector services cannot start Java. Check it with:"
+    Assert-Equal "$($r.Exit)|$($r.Result.InstallExit)|$(@($r.Result.JavaHomeWarnings) -join ' / ')" "1|0|$($script:B2MachineLine)" 'exit 1, InstallExit 0, the machine line'
+    Assert-True ((Test-WfLine $r 'Service(s) failed to start: AccessUserAuthService.') -and (Test-WfLine $r $warn) -and $r.RunLog.IndexOf('Service(s) failed to start') -lt $r.RunLog.IndexOf($warn) -and $r.RunLog.IndexOf($warn) -lt $r.RunLog.IndexOf(' Result   :')) "the WARN after the service line, before the footer: $($r.RunLog)"
+    $jh = [pscustomobject]@{ Machine = [pscustomobject]@{ Value = "$($script:B2Old)\OpenJDK"; Exists = $false }; Accounts = @() }
+    $h = Invoke-HelperTail -Job (New-HelperJob @{ ForceUninstallAndReinstall = $true; RemoveJava = $true }) -Wrapper (New-WrapperSaidOf $r.Result) -Exit 1 -JavaHome $jh -States @((New-HelperState -V '21.08.0.1' -G 'earlier'), (New-HelperState -V '26.10.0.0' -Stopped 'UserAuthService'))
+    Assert-Equal $h.Result.Status 'Unhealthy' "the helper: Unhealthy: $($h.Result.Message)"
+    Assert-Equal "$(@(@($h.Result.Warnings) | Where-Object { $_ -eq $script:B2MachineLine }).Count)|$([regex]::Matches([string]$h.Result.Message, [regex]::Escape($script:B2MachineLine)).Count)" '1|1' "the machine line once in Warnings and once in the message: $($h.Result.Message)"
+    Assert-True ($h.Lines -ccontains "[WARN] The machine JAVA_HOME is $($script:B2Old)\OpenJDK. No bin\java.exe is there, so the connector services cannot start Java. Check it with:" -and $h.Lines -ccontains '    reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v JAVA_HOME') "the helper's own WARN and its command on screen: $($h.Lines -join ' | ')"
+}
+Invoke-TestCase '1.7.0 (2026-12-16, review): the check after the install also runs when the installer ends 3010 or 1641 (its line after the Reboot pending WARN, with no service started and no Verify Active state line), and when no connector is registered after a good installer exit it is one WARN, the lists kept as said' {
+    $ok = '[OK   ] After the install: the machine JAVA_HOME is C:\Program Files\Access Connector\OpenJDK, and bin\java.exe is there.'
+    foreach ($x in 3010, 1641) {
+        $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ InstallExit = $x })
+        Assert-Equal "$($r.Exit)|$($r.Result.InstallExit)|$(@($r.Result.PathRemoved) -join ' / ')" "$x|$x|$($script:B2Entry)" "exit ${x}: the run: $($r.RunLog)"
+        Assert-Equal "$(@($r.Result.Leftovers).Count)|$(@($r.Result.JavaHomeWarnings).Count)" '0|0' "exit ${x}: Leftovers and JavaHomeWarnings empty"
+        $at = @($r.RunLog.IndexOf('Reboot pending - skipping explicit service start'), $r.RunLog.IndexOf($ok), $r.RunLog.IndexOf(' Result   :'))
+        Assert-True ($at[0] -ge 0 -and $at[0] -lt $at[1] -and $at[1] -lt $at[2]) "exit ${x}: the Reboot pending WARN, the OK line, the footer: $($at -join ',')"
+        Assert-True ($r.RunLog -notmatch 'Verify Active state' -and -not ($r.Calls -match '^start ')) "exit ${x}: no service started, no Verify Active state line: $($r.Calls -join ', ')"
+        Assert-Equal ([regex]::Matches($r.RunLog, 'After the install:').Count) 1 "exit ${x}: one line after the install"
+    }
+    # a good installer exit, but no connector registered afterwards: the check cannot judge (no connector folder)
+    $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ AfterInstall = @{ Entries = @(); Services = @() } })
+    $w = 'The warnings above could not be checked again after the install: no connector is registered now. The result keeps them as said.'
+    Assert-Equal "$($r.Result.InstallExit)|$([regex]::Matches($r.RunLog, [regex]::Escape($w)).Count)|$([regex]::Matches($r.RunLog, 'could not be checked again').Count)" '0|1|1' "no connector now: one WARN: $($r.RunLog)"
+    Assert-True ($r.RunLog -cnotmatch 'After the install:') 'no connector now: no line after the install'
+    Assert-Equal "$(@($r.Result.Leftovers) -join ' / ')|$(@($r.Result.JavaHomeWarnings).Count)" "$($script:B2LeftJava) / $($script:B2LeftPath)|0" 'no connector now: the leftovers as said, the machine said once'
+    Assert-True ($r.RunLog.IndexOf($w) -lt $r.RunLog.IndexOf(' Result   :')) 'no connector now: the WARN before the footer'
 }
 
 # ---------------------------------------------------------------- 1.7.0: the real script with the path data
