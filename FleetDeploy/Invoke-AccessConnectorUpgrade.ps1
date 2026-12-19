@@ -2060,6 +2060,21 @@ function Write-RouteEntry { param($Route, [string[]]$Lines, [bool]$DryRun = $fal
         $c = $(if ($inRoute -and $Route.Stops) { $script:ui.Warn } else { $script:ui.Text })
         foreach ($wl in (Get-HangingLines -Text $m -Hang $hang)) { Write-Host ($c + $wl + $script:ui.Reset) }
     } }
+function Get-DowntimeText { param($Routes)
+    # What the YES prompt says about stopped services, from the routes ROUTE showed. A route may
+    # install when it names the version it installs, or when only the connector can decide (Kind
+    # unknowntarget, or notread on route A); a refused, stopped or up-to-date connector keeps its
+    # services. Without routes (WinRM read after YES, or no path data) nothing is known before YES.
+    # Count: how many connectors may be installed on, -1 when not known; Text: the sentence. Pure.
+    $all = @(@($Routes) | Where-Object { $null -ne $_ })
+    $every = 'Each connector''s services stop for roughly 10 minutes while it upgrades.'
+    if (-not $all.Count) { return [pscustomobject]@{ Count = -1; Text = $every } }
+    $open = @($all | Where-Object { [string]$_.Kind -eq 'unknowntarget' -or ([string]$_.Kind -eq 'notread' -and -not $_.RouteB) }).Count
+    $n = $open + @($all | Where-Object { [string]$_.InstallsVersion }).Count
+    $text = $(if ($n -eq 0) { 'ROUTE shows nothing to install on the selected connectors, so no services are expected to stop. Each connector is checked again when the run reaches it.' }
+        elseif ($n -eq $all.Count) { $every }
+        else { "Services stop for roughly 10 minutes on $(if ($open) { 'up to ' })$n of the $($all.Count) selected connectors, while each upgrades. ROUTE shows nothing to install on the others." })
+    return [pscustomobject]@{ Count = $n; Text = $text } }
 function Get-RouteNotes { param($Routes, $Data, [bool]$DryRun = $false, [bool]$StepsBlocked = $false)
     # The notes said once per run after the ROUTE entries (the build contract, 5.5), each a text
     # that starts with 'Note', in the contract's order. $DryRun: the step note says that a real run
@@ -4800,11 +4815,12 @@ if (-not $DryRun -and -not $Yes) {
     # Only what will happen (1.6.0; before, both said 'On each connector', though a connector found
     # good is left alone): a keytab is repaired only where it is empty or missing, and a certificate
     # is put on only where the service does not serve it already, unless -Reapply.
+    $downtime = Get-DowntimeText -Routes $routes
     if ($Mode -eq 'RepairKeytab') { Write-UiWarn 'Each connector''s keytab is checked first. Only a connector whose keytab is empty or missing is repaired: there a one-time task under the domain admin account resets the password of its Kerberos AD account and writes a new keytab, and Kerberos sign-in through that connector stops for about a minute while its service restarts. A connector whose keytab holds keys is left as it is, with no task started there.' }
     elseif ($Mode -eq 'RepairCertificate' -and $Reapply) { Write-UiWarn 'On each connector the Kerberos Auth service is stopped, given the certificate from the PFX and started again, also where it already serves that certificate (-Reapply). Kerberos sign-in through that connector stops for a few minutes. The other services keep running.' }
     elseif ($Mode -eq 'RepairCertificate') { Write-UiWarn 'Only on a connector whose Kerberos Auth service does not already serve the certificate in the PFX is that service stopped, given the certificate and started again; Kerberos sign-in through it stops for a few minutes. A connector that already serves it is left as it is, apart from a certificate change cut short there earlier, which is undone first: that stops its Kerberos Auth service, puts back the configuration from before that change and starts it again. The other services keep running.' }
-    else { Write-UiWarn 'Each connector''s services stop for roughly 10 minutes while it upgrades.' }
-    if ($Parallel -and $Mode -notin 'RepairKeytab','RepairCertificate') { Write-UiWarn '-Parallel: ALL selected connectors upgrade at the same time. Each tenant is fully offline until its connectors finish, and one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task. The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped domain admin password is tried once.' }
+    else { Write-UiWarn $downtime.Text }
+    if ($Parallel -and $downtime.Count -ne 0 -and $Mode -notin 'RepairKeytab','RepairCertificate') { Write-UiWarn '-Parallel: ALL selected connectors upgrade at the same time. Each tenant is fully offline until its connectors finish, and one failure cannot stop the others, except a refused sign-in or a domain admin account that cannot start the task. The first Kerberos connector under each domain admin account starts a few seconds before the others, so a mistyped domain admin password is tried once.' }
     if ($script:AllowPasswordsKept) { Write-UiWarn '-AllowPasswordsInEventLog: a connector whose event log would keep the passwords (module logging, or process command lines in event 4688) is not refused. The passwords then stay in that log, and are often forwarded to a central log: change them after the run.' }
     # 1.7.0: the connectors ROUTE showed are uninstalled (-ForceUninstallAndReinstall), and a hotfix
     # the path data lists that this run will not apply
@@ -5450,7 +5466,7 @@ foreach ($row in $results) {
 try {
     if (-not (Test-Path -LiteralPath $centralLog)) { $null = New-Item -ItemType Directory -Path $centralLog -Force }
     $csv = Join-Path $centralLog "ConnectorUpgrade_$stamp.csv"
-    $results | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $results | Export-Csv -LiteralPath $csv
     Write-UiText 'Summary CSV and connector logs:'
     foreach ($l in (Get-HangingLines -Text ('    ' + $centralLog) -Hang 4)) { Write-Host ($script:ui.Text + $l + $script:ui.Reset) }
 } catch { Say ("Could not write the summary CSV: " + $_.Exception.Message) 'WARN' }

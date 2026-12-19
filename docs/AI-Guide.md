@@ -340,7 +340,7 @@ Details: [How It Works](How-It-Works.md#what-happens-in-a-run).
 3. The plan is printed (fleet file and why, order, installer, each connector). In WinRM, a `[note]` for each Kerberos Auth group comes before it.
 4. Over SSH (upgrade, dry run, both repair modes): a trivial sign-in on every selected connector (at most 120 seconds each). One failure stops the run, before any question (`stage=signin`).
 5. (1.7.0, with the path data) Each connector is read, read-only, and ROUTE is shown; then notes, the on-premises warning when it applies, and RECOMMENDED. Over WinRM nothing is read before `YES` unless `-ForceUninstallAndReinstall`.
-6. Unless `-DryRun` or `-Yes`: type `YES`.
+6. Unless `-DryRun` or `-Yes`: type `YES`. Since 1.7.0, where the connectors were read, the prompt says on how many of them services stop, or that none are expected to (ROUTE shows nothing to install).
 7. Passwords are asked once per group, at hidden prompts.
 8. For each connector in turn: the staging folder step (made, checked and locked), copy the payload, start the helper, relay its output, collect its result.
 9. After each connector the health gate decides whether the run goes on.

@@ -25,7 +25,7 @@ function Assert-Equal { param($Actual, $Expected, [string]$What)
 $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
-$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMKerberosNote','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Test-TaskNotStarted','Test-TaskStartFailed','Get-AccountStopKind','Get-StopLine','Get-GoOnLine','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Test-PasswordsInPowerShellLog','Get-PasswordChangeAdvice','Test-FleetNameSame','Get-FleetNameProblems')
+$unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMKerberosNote','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Test-TaskNotStarted','Test-TaskStartFailed','Get-AccountStopKind','Get-StopLine','Get-GoOnLine','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Test-PasswordsInPowerShellLog','Get-PasswordChangeAdvice','Test-FleetNameSame','Get-FleetNameProblems','Get-DowntimeText')
 $helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Test-PowerShellLogListed','Write-Result','Add-TaskPasswordLog','Read-VendorCertOutput','Get-KeytabRepairPlan','Get-WrapperOutcome','Get-StepDryRunNote')   # from the helper (pwsh parses it; 1.7.0: the block after the wrapper call maps the wrapper's result by Get-WrapperOutcome)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
@@ -3411,7 +3411,7 @@ Invoke-TestCase 'summary CSV (1.6.0): the rows written to it keep their eight co
             Assert-Equal $lines.Count 5 "$($x.Label): the CSV lines"
         }
     } finally { $script:SecretValues.Clear() }
-    Assert-True ($orchText.Contains('$row = [pscustomobject]@{ Tenant=$t.Name; Connector=$x.Host; Status=''Skipped''; From=''''; To=''''; InstallerExit=''''; PatchExit=''''; Message='''' }') -and $orchText.Contains('$results | Export-Csv -LiteralPath $csv -NoTypeInformation')) 'the row or the CSV written from it changed'
+    Assert-True ($orchText.Contains('$row = [pscustomobject]@{ Tenant=$t.Name; Connector=$x.Host; Status=''Skipped''; From=''''; To=''''; InstallerExit=''''; PatchExit=''''; Message='''' }') -and $orchText.Contains("`$results | Export-Csv -LiteralPath `$csv`n")) 'the row or the CSV written from it changed'
     # two rows with the same values are two keys of the table that holds what stopped them
     $a = [pscustomobject]@{ Tenant = 'TENANT1'; Connector = 'connector1.example.local'; Status = 'Error' }; $b = [pscustomobject]@{ Tenant = 'TENANT1'; Connector = 'connector1.example.local'; Status = 'Error' }
     $k = @{}; $k[$a] = 'winrm'
@@ -4807,7 +4807,7 @@ function ConvertTo-WireData { param($Data) ConvertTo-Json -InputObject $Data -De
 $script:VerFns = @('ConvertTo-VersionParts', 'Compare-VersionText', 'Test-VersionCovers')
 $script:OrchRouteFns = $script:VerFns + @('Get-PathRule', 'ConvertTo-NormVersionText', 'Get-GroupInstallerVersion', 'Get-DataVersionFor', 'Get-TargetDisplay', 'Get-UpgradePathProblems',
     'Get-UpgradeChain', 'Get-StepInstallerList', 'Get-StepChoice', 'Get-EffectiveTenant', 'Get-ConnectorRoute', 'Get-HotfixPlan', 'Get-FleetPlanRouteLines', 'Get-RouteEntryLines',
-    'Get-RouteNotes', 'Get-OnPremWarning', 'Get-RecommendedLines', 'Get-VerifyUpgradeLine', 'Get-RouteBTenantStops')
+    'Get-RouteNotes', 'Get-DowntimeText', 'Get-OnPremWarning', 'Get-RecommendedLines', 'Get-VerifyUpgradeLine', 'Get-RouteBTenantStops')
 $script:WrapGateFns = $script:VerFns + @('Get-PathRule', 'ConvertTo-NormVersion', 'Get-PathDataProblem', 'Format-MarkerTime', 'Get-GateDecision', 'Test-InsideFolder', 'Select-JavaEntries',
     'Get-RestartDecision', 'Get-JavaHomeBeforeWarnings', 'Get-SwitchConflict', 'Get-InstallerVersion')
 $script:HelperRouteFns = $script:VerFns + @('Get-JobInstallerVersion', 'Test-RouteBApplies', 'Get-FipsRefusal', 'Get-RunAgainText', 'Get-StepDryRunNote', 'Get-WrapperOutcome', 'Get-HotfixDecision',
@@ -6264,6 +6264,36 @@ function Invoke-RoutePart { param([string]$PartMode = 'SSH', [object[]]$Groups, 
 $at2 = { param($Ev, [string]$Like) for ($i = 0; $i -lt @($Ev).Count; $i++) { if (@($Ev)[$i] -like $Like) { return $i } }; -1 }
 $script:G1 = @{ Name = 'TENANT1'; Services = 'DirectorySyncService,UserAuthService'; Installer = 'Installers\Access-Connector-Installer-26.10.0.0.exe'; ConfigFile = 'Configs\tenant1-es-config.json' }
 $script:G2 = @{ Name = 'TENANT2'; Services = 'DirectorySyncService,UserAuthService'; Installer = 'Installers\Access-Connector-Installer-26.10.0.0.exe'; ConfigFile = 'Configs\tenant2-es-config.json' }
+Invoke-TestCase '1.7.0 (2026-12-19): the YES prompt: stopped services are announced only for connectors ROUTE may install on' {
+    . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
+    $mk = { param([string]$Kind, [string]$Installs = '', [bool]$B = $false) [pscustomobject]@{ Kind = $Kind; InstallsVersion = $Installs; RouteB = $B } }
+    $every = "Each connector's services stop for roughly 10 minutes while it upgrades."
+    $same = & $mk 'same'; $up = & $mk 'direct' '26.10'
+    foreach ($none in $null, @()) { $r = Get-DowntimeText -Routes $none; Assert-True ($r.Count -eq -1 -and $r.Text -eq $every) "no routes: $($r.Count) $($r.Text)" }
+    foreach ($k in 'same', 'newer', 'refused', 'nopath', 'below', 'nochain') { $r = Get-DowntimeText -Routes @(& $mk $k); Assert-True ($r.Count -eq 0 -and $r.Text -like 'ROUTE shows nothing to install on the selected connectors, so no services are expected to stop.*' -and $r.Text -notmatch '10 minutes') "${k}: $($r.Text)" }
+    foreach ($k in 'fresh', 'forcereinstall', 'direct', 'nodataentry', 'update', 'uninstallreinstall', 'step') { $r = Get-DowntimeText -Routes @(& $mk $k '26.10'); Assert-True ($r.Count -eq 1 -and $r.Text -eq $every) "${k}: $($r.Text)" }
+    foreach ($k in 'notread', 'unknowntarget') { $r = Get-DowntimeText -Routes @(& $mk $k); Assert-True ($r.Count -eq 1 -and $r.Text -eq $every) "${k}: $($r.Text)" }
+    $r = Get-DowntimeText -Routes @(& $mk 'notread' '' $true); Assert-True ($r.Count -eq 0) "not read with -ForceUninstallAndReinstall is not contacted: $($r.Text)"
+    $r = Get-DowntimeText -Routes @($same, $up, $same); Assert-True ($r.Count -eq 1 -and $r.Text -like 'Services stop for roughly 10 minutes on 1 of the 3 selected connectors,*') "mixed: $($r.Text)"
+    $r = Get-DowntimeText -Routes @($same, $up, (& $mk 'notread')); Assert-True ($r.Count -eq 2 -and $r.Text -like 'Services stop for roughly 10 minutes on up to 2 of the 3 selected connectors,*') "mixed, one not read: $($r.Text)"
+    # real routes, as ROUTE works them out
+    $data = Get-PathData
+    $rt = Get-ConnectorRoute -Read (New-RouteRead -Version '26.10.0.0' -Generation 'current') -T (New-RouteEntry) -HostName 'connector1.example.local' -Data $data
+    Assert-True ($rt.Kind -eq 'same' -and (Get-DowntimeText -Routes @($rt)).Count -eq 0) "a rerun on the target: $($rt.Kind)"
+    $rt = Get-ConnectorRoute -Read (New-RouteRead -Version '26.10.0.0' -Generation 'current') -T (New-RouteEntry) -HostName 'connector1.example.local' -Data $data -ForceReinstall $true
+    Assert-True ($rt.Kind -eq 'forcereinstall' -and (Get-DowntimeText -Routes @($rt)).Text -eq $every) "-ForceReinstall on the target: $($rt.Kind)"
+    # at the prompt itself: both connectors on the target; one of two; both with -ForceReinstall
+    $on = New-RouteRead -Version '26.10.0.0' -Generation 'current'; $old = New-RouteRead -Version '24.12.1.0' -Generation 'current'
+    $two = { param($A, $B) @{ 'connector1.example.local' = $A; 'connector2.example.local' = $B } }
+    foreach ($p in $false, $true) {
+        $r = Invoke-RoutePart -Groups @($script:G1) -Reads (& $two $on $on) -DryRun $false -Switch @{ Parallel = $p }
+        Assert-True ($r.Stopped -eq '' -and $r.Yes -ge 0 -and @($r.Warns | Where-Object { $_ -like 'ROUTE shows nothing to install*' }).Count -eq 1 -and -not @($r.Warns | Where-Object { $_ -match '10 minutes|^-Parallel: ALL' }).Count) "nothing to install, -Parallel ${p}: $($r.Stopped) $($r.Warns -join ' | ')"
+        $r = Invoke-RoutePart -Groups @($script:G1) -Reads (& $two $on $old) -DryRun $false -Switch @{ Parallel = $p }
+        Assert-True ($r.Stopped -eq '' -and $r.Yes -ge 0 -and @($r.Warns | Where-Object { $_ -like 'Services stop for roughly 10 minutes on 1 of the 2 selected connectors,*' }).Count -eq 1 -and @($r.Warns | Where-Object { $_ -like '-Parallel: ALL*' }).Count -eq [int]$p) "one of two, -Parallel ${p}: $($r.Stopped) $($r.Warns -join ' | ')"
+    }
+    $r = Invoke-RoutePart -Groups @($script:G1) -Reads (& $two $on $on) -DryRun $false -Switch @{ ForceReinstall = $true }
+    Assert-True ($r.Yes -ge 0 -and $r.Warns -ccontains $every) "-ForceReinstall at the prompt: $($r.Warns -join ' | ')"
+}
 Invoke-TestCase '1.7.0 (contract 7, cases 16, 17, 63, 25, 26): the part before YES over SSH with the path data: every connector read first, then ROUTE, its notes, the on-premises warning, RECOMMENDED; YES (real run) with the route B text of 5.9; the passwords after it' {
     $s24 = @(& { . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns))); (Get-StepInstallerList -Value 'Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe' -Data (Get-PathData)).Items })
     # case 16: no StepInstallers, a dry run: the read, ROUTE with the refusal, no stop before the prompts (a dry run goes on)
@@ -6528,7 +6558,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 18, 53 and 72; 4.5.4, D13): SUMMARY: t
     Assert-True ($s.Said -ccontains 'WARN:connector1.example.local: A REAL RUN OF THIS COMMAND REACHES 24.07, NOT 26.10. Run it without -DryRun, then again for 24.12.1.0.') "a dry run of a step (3 runs): A REAL RUN OF THIS COMMAND REACHES: $($s.Said -join ' | ')"
     Assert-True (-not ($s.Said -cmatch 'THIS RUN REACHES|same command again')) "a dry run of a step: the words of a real run: $($s.Said -join ' | ')"
     # (the row in the start loop is made with the same eight columns, and the CSV is written from those rows as in 1.6.0)
-    Assert-True ($orchText.Contains('$results | Export-Csv -LiteralPath $csv -NoTypeInformation')) 'the CSV is not written from the rows'
+    Assert-True ($orchText.Contains("`$results | Export-Csv -LiteralPath `$csv`n")) 'the CSV is not written from the rows'
 }
 Invoke-TestCase '1.7.0 (2026-12-15, dry-run words): after a dry run of a step SUMMARY says what a real run of the same command reaches and that the next run is that real run (a chain of three runs, of two, a substitute step), not "run the same command again" for the next step; over SSH with -Parallel a real run of the command stops before YES, and the line says so with no such advice; a real run''s line is unchanged; the start lines and the line for connectors started together say dry run; the domain admin prompt of a dry run says it runs the dry run' {
     $row = { param([string]$H, [string]$S, [string]$M = '') [pscustomobject]@{ Tenant = 'TENANT1'; Connector = $H; Status = $S; From = '22.09.1.25'; To = '22.09.1.25'; InstallerExit = ''; PatchExit = ''; Message = $M } }
