@@ -83,11 +83,18 @@
 
     # OnPremises: the last connector version an on-premises Access release
     # supports. A run or a path above it gets a warning, never a stop.
+    # Source is shown on screen, so it names the site only. What was read there
+    # on 2026-12-19: connector 26.10 is compatible with on-premises Access 26.10
+    # and not supported with 26.07, 24.12.2 and 24.12.1; connector 26.05 is
+    # compatible with all four; both are compatible with Access Hosted (latest).
+    # On premises: https://interopmatrix.omnissa.com/Interoperability?col=514,&row=513,
+    # Hosted:      https://interopmatrix.omnissa.com/Interoperability?col=514,&row=515,
+    # The release notes of connector 26.05 and 26.10 (docs.omnissa.com) agree.
     OnPremises = @{
         LastVersion = '26.05'
-        Access      = 'Omnissa Access on premises 24.12.x'
-        Source      = 'upgrade guide of December 2026, p.3, p.7, p.10 (it names no vendor page for this); owner 2026-12-13'
-        Read        = '2026-12-13'
+        Access      = 'Omnissa Access on premises 24.12.x to 26.07'
+        Source      = 'Omnissa Interoperability Matrix, interopmatrix.omnissa.com'
+        Read        = '2026-12-19'
     }
 
     # Unproven: starting versions no installer of which was read. They are

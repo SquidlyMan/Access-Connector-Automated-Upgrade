@@ -26,7 +26,7 @@ $orch = Join-Path $repo 'FleetDeploy/Invoke-AccessConnectorUpgrade.ps1'
 $helper = Join-Path $repo 'FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1'
 $wrapper = Join-Path $repo 'Silent Install/Install-AccessConnector.ps1'
 $unitFns = @('Get-SshHint','Add-SshHint','Get-SshStepError','ConvertFrom-RemoteErrorText','Test-WinRMSignInRefused','Get-WinRMSignInReason','Test-WinRMWrongPrincipal','Get-WinRMWrongPrincipalMessage','Get-WinRMKerberosNote','Get-WinRMFailureDetail','Write-WinRMFailureDetail','Get-VerifyVerdict','Test-CertBad','Format-Cert','Protect-Text','Register-Secret','Protect-InstallerLog','Test-SshSignInCheckNeeded','Start-ConnectorRun','Test-TaskNotStarted','Test-TaskStartFailed','Get-AccountStopKind','Get-StopLine','Get-GoOnLine','Wait-RunAsTaskStart','Complete-ConnectorRun','ConvertTo-PlainText','Get-QuotedSecretProblem','Get-Payload','Send-PayloadWinRM','Send-PayloadSsh','Get-StageFolderScript','Get-StageRunAs','Reset-StagedCopy','New-JobJson','Test-PasswordsInPowerShellLog','Get-PasswordChangeAdvice','Test-FleetNameSame','Get-FleetNameProblems','Get-DowntimeText')
-$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Test-PowerShellLogListed','Write-Result','Add-TaskPasswordLog','Read-VendorCertOutput','Get-KeytabRepairPlan','Get-WrapperOutcome','Get-StepDryRunNote')   # from the helper (pwsh parses it; 1.7.0: the block after the wrapper call maps the wrapper's result by Get-WrapperOutcome)
+$helperFns = @('Get-TaskCommand','Get-SelfDeletingTaskArgument','Get-ScheduleProblem','Get-ScheduleAccountProblem','Protect-LogFolder','Protect-JsonText','Test-SecretHasQuote','Test-CommandLineAuditing','Get-PasswordLogNote','Get-PasswordLogCheck','Test-PowerShellLogListed','Write-Result','Add-TaskPasswordLog','Read-VendorCertOutput','Get-KeytabRepairPlan','Join-ResultText','Get-WrapperOutcome','Get-StepDryRunNote')   # from the helper (pwsh parses it; 1.7.0: the block after the wrapper call maps the wrapper's result by Get-WrapperOutcome)
 $wrapperFns = @('Test-ServiceAccount')   # from the wrapper
 $tk = $null; $pe = $null; $he = $null; $we = $null
 $oast = [System.Management.Automation.Language.Parser]::ParseFile($orch, [ref]$tk, [ref]$pe)
@@ -4810,7 +4810,7 @@ $script:OrchRouteFns = $script:VerFns + @('Get-PathRule', 'ConvertTo-NormVersion
     'Get-RouteNotes', 'Get-DowntimeText', 'Get-OnPremWarning', 'Get-RecommendedLines', 'Get-VerifyUpgradeLine', 'Get-RouteBTenantStops')
 $script:WrapGateFns = $script:VerFns + @('Get-PathRule', 'ConvertTo-NormVersion', 'Get-PathDataProblem', 'Format-MarkerTime', 'Get-GateDecision', 'Test-InsideFolder', 'Select-JavaEntries',
     'Get-RestartDecision', 'Get-JavaHomeBeforeWarnings', 'Get-SwitchConflict', 'Get-InstallerVersion')
-$script:HelperRouteFns = $script:VerFns + @('Get-JobInstallerVersion', 'Test-RouteBApplies', 'Get-FipsRefusal', 'Get-RunAgainText', 'Get-StepDryRunNote', 'Get-WrapperOutcome', 'Get-HotfixDecision',
+$script:HelperRouteFns = $script:VerFns + @('Get-JobInstallerVersion', 'Test-RouteBApplies', 'Get-FipsRefusal', 'Get-RunAgainText', 'Get-StepDryRunNote', 'Join-ResultText','Get-WrapperOutcome', 'Get-HotfixDecision',
     'Test-CertCapability', 'Get-JavaHomeAfterWarnings', 'Get-GenerationRow', 'Get-GenerationServiceName')
 # A read before YES (as Invoke-ConnectorDiscovery returns it, the connector's JSON read back), made
 # up: what a connector of either generation, or none, reports. -Services: canonical keys of the
@@ -5942,7 +5942,8 @@ Invoke-TestCase '1.7.0 (contract 7, cases 24, 25, 63, 64): the route notes (5.5)
         'Note: The procedure this route follows says the service account for Kerberos Auth and Virtual App is in Domain Admins during the install and can be removed from it afterwards. Not tested with this tool''s silent install.') -join "`n") 'route B with User Auth and Virtual App'
     Assert-Equal @(Get-RouteNotes -Routes @($direct, (Get-Route -Read (New-RouteRead -Version '24.12.0.0' -Generation 'current'))) -Data $d).Count 1 'two direct upgrades to one version: only the data note'
     # the on-premises warning: the highest version above OnPremises.LastVersion that this run installs
-    $want = 'On-premises Access: this run installs 26.10. The path data says 26.05 is the last connector version that supports Omnissa Access on premises 24.12.x (source: upgrade guide of December 2026, p.3, p.7, p.10 (it names no vendor page for this); owner 2026-12-13). If these connectors serve an on-premises Access appliance, stop at 26.05. This tool cannot tell whether a tenant is on-premises. Connectors of the cloud service are not concerned.'
+    $want = 'On-premises Access: this run installs 26.10. The path data says 26.05 is the last connector version supporting Omnissa Access on premises 24.12.x to 26.07 (source: Omnissa Interoperability Matrix, interopmatrix.omnissa.com). If these connectors serve one of those on-premises releases, stop at 26.05. This tool cannot tell whether a tenant is on-premises. Per Omnissa Interoperability Matrix and Documentation, SaaS Access tenants support the latest Access Connector install.'
+    Assert-True ($want -notmatch 'https?://') 'the warning names the site, not a full link'
     Assert-Equal (Get-OnPremWarning -Data $d -Versions @('26.10', '24.07')) $want 'case 63: 26.10'
     Assert-Equal (Get-OnPremWarning -Data $d -Versions @('24.07', '')) '' 'case 63: a run whose only install is a step to 24.07: none'
     Assert-Equal (Get-OnPremWarning -Data $d -Versions @('26.05', '26.5.0.0')) '' 'case 64: 26.05 (and a later update of it): none'
@@ -5954,8 +5955,9 @@ Invoke-TestCase '1.7.0 (contract 7, cases 24, 25, 63, 64): the route notes (5.5)
     Assert-Equal $r1[-1] '  testing is needed on what is possible.' 'block 5.1: last line'
     Assert-Equal $r1.Count 23 'block 5.1: lines'
     $r2 = @(Get-RecommendedLines -RouteB $true -KerberosStep $false)
-    Assert-Equal "[$($r2[23])]|$($r2[24])|$($r2[-1])|$($r2.Count)" '[]|  For the uninstall and reinstall, also from the procedure for this|  None of this was tested with this tool; further testing is needed.|54' 'case 25: block 5.2 after a blank line'
+    Assert-Equal "[$($r2[23])]|$($r2[24])|$($r2[-1])|$($r2.Count)" '[]|  For the uninstall and reinstall, also from the procedure for this|  testing is needed.|55' 'case 25: block 5.2 after a blank line'
     Assert-True ($r2 -ccontains '  9. The vendor''s uninstall procedure says to delete this connector''s' -and $r2 -ccontains ' 12. After the last connector: every connector that runs User Auth on') 'block 5.2: items 9 and 12'
+    Assert-True ($r2 -ccontains '     this step, the connector came back in the console as one entry' -and $r2 -ccontains '  Apart from item 9, none of this was tested with this tool; further' -and -not ($r2 -match 'What the console shows')) 'block 5.2 (1.7.1): what the lab showed for item 9'
     $r3 = @(Get-RecommendedLines -RouteB $false -KerberosStep $true)
     Assert-Equal "$($r3.Count)|[$($r3[23])]" '31|[]' 'case 24: the notice after a blank line'
     Assert-Equal (($r3 | Select-Object -Last 7) -join "`n") (@(
@@ -6267,6 +6269,13 @@ function Invoke-RoutePart { param([string]$PartMode = 'SSH', [object[]]$Groups, 
 $at2 = { param($Ev, [string]$Like) for ($i = 0; $i -lt @($Ev).Count; $i++) { if (@($Ev)[$i] -like $Like) { return $i } }; -1 }
 $script:G1 = @{ Name = 'TENANT1'; Services = 'DirectorySyncService,UserAuthService'; Installer = 'Installers\Access-Connector-Installer-26.10.0.0.exe'; ConfigFile = 'Configs\tenant1-es-config.json' }
 $script:G2 = @{ Name = 'TENANT2'; Services = 'DirectorySyncService,UserAuthService'; Installer = 'Installers\Access-Connector-Installer-26.10.0.0.exe'; ConfigFile = 'Configs\tenant2-es-config.json' }
+Invoke-TestCase '1.7.1: the parts of a result message (Join-ResultText): a full stop before another part is dropped, so no ".;"; the last part, an ellipsis and an empty part are left right' {
+    . ([scriptblock]::Create((Get-FnText helper 'Join-ResultText')))
+    Assert-Equal (Join-ResultText @('A real run would install fresh (-ForceUninstallAndReinstall).', 'JAVA_HOME of the machine: check it (see the run log)')) 'A real run would install fresh (-ForceUninstallAndReinstall); JAVA_HOME of the machine: check it (see the run log)' 'the lab dry run of 2026-12-19'
+    Assert-Equal (Join-ResultText @('One.', '', $null, 'Two...', 'Three.')) 'One; Two...; Three.' 'empty parts, an ellipsis and the last full stop'
+    Assert-Equal (Join-ResultText @('One.')) 'One.' 'one part'
+    Assert-Equal (Join-ResultText @('', $null)) '' 'nothing'
+}
 Invoke-TestCase '1.7.0 (2026-12-19): the YES prompt: stopped services are announced only for connectors ROUTE may install on' {
     . ([scriptblock]::Create((Get-FnText orch $script:OrchRouteFns)))
     $mk = { param([string]$Kind, [string]$Installs = '', [bool]$B = $false) [pscustomobject]@{ Kind = $Kind; InstallsVersion = $Installs; RouteB = $B } }
@@ -6943,7 +6952,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 24, 43 and 48; 4.4.5, 4.9): the helper
     # an earlier-generation result
     $r = Invoke-HelperTail -Job (New-HelperJob $stepK) -WithPfx $true -Wrapper (New-WrapperSaid @{ Action = 'step' }) -Exit 0 -States @((New-HelperState -V '22.09.1.25' -G 'earlier' -Services $kas -Keytab 400), (New-HelperState -V '24.7.0.0' -G 'earlier' -Services $kas -Keytab 400))
     Assert-Equal "$($r.Result.Status)|$(@($r.Result.Warnings) -join ' / ')" "Success|$warn24" 'case 24: the earlier generation: skipped with the warning, Success'
-    Assert-True ($r.Result.Message -ceq ('RUN AGAIN: this connector is on 24.07. Next step: 24.12.1.0. Check it (section "Verify after each upgrade" of your procedure), then run the same command again.; ' + $warn24)) "case 24: the message (RUN AGAIN, then the warning): $($r.Result.Message)"
+    Assert-True ($r.Result.Message -ceq ('RUN AGAIN: this connector is on 24.07. Next step: 24.12.1.0. Check it (section "Verify after each upgrade" of your procedure), then run the same command again; ' + $warn24)) "case 24: the message (RUN AGAIN, then the warning): $($r.Result.Message)"
     Assert-True (-not ($r.Calls -match '^certplan') -and $r.Lines -ccontains "[WARN] $warn24") 'case 24: no certificate step'
     # a current-generation result whose vendor scripts lack the words
     $j2 = @{} + $stepK; $j2.StepVersion = '24.12.1.0'; $j2.NextStep = '26.10'
@@ -6960,7 +6969,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 24, 43 and 48; 4.4.5, 4.9): the helper
     $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ForceUninstallAndReinstall = $true; RemoveJava = $true; ApplyJavaPatch = $true }) -Wrapper (New-WrapperSaid @{ Action = 'uninstallreinstall'; Uninstalled = $true; UninstallExit = 0; JavaLeft = @($left); Leftovers = @('Left after the uninstall: the folder C:\Program Files\Workspace ONE Access (left as it is).'); JavaHomeWarnings = @('JAVA_HOME of EXAMPLE\svc-access could not be read') }) -Exit 0 -States @((New-HelperState -V '23.09.0.0' -G 'earlier'), (New-HelperState -V '26.10.0.0'))
     $want43 = @('Left after the uninstall: the folder C:\Program Files\Workspace ONE Access (left as it is).', 'JAVA_HOME of EXAMPLE\svc-access could not be read', "Java entry left installed: $left")
     Assert-Equal "$($r.Result.Status)|$(@($r.Result.Warnings) -join ' / ')|$(@($r.Result.JavaLeft) -join ',')" ("Success|" + ($want43 -join ' / ') + "|$left") 'case 43: Success, the warnings, JavaLeft'
-    Assert-Equal $r.Result.Message ($want43 -join '; ') 'case 43: the warnings in the message'
+    Assert-Equal $r.Result.Message (($want43 -join '; ').Replace('.; ', '; ')) 'case 43: the warnings in the message'
     # (1.7.0, 2026-12-16) a failed machine Path change of the wrapper (PathProblem): in Warnings after
     # its JAVA_HOME warnings and before the Java entry left, and in the message; a wrapper without the
     # field adds nothing
@@ -6969,10 +6978,10 @@ Invoke-TestCase '1.7.0 (contract 7, cases 24, 43 and 48; 4.4.5, 4.9): the helper
     $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ForceUninstallAndReinstall = $true; RemoveJava = $true; ApplyJavaPatch = $true }) -Wrapper (New-WrapperSaid $w43) -Exit 0 -States @((New-HelperState -V '23.09.0.0' -G 'earlier'), (New-HelperState -V '26.10.0.0'))
     $wantPp = @($want43[0], $want43[1], $pp, $want43[2])
     Assert-Equal "$($r.Result.Status)|$(@($r.Result.Warnings) -join ' / ')" ("Success|" + ($wantPp -join ' / ')) 'case 43, PathProblem: in Warnings, in this order'
-    Assert-Equal $r.Result.Message ($wantPp -join '; ') 'case 43, PathProblem: in the message'
+    Assert-Equal $r.Result.Message (($wantPp -join '; ').Replace('.; ', '; ')) 'case 43, PathProblem: in the message'
     $wOld = New-WrapperSaid $w43; $wOld.PSObject.Properties.Remove('PathProblem')
     $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ForceUninstallAndReinstall = $true; RemoveJava = $true; ApplyJavaPatch = $true }) -Wrapper $wOld -Exit 0 -States @((New-HelperState -V '23.09.0.0' -G 'earlier'), (New-HelperState -V '26.10.0.0'))
-    Assert-Equal "$($r.Result.Status)|$($r.Result.Message)" ("Success|" + ($want43 -join '; ')) 'case 43, a wrapper without PathProblem: nothing added'
+    Assert-Equal "$($r.Result.Status)|$($r.Result.Message)" ("Success|" + ($want43 -join '; ').Replace('.; ', '; ')) 'case 43, a wrapper without PathProblem: nothing added'
     # case 48: a service not running at the end: its account's JAVA_HOME read, the warning and its one-line form
     $jh = [pscustomobject]@{ Machine = [pscustomobject]@{ Value = 'C:\Program Files\Access Connector\OpenJDK'; Exists = $true }; Accounts = @([pscustomobject]@{ Account = 'EXAMPLE\svc-access'; Sid = 'S-1-5-21-1-2-3-1001'; Readable = $true; Value = 'C:\Program Files\Workspace ONE Access\OpenJDK'; Exists = $false }) }
     $r = Invoke-HelperTail -Job (New-HelperJob @{ UpgradePaths = $paths; ApplyJavaPatch = $true }) -Wrapper (New-WrapperSaid @{ Action = 'upgrade' }) -Exit 0 -JavaHome $jh -States @((New-HelperState -V '24.12.1.0'), (New-HelperState -V '26.10.0.0' -Stopped 'UserAuthService' -StartName 'EXAMPLE\svc-access'))
@@ -7068,7 +7077,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 2, 3 and 73; 1.4, 4.5.5): Read-Upgrade
         Copy-Item -LiteralPath $script:PathsFile -Destination (Join-Path $w 'upgrade-paths.psd1')
         $full = (Resolve-Path -LiteralPath (Join-Path $w 'upgrade-paths.psd1')).ProviderPath
         $r = Read-UpgradePaths
-        Assert-Equal "$($r.File)|$($r.ReadNewest)|$($r.Sha12)" ("$full|2026-12-14|" + (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.Substring(0, 12).ToLowerInvariant()) 'a valid file'
+        Assert-Equal "$($r.File)|$($r.ReadNewest)|$($r.Sha12)" ("$full|2026-12-19|" + (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.Substring(0, 12).ToLowerInvariant()) 'a valid file'
         Assert-True ($r.Sha12 -cmatch '^[0-9a-f]{12}$') 'Sha12 lower case'
         $t = [IO.File]::ReadAllText($script:PathsFile)
         Set-Content -LiteralPath $full -Value ($t -replace 'FormatVersion = 1', 'FormatVersion = 2' -replace "Read    = '2026-12-04'", "Read    = '2026-13-01'") -NoNewline
@@ -7111,7 +7120,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 78 and 79; A8): the help of the three 
     # (1.7.0 fix: the functions the fix round added, Get-RouteBTenantStops in the orchestrator and the
     # wrapper's state-folder, rename and Windows-build functions, are scanned too)
     $new = @{ orch = @('Get-PathRule', 'Get-UpgradePathProblems', 'Read-UpgradePaths', 'Get-UpgradeChain', 'Get-StepInstallerList', 'Get-StepChoice', 'Get-EffectiveTenant', 'Get-ConnectorRoute', 'Get-HotfixPlan', 'Get-FleetPlanRouteLines', 'Get-RouteEntryLines', 'Get-RouteNotes', 'Get-OnPremWarning', 'Get-RecommendedLines', 'Get-VerifyUpgradeLine', 'Read-ConnectorWinRM', 'Get-WinRMCredentialFor', 'New-JobJson', 'Get-RouteBTenantStops', 'Format-State', 'Get-VerifyVerdict')
-        helper = @('Get-JobInstallerVersion', 'Test-RouteBApplies', 'Get-FipsRefusal', 'Complete-Refusal', 'Get-RunAgainText', 'Get-StepDryRunNote', 'Get-WrapperOutcome', 'Get-HotfixDecision', 'Test-CertCapability', 'Get-JavaHomeInfo', 'Get-JavaHomeAfterWarnings', 'Get-ConnectorState', 'Get-KeytabRepairPlan', 'Invoke-CertificateRepair')
+        helper = @('Get-JobInstallerVersion', 'Test-RouteBApplies', 'Get-FipsRefusal', 'Complete-Refusal', 'Get-RunAgainText', 'Get-StepDryRunNote', 'Join-ResultText','Get-WrapperOutcome', 'Get-HotfixDecision', 'Test-CertCapability', 'Get-JavaHomeInfo', 'Get-JavaHomeAfterWarnings', 'Get-ConnectorState', 'Get-KeytabRepairPlan', 'Invoke-CertificateRepair')
         wrapper = @('Get-PathRule', 'Get-ConnectorProducts', 'Get-PathDataProblem', 'Get-GateDecision', 'Select-JavaEntries', 'Get-RestartSigns', 'Get-RestartDecision', 'Wait-ConnectorGone', 'Get-Leftovers', 'Get-JavaHomeInfo', 'Get-JavaHomeBeforeWarnings', 'Write-RouteBNotes', 'Read-UpgradeMarker', 'Write-UpgradeMarker',
             'Test-InsideFolder', 'Get-RenamesBeforeText', 'Test-IsLink', 'Get-AccountText', 'Get-MarkerFolderProblems', 'Get-MarkerFolder', 'Get-WindowsBuild',
             'Get-MachinePathPlan', 'Open-MachineEnvironmentKey', 'Test-MachinePathFolder', 'Get-MachinePathPlanHere', 'Remove-StaleMachinePath', 'Write-MachinePathDryRun',
@@ -7478,7 +7487,7 @@ Invoke-TestCase '1.7.0 (fix OR-16): RECOMMENDED item 11 says that the new servic
         '     missing; check the connector is active in the console; add it'
         '     back to every list in the order you wrote down; return it to the'
         '     load balancer pool.') -join "`n") 'item 11 when it is not'
-    Assert-Equal "$($a.Count)|$($b.Count)|$(@(@($a + $b) | Where-Object { $_.Length -gt 78 }).Count)" '54|54|0' 'both 54 lines, none wider than 78'
+    Assert-Equal "$($a.Count)|$($b.Count)|$(@(@($a + $b) | Where-Object { $_.Length -gt 78 }).Count)" '55|55|0' 'both 55 lines, none wider than 78'
     Assert-Equal (@($a | Select-Object -First $i) -join "`n") (@($b | Select-Object -First $i) -join "`n") 'the block before item 11: the same'
     Assert-Equal (@($a | Select-Object -Skip ($i + 7)) -join "`n") (@($b | Select-Object -Skip ($i + 7)) -join "`n") 'the block after item 11: the same'
     # a dry run (2026-12-15): item 11 says that a real run does not apply the hotfix; nothing else changes
@@ -7494,7 +7503,7 @@ Invoke-TestCase '1.7.0 (fix OR-16): RECOMMENDED item 11 says that the new servic
         '     load balancer pool.') -join "`n") 'item 11 of a dry run when it is not applied'
     $cRest = (@($c | Select-Object -First ($i + 3)) + @($c | Select-Object -Skip ($i + 4))) -join "`n"
     $bRest = (@($b | Select-Object -First ($i + 3)) + @($b | Select-Object -Skip ($i + 4))) -join "`n"
-    Assert-Equal "$($c.Count)|$(@($c | Where-Object { $_.Length -gt 78 }).Count)|$($cRest -ceq $bRest)" '54|0|True' 'a dry run: 54 lines, none wider than 78, the rest as a real run'
+    Assert-Equal "$($c.Count)|$(@($c | Where-Object { $_.Length -gt 78 }).Count)|$($cRest -ceq $bRest)" '55|0|True' 'a dry run: 55 lines, none wider than 78, the rest as a real run'
     Assert-Equal ($d -join "`n") ($a -join "`n") 'a dry run, the hotfix applied: as a real run'
     # the part before YES: route B without JavaPatchDir, with it, and to a target the hotfix is not listed for
     $rd = @{ 'connector1.example.local' = (New-RouteRead -Version '23.09.0.0.111') }
@@ -9933,7 +9942,7 @@ Invoke-TestCase '1.7.0 (2026-12-16): the wrapper''s run: after a good route B th
     Assert-Equal "$($r.Exit)|$($r.Result.PathProblem)|$(@($r.Result.Leftovers) -join ' / ')|$(@($r.Result.JavaHomeWarnings).Count)" "0|$pp|$still|0" 'the Path write fails: PathProblem, the entry reworded, the exit code unchanged'
     Assert-True (Test-WfLine $r "[WARN ] After the install: the machine Path entry $($script:B2Entry) still points at a folder that does not exist; it was not removed.") "the WARN after the install: $($r.RunLog)"
     $h = Invoke-HelperTail -Job (New-HelperJob @{ ForceUninstallAndReinstall = $true; RemoveJava = $true }) -Wrapper (New-WrapperSaidOf $r.Result) -Exit 0 -States @((New-HelperState -V '21.08.0.1' -G 'earlier'), (New-HelperState -V '26.10.0.0'))
-    Assert-Equal "$($h.Result.Status)|$(@($h.Result.Warnings) -join ' / ')|$($h.Result.Message)" "Success|$still / $pp|$still; $pp" 'the helper: the reworded entry, then PathProblem, in Warnings and the message'
+    Assert-Equal "$($h.Result.Status)|$(@($h.Result.Warnings) -join ' / ')|$($h.Result.Message)" "Success|$still / $pp|$($still -replace '\.$', ''); $pp" 'the helper: the reworded entry, then PathProblem, in Warnings and the message'
     # the check itself fails (JAVA_HOME cannot be read then): one WARN, the lists as said (the machine said once), exit 0
     $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ JavaHomeAfterThrows = $true })
     Assert-Equal ([regex]::Matches($r.RunLog, '\[WARN \] The warnings above could not be checked again after the install: .* The result keeps them as said\.').Count) 1 "one WARN for the check that failed: $($r.RunLog)"
@@ -9960,7 +9969,7 @@ Invoke-TestCase '1.7.0 (2026-12-16): the runs that never check again: route B wh
     Assert-Equal "$(@($r.Result.Leftovers) -join ' / ')|$(@($r.Result.JavaHomeWarnings).Count)" "$($script:B2LeftJava) / $($script:B2LeftPath)|0" 'the leftovers as said; the machine line said once (as a leftover)'
     $h = Invoke-HelperTail -Job (New-HelperJob @{ ForceUninstallAndReinstall = $true; RemoveJava = $true }) -Wrapper (New-WrapperSaidOf $r.Result) -Exit 1603 -States @((New-HelperState -V '21.08.0.1' -G 'earlier'), (New-HelperState -V '' -G '' -Services @())) -RestoreNotes @()
     $f12 = 'installer exit 1603; the connector was uninstalled and the install failed: no connector is installed. Fix the cause, then run the same command again: it installs fresh. If the installer log shows the configuration file was rejected, generate a new file in the Access console, put it where the fleet entry names it, and run again. This tool cannot generate it.'
-    Assert-Equal "$($h.Result.Status)|$($h.Result.Message)" "Failed|$f12; $($script:B2LeftJava); $($script:B2LeftPath)" 'F12: the message, then the two leftover lines'
+    Assert-Equal "$($h.Result.Status)|$($h.Result.Message)" "Failed|$($f12 -replace '\.$', ''); $($script:B2LeftJava -replace '\.$', ''); $($script:B2LeftPath)" 'F12: the message, then the two leftover lines'
     # route B stopped for a restart (uninstall exit 3010): nothing checked; the machine line kept; no leftovers
     $r = Invoke-WfB2 -Fixture (New-WfB2Fixture -More @{ UninstallExit = @{ $script:WfGuid = 3010 } })
     Assert-Equal "$($r.Exit)|$($r.Result.RestartNeeded)|$(@($r.Result.JavaHomeWarnings) -join ' / ')|$(@($r.Result.Leftovers).Count)" "1|True|$($script:B2MachineLine)|0" 'a restart stop: the machine line kept, no leftovers'
@@ -10116,7 +10125,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 16, 17, 63 and 73): an SSH dry run wit
         $reads = @(Get-Calls $sshLog | Where-Object { $_ -match 'powershell -NoProfile -NonInteractive -Command -$' })
         Assert-Equal $reads.Count 2 'case 16: one read-only read per connector'
         Assert-True (@(Get-Calls $scpLog).Count -eq 0) 'case 16: nothing copied before YES'
-        Assert-True ((@(Get-Content -LiteralPath $audit)[-1]) -match 'paths=2026-12-14/[0-9a-f]{12} route=connector1\.example\.local:step,connector2\.example\.local:direct"$') "case 73: the audit line: $(@(Get-Content -LiteralPath $audit)[-1])"
+        Assert-True ((@(Get-Content -LiteralPath $audit)[-1]) -match 'paths=2026-12-19/[0-9a-f]{12} route=connector1\.example\.local:step,connector2\.example\.local:direct"$') "case 73: the audit line: $(@(Get-Content -LiteralPath $audit)[-1])"
     } finally { Use-PathsFile -None; Set-FakeSsh @{}; Remove-Item -LiteralPath $audit -ErrorAction SilentlyContinue }
 }
 Invoke-TestCase '1.7.0 (contract 7, cases 20, 63 and 30): StepInstallers in the real script: a file that is missing is in the missing-files stop; a name without a version, or two of one version, stop the run; a version the data does not list is a note; with no data file SSH stops; Stage notes it and stages the group''s installer, with the on-premises warning at the end of PLAN; -ForceUninstallAndReinstall with -Parallel stops before any connector is contacted' {
@@ -10302,7 +10311,7 @@ Invoke-TestCase '1.7.0 (fix round): a real SSH run of the real script with upgra
         $rows = @(Import-Csv -LiteralPath $csv[0].FullName)
         Assert-Equal (@($rows | ForEach-Object { "$($_.Connector)=$($_.Status)/$($_.From)/$($_.To)" }) -join ',') 'connector1.example.local=Success/24.12.1.0/26.10.0.0,connector2.example.local=Success/24.12.0.0/26.10.0.0' 'the CSV rows'
         $al = @(Get-Content -LiteralPath $audit)[-1]
-        Assert-True ($al -match ' outcome=SUCCESS ' -and $al -match 'paths=2026-12-14/[0-9a-f]{12} route=connector1\.example\.local:direct,connector2\.example\.local:direct') "the audit line: $al"
+        Assert-True ($al -match ' outcome=SUCCESS ' -and $al -match 'paths=2026-12-19/[0-9a-f]{12} route=connector1\.example\.local:direct,connector2\.example\.local:direct') "the audit line: $al"
         # the password, as typed and base64-encoded (as it goes to the helper on standard input), nowhere on the screen, in the ssh calls or in a file of the run
         Assert-True (-not $r.Text.Contains($pw) -and -not $r.Text.Contains($pw64)) 'the password on the screen'
         Assert-True (-not (@(Get-Calls $sshLog) -join "`n").Contains($pw64) -and -not (@(Get-Calls $sshLog) -join "`n").Contains($pw)) 'the password in the ssh calls'

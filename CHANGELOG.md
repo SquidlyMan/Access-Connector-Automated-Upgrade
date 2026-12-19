@@ -2,6 +2,16 @@
 
 Versions are those of `Invoke-AccessConnectorUpgrade.ps1` and `Invoke-ConnectorUpgradeLocal.ps1`, which are released together, and since 1.5.5 of `Install-AccessConnector.ps1` too.
 
+## 1.7.1 - 2026-12-19
+
+Wording only; what a run does is unchanged.
+
+- **The on-premises warning names Omnissa's Interoperability Matrix.** It said that 26.05 is the last connector version for on-premises Access 24.12.x, with an upgrade guide as its source, and that "connectors of the cloud service are not concerned". The matrix, read on 2026-12-19, shows that connector 26.10 is not supported with on-premises 26.07 either, and is compatible with on-premises 26.10. The warning now says 24.12.x to 26.07, asks to stop at 26.05 only for those releases, and says that SaaS tenants support the latest connector. The data is in `FleetDeploy/upgrade-paths.psd1`, with the links in a comment.
+- **No full links on screen.** The warning and the scripts' `-Help` name Omnissa's site only.
+- **RECOMMENDED, item 9, says what the lab showed.** It said that the console's answer to a reinstall with or without deleting the services first was not tested. In the lab a connector without Kerberos Auth came back as one entry with its services active, both ways.
+- **No `.;` in the summary.** Where a result message has several parts, the full stop before the next part is dropped (seen in a dry run of `-ForceUninstallAndReinstall` on 2026-12-19).
+- **Validation Record:** the check of the warnings after a good install is proven (a real run of 1.7.0, 2026-12-19).
+
 ## 1.7.0 - 2026-12-19
 
 Older connectors, on the owner's decisions of 2026-12-13. The tool now recognises both generations of the connector (`Access Connector`, and the earlier `Workspace ONE Access Connector` with its own service names and folder), keeps the supported upgrade paths as data in a file of their own instead of trusting any upgrade, and offers two ways on for a connector whose version has no supported direct upgrade to its group's installer: step by step, one listed in-place upgrade per run, or uninstall and install fresh with the new switch `-ForceUninstallAndReinstall`. Before `YES` it reads what is installed and says, per connector, how far the run gets. Eight changes reach real runs that use no new switch: the owner confirmed seven on 2026-12-13 (C1 to C7 below) and asked for the eighth on 2026-12-15 (C8). It includes 1.6.0, which was not released on its own (below).
