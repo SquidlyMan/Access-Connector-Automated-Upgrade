@@ -5293,7 +5293,7 @@ Invoke-TestCase '1.7.0 (contract 7, cases 33-37): the restart rule after a route
     $d = Get-RestartDecision -UninstallExit 0 -JavaResults @() -Before $none -After $none -Folder $f
     Assert-Equal "$($d.Reason)|$($d.Text)" '|' 'no sign: no stop'
 }
-Invoke-TestCase '1.7.0 (contract 7, case 35): Windows'' restart signs (Get-RestartSigns): the Component Based Servicing key, and only the PendingFileRenameOperations entries inside the product folder (\??\ and !\??\ forms)' {
+Invoke-TestCase '1.7.0 (contract 7, case 35): Windows'' restart signs (Get-RestartSigns): the Component Based Servicing key, and only the PendingFileRenameOperations entries inside the product folder (\??\, !\??\ and *1\??\ forms)' {
     . ([scriptblock]::Create((Get-FnText wrapper @('Test-InsideFolder', 'Get-RestartSigns'))))
     $f = 'C:\Program Files\Workspace ONE Access'
     $reg = @{ Cbs = $true; Ren = @() }
@@ -5304,6 +5304,9 @@ Invoke-TestCase '1.7.0 (contract 7, case 35): Windows'' restart signs (Get-Resta
     $reg.Ren = @("\??\$f\Directory Sync Service\lib\a.jar", '', "!\??\C:\Windows\Temp\b.tmp", '', "\??\$f\OpenJDK\bin\java.dll", "\??\C:\Program Files\Workspace ONE Access2\c.dll")
     $s = Get-RestartSigns -Folder $f
     Assert-Equal "$($s.Cbs)|$(@($s.Renames) -join ';')" "True|$f\Directory Sync Service\lib\a.jar;$f\OpenJDK\bin\java.dll" 'the signs'
+    $reg.Ren = @("*1\??\$f\lib\a.jar", '', "!*1\??\$f\lib\b.jar", '', "*12!\??\$f\lib\c.jar", '', "*1\??\C:\Windows\Temp\d.tmp", '', "*1\??\C:\Program Files\Workspace ONE Access2\e.dll", '')
+    $s = Get-RestartSigns -Folder $f
+    Assert-Equal (@($s.Renames) -join ';') "$f\lib\a.jar;$f\lib\b.jar;$f\lib\c.jar" 'a *1 prefix, with or without !, is taken off: inside the folder counts, outside does not'
     $reg.Cbs = $false; $reg.Ren = @("\??\C:\Windows\Temp\b.tmp", '')
     $s = Get-RestartSigns -Folder $f
     Assert-Equal "$($s.Cbs)|$(@($s.Renames).Count)" 'False|0' 'an entry outside the folder is not a sign of this uninstall'
@@ -6270,11 +6273,12 @@ Invoke-TestCase '1.7.0 (2026-12-19): the YES prompt: stopped services are announ
     $every = "Each connector's services stop for roughly 10 minutes while it upgrades."
     $same = & $mk 'same'; $up = & $mk 'direct' '26.10'
     foreach ($none in $null, @()) { $r = Get-DowntimeText -Routes $none; Assert-True ($r.Count -eq -1 -and $r.Text -eq $every) "no routes: $($r.Count) $($r.Text)" }
-    foreach ($k in 'same', 'newer', 'refused', 'nopath', 'below', 'nochain') { $r = Get-DowntimeText -Routes @(& $mk $k); Assert-True ($r.Count -eq 0 -and $r.Text -like 'ROUTE shows nothing to install on the selected connectors, so no services are expected to stop.*' -and $r.Text -notmatch '10 minutes') "${k}: $($r.Text)" }
+    foreach ($k in 'same', 'newer', 'refused', 'nopath', 'below', 'nochain') { $r = Get-DowntimeText -Routes @(& $mk $k); Assert-True ($r.Count -eq 0 -and $r.Text -like 'ROUTE shows nothing to install on the selected connectors, so no services are expected to stop*' -and $r.Text -notmatch '10 minutes' -and ($r.Text -like '*, unless the Java4Shell patch is missing on one: adding it restarts that connector''s services. Each*') -eq ($k -eq 'same')) "${k}: $($r.Text)" }
+    $r = Get-DowntimeText -Routes @($same) -Patch $false; Assert-True ($r.Text -ceq 'ROUTE shows nothing to install on the selected connectors, so no services are expected to stop. Each connector is checked again when the run reaches it.') "no patch in this run: $($r.Text)"
     foreach ($k in 'fresh', 'forcereinstall', 'direct', 'nodataentry', 'update', 'uninstallreinstall', 'step') { $r = Get-DowntimeText -Routes @(& $mk $k '26.10'); Assert-True ($r.Count -eq 1 -and $r.Text -eq $every) "${k}: $($r.Text)" }
     foreach ($k in 'notread', 'unknowntarget') { $r = Get-DowntimeText -Routes @(& $mk $k); Assert-True ($r.Count -eq 1 -and $r.Text -eq $every) "${k}: $($r.Text)" }
     $r = Get-DowntimeText -Routes @(& $mk 'notread' '' $true); Assert-True ($r.Count -eq 0) "not read with -ForceUninstallAndReinstall is not contacted: $($r.Text)"
-    $r = Get-DowntimeText -Routes @($same, $up, $same); Assert-True ($r.Count -eq 1 -and $r.Text -like 'Services stop for roughly 10 minutes on 1 of the 3 selected connectors,*') "mixed: $($r.Text)"
+    $r = Get-DowntimeText -Routes @($same, $up, $same); Assert-True ($r.Count -eq 1 -and $r.Text -like 'Services stop for roughly 10 minutes on 1 of the 3 selected connectors,*whose services stay up, unless the Java4Shell patch is missing on one: adding it restarts that connector''s services.') "mixed: $($r.Text)"
     $r = Get-DowntimeText -Routes @($same, $up, (& $mk 'notread')); Assert-True ($r.Count -eq 2 -and $r.Text -like 'Services stop for roughly 10 minutes on up to 2 of the 3 selected connectors,*') "mixed, one not read: $($r.Text)"
     # real routes, as ROUTE works them out
     $data = Get-PathData

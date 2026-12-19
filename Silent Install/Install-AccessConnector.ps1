@@ -1493,13 +1493,14 @@ function Uninstall-JavaEntry { param($Entry, [string]$LogFile)
 
 # Windows' own signs of a pending restart (4.7 step 7 c): the Component Based Servicing key, and the
 # entries of PendingFileRenameOperations that lie inside the product folder.
+# An entry is \??\<path>, with ! (replace) or * and a number (*1, seen in the lab) in front or not.
 function Get-RestartSigns { param([string]$Folder)
     $cbs = $false; $ren = @()
     try { $cbs = [bool](Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') } catch { }
     try {
         $v = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction Stop).PendingFileRenameOperations
         foreach ($e in @($v)) {
-            $p = ([string]$e) -replace '^!?\\\?\?\\', ''
+            $p = ([string]$e) -replace '^(?:!|\*\d+)*\\\?\?\\', ''
             if ($p -and (Test-InsideFolder $p $Folder)) { $ren += $p }
         }
     } catch { }
