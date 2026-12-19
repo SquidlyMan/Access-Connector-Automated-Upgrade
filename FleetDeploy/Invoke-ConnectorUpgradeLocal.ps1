@@ -35,7 +35,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.7.0'
+$script:Version  = '1.7.1'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
@@ -224,7 +224,7 @@ function Show-Help {
     Write-UiParam 'docs/Getting-Started.md' 'From nothing to a first upgrade, step by step; it covers Stage and -Schedule (also as Getting-Started.pdf).'
     Write-UiParam 'docs/Command-Reference.md' 'Every mode and switch of the scripts.'
     Write-UiParam 'docs/Troubleshooting.md' 'Messages, causes and fixes.'
-    Write-UiText 'Omnissa (https://www.omnissa.com/): KB 6001878 (CVE-2026-114938 impact) and the Access Connector installation guide.'
+    Write-UiText 'Omnissa (www.omnissa.com): KB 6001878 (CVE-2026-114938 impact) and the Access Connector installation guide.'
     Write-Host ''
 }
 
@@ -1570,6 +1570,14 @@ function Get-StepDryRunNote { param([string]$StepVersion, [string]$TargetVersion
     # What the dry run of an in-between step says a real run would do (it is always step 1).
     return ('A real run would install ' + $StepVersion + ', a step toward ' + $TargetVersion + ' (step 1 of ' + $StepCount + ').')
 }
+# The parts of a result message as one line, joined with '; ' (empty ones left out). The full stop at
+# the end of a part is dropped where another part follows, so that no '.;' is shown (1.7.1). Pure.
+function Join-ResultText { param($Parts)
+    $p = @(@($Parts) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    for ($i = 0; $i -lt $p.Count - 1; $i++) { $p[$i] = $p[$i] -replace '(?<!\.)\.$', '' }
+    return ($p -join '; ')
+}
+
 function Get-WrapperOutcome { param($Wrapper, $ExitCode, $Job, [bool]$InstallOk, [string]$RealRunNote, [string]$InstalledBefore)
     # How the run ends, from the object Install-AccessConnector.ps1 leaves ($Wrapper:
     # $global:InstallAccessConnectorResult, $null from one before 1.6.0) and its exit code, read
@@ -2622,7 +2630,7 @@ if ($job.DryRun) {
     # the two marks (above), apart from the message, which only shows them
     if ($svcRejected -and -not $installOk) { $result['ServiceAccountRejected'] = $true; $result.Message += "; the domain refused the service account's sign-in" }
     if ($svcUnknown) { $result['ServiceAccountUnknown'] = $true; $result.Message += '; the installer script did not say whether the domain refused the service account' }
-    if ($outcome.Kind -ne 'refused' -and $warnings.Count) { $result.Warnings = @($warnings); $result.Message = (@($result.Message) + @($warnings) | Where-Object { $_ }) -join '; ' }
+    if ($outcome.Kind -ne 'refused' -and $warnings.Count) { $result.Warnings = @($warnings); $result.Message = Join-ResultText (@($result.Message) + @($warnings)) }
     $result.After = Get-ConnectorState
     Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
     if ($outcome.Kind -eq 'refused') { Write-AuditEntry 'FAILED' 'gate' ($outcome.Refusal + ': ' + [string]$wrapperSaid.RefusalText); exit 1 }
@@ -2664,7 +2672,7 @@ if ($outcome.Kind -eq 'failed') {
     foreach ($note in $put) { Say ("After the failed install: " + $note) 'WARN' }
     if ($put.Count) { $result.Message += '; ' + ($put -join '; ') }
     $result.Message += $outcome.Tail
-    if ($warnings.Count) { $result.Warnings = @($warnings); $result.Message = (@($result.Message) + @($warnings) | Where-Object { $_ }) -join '; ' }
+    if ($warnings.Count) { $result.Warnings = @($warnings); $result.Message = Join-ResultText (@($result.Message) + @($warnings)) }
     $result.After = Get-ConnectorState
     Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
     Write-AuditEntry 'FAILED' 'install' $result.Message
@@ -2793,7 +2801,7 @@ $result.Warnings = @($warnings)
 if ($problems.Count) {
     $result.Status = 'Unhealthy'; $result.Message = ($problems -join '; ')
     Write-ErrorEntry ("Post-upgrade check failed: " + $result.Message) 'health'
-    if ($warnings.Count) { $result.Message = (@($result.Message) + @($warnings) | Where-Object { $_ }) -join '; ' }
+    if ($warnings.Count) { $result.Message = Join-ResultText (@($result.Message) + @($warnings)) }
     Write-Result -Result ([pscustomobject]$result) -LogDir $logDir
     Write-AuditEntry 'FAILED' 'health' $result.Message
     exit 1
@@ -2802,7 +2810,7 @@ $result.Status = 'Success'
 # An in-between step (1.7.0): the connector is on the step's version; the same command takes the next.
 $runAgain = ''
 if ([string]$job.StepVersion) { $result.NextStep = [string]$job.NextStep; $runAgain = Get-RunAgainText -StepVersion ([string]$job.StepVersion) -NextStep ([string]$job.NextStep) }
-$result.Message = (@($runAgain) + @($warnings) | Where-Object { $_ }) -join '; '
+$result.Message = Join-ResultText (@($runAgain) + @($warnings))
 Say ("After: version {0}; {1} services running; java with flag {2}/{3}" -f $after.InstalledVersion, $running, $after.JavaWithFlag, $after.JavaCount) 'OK'
 if ($runAgain) { Say $runAgain 'OK' }
 Write-Result -Result ([pscustomobject]$result) -LogDir $logDir

@@ -47,7 +47,7 @@ $ErrorActionPreference = 'Stop'
 # 'pwsh -File' passes "A,B" as one string, so split comma lists here.
 if ($Tenant)    { $Tenant    = @($Tenant    | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if ($Connector) { $Connector = @($Connector | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-$script:Version  = '1.7.0'
+$script:Version  = '1.7.1'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-AccessConnectorUpgrade.ps1'
 $script:Started  = Get-Date
@@ -436,8 +436,7 @@ function Show-Help {
     Write-UiParam 'docs/Troubleshooting.md' 'Messages, causes and fixes.'
     Write-UiParam 'docs/Security.md' 'Passwords, logs and what never to attach to a report.'
     Write-UiParam 'docs/AI-Guide.md' 'All of the documents in short, for an AI assistant that helps you run the tool.'
-    Write-UiText 'Omnissa (https://www.omnissa.com/): the Access Connector installation guide (silent mode chapter), KB 6001878 and advisory OMSA-2026-0003. Report a vulnerability in the connector itself to Omnissa Security Response:'
-    Write-UiCmd 'https://www.omnissa.com/omnissa-security-response'
+    Write-UiText 'Omnissa (www.omnissa.com): the Access Connector installation guide (silent mode chapter), KB 6001878 and advisory OMSA-2026-0003. Report a vulnerability in the connector itself to Omnissa Security Response (www.omnissa.com).'
     Write-Host ''
 }
 
@@ -2135,8 +2134,8 @@ function Get-OnPremWarning { param($Data, [string[]]$Versions, [bool]$DryRun = $
         if (-not $top -or (Compare-VersionText $v $top) -gt 0) { $top = $v }
     }
     if (-not $top) { return '' }
-    return ("On-premises Access: $(if ($DryRun) { 'a real run' } else { 'this run' }) installs $top. The path data says $last is the last connector version that supports $($Data.OnPremises.Access) (source: $($Data.OnPremises.Source)). " +
-        "If these connectors serve an on-premises Access appliance, stop at $last. This tool cannot tell whether a tenant is on-premises. Connectors of the cloud service are not concerned.") }
+    return ("On-premises Access: $(if ($DryRun) { 'a real run' } else { 'this run' }) installs $top. The path data says $last is the last connector version supporting $($Data.OnPremises.Access) (source: $($Data.OnPremises.Source)). " +
+        "If these connectors serve one of those on-premises releases, stop at $last. This tool cannot tell whether a tenant is on-premises. Per Omnissa Interoperability Matrix and Documentation, SaaS Access tenants support the latest Access Connector install.") }
 function Get-RouteBTenantStops { param($Routes)
     # The stop for -ForceUninstallAndReinstall: one connector of an Access tenant per run (the build
     # contract, 5.8, B14). Of the routes that uninstall (Kind uninstallreinstall), two are of one
@@ -2244,15 +2243,16 @@ function Get-RecommendedLines { param([bool]$RouteB, [bool]$KerberosStep, [bool]
             '     Connectors > the connector > Manage > delete each service. The'
             '     procedure says this cannot be undone and a snapshot does not'
             '     bring the services back. This tool cannot check whether you did'
-            '     it and does not need it to run. What the console shows after a'
-            '     reinstall with or without this step was not tested with this'
-            '     tool; further testing is needed on what is possible.'
+            '     it and does not need it to run. In the lab, with and without'
+            '     this step, the connector came back in the console as one entry'
+            '     with its services active (connectors without Kerberos Auth).'
             ' 10. Record what the reinstall loses (listed above per connector).'
             ' 11. After the run, in the procedure''s order: apply your recorded'
             '     edits to the service .xml files by hand and restart those') + $item11 + @(
             ' 12. After the last connector: every connector that runs User Auth on'
             '     the same version and the same patch.'
-            '  None of this was tested with this tool; further testing is needed.')) { $l.Add($x) }
+            '  Apart from item 9, none of this was tested with this tool; further'
+            '  testing is needed.')) { $l.Add($x) }
     }
     if ($KerberosStep) {
         $l.Add('')
