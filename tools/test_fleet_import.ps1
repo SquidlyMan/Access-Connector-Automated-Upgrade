@@ -212,6 +212,33 @@ Invoke-TestCase 'top-level settings of an existing file are carried; only the fi
     Assert-Equal (@($back.StagingFolders) -join '|') 'Deploy/AccessConnector|\\fileserver.example.local\Deploy\AccessConnector' 'StagingFolders'
     Assert-Equal $back.CentralLogRoot 'Logs\Fleet' 'CentralLogRoot'
 }
+Invoke-TestCase '1.7.0 (build contract 2.2.5, section 7 case 77): StepInstallers of an existing file is carried (text and table items), written after JavaPatchDir with its comment block, and reads back equal; a new file gets the commented example; the top-level keys an import carries include it' {
+    Assert-Equal ((Get-FleetImportTopKeys) -join ',') 'StagingRoot,StagingFolders,CentralLogRoot,InstallScript,JavaPatchDir,StepInstallers' 'Get-FleetImportTopKeys'
+    $steps = @('Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe', [ordered]@{ Installer = 'Installers\step2.exe'; InstallerVersion = '24.12.1.0' })
+    $old = [ordered]@{ InstallScript = 'Silent Install\Install-AccessConnector.ps1'; JavaPatchDir = 'Installers\Java4shellPatch'; StepInstallers = $steps; Tenants = @() }
+    $text = ConvertTo-FleetFileText -Tenants $rtConv.Tenants -TopLevel $old -Source 'roundtrip.csv' -Generator $gen -Stamp $stamp
+    $iJ = $text.IndexOf("    JavaPatchDir   = 'Installers\Java4shellPatch'"); $iC = $text.IndexOf('    # StepInstallers (optional): installers of in-between versions, for connectors whose'); $iS = $text.IndexOf('    StepInstallers = @('); $iT = $text.IndexOf('    Tenants = @(')
+    Assert-True ($iJ -gt 0 -and $iC -gt $iJ -and $iS -gt $iC -and $iT -gt $iS) "the order JavaPatchDir, the comment block, StepInstallers, Tenants: $iJ $iC $iS $iT"
+    $back = Import-PowerShellDataFile -LiteralPath (Write-FleetText 'steps-carried.psd1' $text)
+    Assert-None @(Compare-FleetData -Tenants $rtConv.Tenants -TopLevel $old -Actual $back) 'differences'
+    Assert-Equal (@($back.StepInstallers)[0]) 'Installers\Workspace-ONE-Access-Connector-Installer-24.07.0.0.exe' 'the text item'
+    Assert-Equal "$(@($back.StepInstallers)[1].Installer)|$(@($back.StepInstallers)[1].InstallerVersion)" 'Installers\step2.exe|24.12.1.0' 'the table item'
+    # a single text is carried as written
+    $one = [ordered]@{ InstallScript = 'Silent Install\Install-AccessConnector.ps1'; StepInstallers = 'Installers\Access-Connector-Installer-24.12.1.0.exe' }
+    $back = Import-PowerShellDataFile -LiteralPath (Write-FleetText 'steps-one.psd1' (ConvertTo-FleetFileText -Tenants $rtConv.Tenants -TopLevel $one -Source 'roundtrip.csv' -Generator $gen -Stamp $stamp))
+    Assert-Equal (@($back.StepInstallers) -join '|') 'Installers\Access-Connector-Installer-24.12.1.0.exe' 'a single text'
+    Assert-None @(Compare-FleetData -Tenants $rtConv.Tenants -TopLevel $one -Actual $back) 'differences (a single text)'
+    # a new file: the comment block and the commented example, the same lines as fleet.example.psd1
+    $text = ConvertTo-FleetFileText -Tenants $rtConv.Tenants -TopLevel $null -Source 'roundtrip.csv' -Generator $gen -Stamp $stamp
+    $want = @('    # StepInstallers (optional): installers of in-between versions, for connectors whose', "    # version has no listed direct upgrade to their group's installer (the supported paths",
+        '    # are in upgrade-paths.psd1 beside the scripts). Each run takes one step per connector', '    # and ends with RUN AGAIN; run the same command again. Paths are relative to the staging',
+        '    # root; a file whose name carries no version is given as a table. Not used with', '    # -Mode Stage, and no step is taken with -Parallel.', '    # StepInstallers = @(',
+        "    #     'Installers\<installer of an in-between version>.exe'", "    #     @{ Installer = 'Installers\<installer>.exe'; InstallerVersion = '<its version>' }", '    # )')
+    Assert-True ($text.Contains(($want -join "`r`n"))) 'a new file: the comment block and the commented example'
+    $ex = [IO.File]::ReadAllText($example) -replace "`r`n", "`n"
+    Assert-True ($ex.Contains(($want -join "`n"))) 'fleet.example.psd1 has the same block'
+    Assert-True (-not (Import-PowerShellDataFile -LiteralPath (Write-FleetText 'steps-new.psd1' $text)).ContainsKey('StepInstallers')) 'a new file has no StepInstallers setting'
+}
 Invoke-TestCase 'Compare-FleetData finds a changed value, a changed type and a missing connector' {
     $text = ConvertTo-FleetFileText -Tenants $rtConv.Tenants -TopLevel $exTop -Source 'x' -Generator $gen -Stamp $stamp
     $t1 = $text.Replace("Name                = 'TENANT2'", "Name                = 'TENANT3'")
@@ -379,6 +406,42 @@ Invoke-TestCase 'groups in order of first appearance, connectors in row order' {
     Assert-None $r.Problems 'problems'
     Assert-Equal (@($r.Conv.Tenants | ForEach-Object { $_.Name + ':' + (@($_.Connectors | ForEach-Object { $_.Host }) -join '+') }) -join ' ') 'TENANT2:connector3.example.local+connector4.example.local TENANT1:connector1.example.local+connector2.example.local' 'order'
     Assert-Has $r.Warnings "^row 5 Group: 'tenant1' is taken as 'TENANT1'" 'warning'
+}
+Invoke-TestCase 'group names (1.6.0): a Group written in another letter case or with spaces around it joins its group, so the fleet file written never holds two groups of one Name (compared as a run compares them)' {
+    $r = Import-TestSheet 'one-name.csv' @(
+        (New-Row @{ Host = 'connector1.example.local' }), @{ Group = ' tenant1 '; Host = 'connector2.example.local' },
+        @{ Group = 'TENANT1  '; Host = 'connector3.example.local' }, (New-Row @{ Group = 'TENANT2'; Host = 'connector4.example.local' }))
+    Assert-None $r.Problems 'problems'
+    Assert-Equal (@($r.Conv.Tenants | ForEach-Object { $_.Name + ':' + (@($_.Connectors | ForEach-Object { $_.Host }) -join '+') }) -join ' ') 'TENANT1:connector1.example.local+connector2.example.local+connector3.example.local TENANT2:connector4.example.local' 'groups'
+    Assert-Has $r.Warnings "^row 3 Group: 'tenant1' is taken as 'TENANT1'" 'warning'
+    $back = Import-PowerShellDataFile -LiteralPath (Write-FleetText 'one-name.psd1' (ConvertTo-FleetFileText -Tenants $r.Conv.Tenants -TopLevel $null -Source 'one-name.csv' -Generator $gen -Stamp $stamp))
+    $names = @($back.Tenants | ForEach-Object { [string]$_.Name })
+    Assert-Equal ($names -join ',') 'TENANT1,TENANT2' 'the Names written'
+    Assert-True (@($names | ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique).Count -eq $names.Count) "two Names written are one: $($names -join ', ')"
+    # a later row of the group with another setting is a problem, not a second group
+    $r = Import-TestSheet 'one-name-conflict.csv' @((New-Row @{ Host = 'connector1.example.local' }), (New-Row @{ Group = 'tenant1'; Host = 'connector2.example.local'; Services = 'DirectorySyncService' }))
+    Assert-Has $r.Problems "^group TENANT1 Services: row 2 says .* but row 3 says 'DirectorySyncService'" 'problem'
+    # ConvertFrom-FleetRows takes the spaces off every cell itself, not only the readers before it
+    $t = [pscustomobject]@{ Columns = @('Group', 'Host', 'Installer', 'ConfigFile', 'Services'); Problems = @(); Warnings = @()
+        Rows = @([pscustomobject]@{ RowNumber = 2; Values = [ordered]@{ Group = 'TENANT1'; Host = 'connector1.example.local'; Installer = 'Installers\Access-Connector-Installer.exe'; ConfigFile = 'Configs\tenant1-es-config.json'; Services = 'DirectorySyncService,UserAuthService' } },
+                 [pscustomobject]@{ RowNumber = 3; Values = [ordered]@{ Group = ' tenant1 '; Host = ' connector2.example.local '; Installer = ''; ConfigFile = ''; Services = '' } }) }
+    $c = ConvertFrom-FleetRows -Table $t
+    Assert-None $c.Problems 'problems, cells with spaces around them given straight to ConvertFrom-FleetRows'
+    Assert-Equal (@($c.Tenants | ForEach-Object { $_.Name + ':' + (@($_.Connectors | ForEach-Object { $_.Host }) -join '+') }) -join ' ') 'TENANT1:connector1.example.local+connector2.example.local' 'cells with spaces around them, given straight to ConvertFrom-FleetRows'
+    Assert-Has $c.Warnings "^row 3 Group: 'tenant1' is taken as 'TENANT1'" 'warning'
+}
+Invoke-TestCase 'group and host names (1.6.0): only ASCII letters pass, so a letter that matches an ASCII letter only when letter case is ignored (the Kelvin sign, a capital I with a dot) is refused in Group and Host, and no two groups the run takes for one Name are written' {
+    $kx = [string][char]0x212A + 'X'; $idot = [string][char]0x0130 + 'X'
+    foreach ($g in $kx, $idot) {
+        $r = Import-TestSheet 'kelvin-group.csv' @((New-Row @{ Group = $g; Host = 'connector1.example.local' }), (New-Row @{ Group = $g.ToLowerInvariant().Replace([string][char]0x0130, 'i'); Host = 'connector2.example.local' })) -Encoding 'utf8bom'
+        Assert-Has $r.Problems ("^row 2 Group: '" + [regex]::Escape($g) + "' may hold only letters, digits, dots, dashes and underscores") "the Group '$g'"
+    }
+    $r = Import-TestSheet 'kelvin-host.csv' @((New-Row @{ Host = "connector1.e${kx}ample.local" })) -Encoding 'utf8bom'
+    Assert-Has $r.Problems ("^row 2 Host: 'connector1\.e" + [regex]::Escape($kx) + "ample\.local' is not a DNS name or IPv4 address") 'the Host'
+    # ASCII names in every case still pass, and join as before
+    $r = Import-TestSheet 'ascii-case.csv' @((New-Row @{ Group = 'Tenant-1.A_b'; Host = 'Connector1.Example.Local' }), (New-Row @{ Group = 'TENANT-1.a_B'; Host = 'connector2.example.local' }))
+    Assert-None $r.Problems 'problems, ASCII names'
+    Assert-Equal (@($r.Conv.Tenants | ForEach-Object { $_.Name }) -join ',') 'Tenant-1.A_b' 'one group'
 }
 
 # ---------------------------------------------------------------- xlsx

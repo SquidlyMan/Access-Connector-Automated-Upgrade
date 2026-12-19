@@ -7,6 +7,8 @@ There are two ways to write it:
 - **By hand:** copy `FleetDeploy/fleet.example.psd1` and edit it. The settings are described below.
 - **From a spreadsheet:** fill in one row per connector in Excel or a CSV file and let `-ImportFleet` check it and write the fleet file. See [Building the fleet file from a spreadsheet](#building-the-fleet-file-from-a-spreadsheet). For connectors that are already installed, `-Mode Discover` writes a first draft of that spreadsheet: see [Discovering existing connectors](#discovering-existing-connectors).
 
+Beside the fleet file, the tool reads `upgrade-paths.psd1` in the `FleetDeploy` folder (since 1.7.0): the supported upgrade paths of the connector, as data. It is not a fleet file, holds no site details and is the same for every site; see [The upgrade path data](#the-upgrade-path-data-upgrade-pathspsd1).
+
 ## Which file is used
 
 First match wins:
@@ -27,10 +29,49 @@ This lets one shared folder serve several admin machines or domains: give each i
 | `StagingFolders` | No | Other places a copy of the staging folder may live. Used only to give a helpful message when a tenant's files are missing from the copy you ran from. An entry without a drive or server is tried below every mounted volume (macOS) or drive (Windows); a full path is tried as written. |
 | `CentralLogRoot` | No | Where the summary CSV and copied logs go. A relative path is relative to the staging root. Default: `FleetLogs` beside the script. |
 | `InstallScript` | Yes for installs | Path to `Install-AccessConnector.ps1`, relative to the staging root. Normally `'Silent Install\Install-AccessConnector.ps1'`. |
-| `JavaPatchDir` | No | Folder holding the vendor `Java4shellPatch.bat` (Omnissa HW-283446, for connector 26.05 and 26.10). When set, the patch is run after each install and the health check requires every connector Java process to carry the patch flag. Leave it out for versions that do not need the patch. |
+| `JavaPatchDir` | No | Folder holding the vendor `Java4shellPatch.bat` (Omnissa HW-283446). When set, the patch is run after the install and the health check then requires every connector Java process to carry the patch flag. Since 1.7.0, with `upgrade-paths.psd1` beside the scripts, only on a connector of the current generation (`Access Connector`) that ends the run on a version that file lists under `Patch.AppliesTo` (the file of 1.7.0 lists 26.05 and 26.10); a run that does not apply a listed hotfix says why, before `YES` and in the summary. Without that file, after every install of the current generation, as before. Never on a connector of the earlier generation (`Workspace ONE Access Connector`). Leave it out for versions that do not need the patch. |
+| `StepInstallers` | No | (1.7.0) Installers of in-between versions, for a connector whose version has no listed direct upgrade to its group's installer. Each run takes one step per connector. See [StepInstallers](#stepinstallers-installers-of-in-between-versions). |
 | `Tenants` | Yes | The list of tenant entries. |
 
 All relative paths use the staging root. Backslashes are fine on every platform.
+
+## StepInstallers: installers of in-between versions
+
+Since 1.7.0. When the version installed on a connector has no listed direct upgrade to its group's installer in `upgrade-paths.psd1` ([below](#the-upgrade-path-data-upgrade-pathspsd1)), the connector can be taken there step by step: one listed in-place upgrade per run. `StepInstallers` names the installers of the versions in between. It is a top-level setting, beside `JavaPatchDir`, shared by every group. 1.7.0 has run on lab connectors to read and in dry runs, a step's first dry run among them, and in a command without `-DryRun` that stopped before `YES` for a step with `-Parallel` (2026-12-14); on 2026-12-15 `StepInstallers` naming the 23.09.0.0, 24.07 and 24.12.1.0 installers took one connector without Kerberos Auth from 22.09.1.25 through 24.07 and 24.12.1.0 to 26.10, three real runs of one command over SSH (Validation Record): what follows comes from its code and its offline tests, apart from what those runs showed (the step's installer staged, `RUN AGAIN` and `next <version>`, the chain through 24.07 taken with 23.09.0.0 named, and the stop over SSH of a step with `-Parallel` and its dry-run note).
+
+```powershell
+StepInstallers = @(
+    'Installers\<installer of an in-between version>.exe'
+    @{ Installer = 'Installers\<installer>.exe'; InstallerVersion = '<its version>' }
+)
+```
+
+- Each path is relative to the staging root, as a group's `Installer` is.
+- A path alone: its version is read from the file name, as the wrapper reads an installer's (the last run of two to four numbers separated by dots). A file whose name carries no version is given as a table with exactly the keys `Installer` and `InstallerVersion`, the version in quotes.
+- A single path or table counts as a list of one. The order does not matter.
+- The run works out each connector's path from the version it finds installed (the shortest chain of listed in-place upgrades to the group's installer) and takes the first step of it. When the installer of that step is not named but the installer of another listed step toward the group's installer is, it takes that one, and ROUTE says so.
+
+What a run does with it:
+
+- Only `-Mode SSH` and `-Mode WinRM` use it, and only with `upgrade-paths.psd1` beside the scripts. Without that file a run whose fleet file names `StepInstallers` stops right after reading the fleet file: `STOP  StepInstallers needs the path data file upgrade-paths.psd1 beside this script. Nothing was contacted.`
+- `-Mode Stage` does not use it: `[note] StepInstallers is not used with -Mode Stage: the staged job holds the group's installer only.` Verify, Discover and the repair modes pass over it.
+- No step is taken with `-Parallel`. Over SSH, a run in which a connector would take a step stops before `YES`: `STOP  A step toward <version> is not taken with -Parallel: <hosts>. Nothing was changed.` (a dry run says `[note] A real run would stop here: ...` and goes on). Over WinRM: `[note] StepInstallers is not used with -Parallel: an in-between step is not taken with every connector started at once. A connector without a listed direct upgrade to its group's installer is refused there, with nothing changed.`
+- A connector that takes a step is staged with that installer in place of its group's, with the group's other settings. `ExpectVersionPrefix` is not checked on a step; the step's own version is. The connector ends `Success`, with `RUN AGAIN: this connector is on <version>. Next step: <version>. ...` in its message and `next <version>` after its line in the summary (exit code 0 when nothing else failed). Check it, then run the same command again until the group's installer is installed. ROUTE before `YES` shows the whole path, the installer of each step, and `NOT NAMED - add it to StepInstallers` for a step whose installer is not named.
+- On a Kerberos Auth connector, a step whose vendor scripts do not take the PFX certificate the way the tool puts it on (or that leaves the connector of the earlier generation) does not put it back: `Kerberos certificate: the PFX certificate was not put on: the vendor scripts of <version> do not take one the way this tool expects; the last step does it.` (a warning). RECOMMENDED says to take such a connector out of the Kerberos method's service hosts first.
+
+Checks, made before anything is contacted. A problem stops the run with `StepInstallers in the fleet file cannot be used. Nothing was contacted:` and one line for each:
+
+| Problem | Line |
+|---|---|
+| An item that is neither a path nor such a table (another key, a key missing, an empty path) | `<item>: neither a path nor @{ Installer = '<path>'; InstallerVersion = '<version>' }` |
+| A path whose file name holds no version | `<path>: its version could not be read from the file name; give it as @{ Installer = '<path>'; InstallerVersion = 'n.n.n.n' }` |
+| `InstallerVersion` written without quotes | `<path>: InstallerVersion <value> is a number; write the version in quotes, for example 'n.n.n.n' (a number drops zeros at its end)` |
+| `InstallerVersion` that is not a version | `<path>: InstallerVersion '<value>' is not two to four numbers separated by dots` |
+| Two items of one version (compared by their first three numbers) | `<path> and <path> are the same version (<version>)` |
+
+An item whose version `upgrade-paths.psd1` does not list is never used as a step, and the run goes on: `[note] StepInstallers: <path> (<version>) is not a version the path data lists, so it is never used as a step.` A named file that is not in the staging folder is listed with the other missing files (`StepInstallers: <path>`), and the run stops before anything is contacted, as for a missing `Installer`.
+
+`-ImportFleet` carries `StepInstallers` from the fleet file it replaces, as it carries the other top-level settings; a new fleet file gets it as a commented-out example. After a partial read, the new fleet file `-Mode Discover` starts holds it too. The spreadsheet has no column for it.
 
 ## Tenant entries are connector groups
 
@@ -45,7 +86,7 @@ Each entry in `Tenants` is a **connector group**: a set of connectors that get t
 
 Rules:
 
-- `Name` must be different for every entry. It is what `-Tenant` selects.
+- `Name` must be different for every entry. It is what `-Tenant` selects. Names are compared without regard to letter case (`TENANT1` and `tenant1` are one `Name`), as `-Tenant` and the run compare them, and spaces before or after a `Name` are not part of it (the run takes them off when it reads the file). Since 1.6.0 a run refuses a fleet file in which two entries have one `Name`, or an entry has none, right after reading it, before the plan, any prompt or any connection, also when `-Tenant` selects neither entry: `Each fleet entry needs a Name of its own. ...`, naming each such `Name` with its entries (Troubleshooting). `-Mode Verify` and `-Mode Discover`, which read each connector with its own entry, note it instead. Before 1.6.0 such a file was not refused: two entries whose `Name` differed at most in letter case were mixed (the passwords and the run-as account were asked once, for the first of them, and used for both; only the first one's settings and files were checked and shown; and a failure on either stopped both), and a `Name` with spaces around it was a group of its own that `-Tenant` could not select. `-ImportFleet` cannot write such a file (below).
 - List each connector in one entry only. Since 1.5.3 a run refuses a connector listed more than once in the entries it selects, before it contacts anything; `-Mode Verify`, which changes no connector setting, notes it instead. Host names are compared as written, ignoring case, so `connector1` and `connector1.example.local` count as two. `-ImportFleet` refuses a host that is in two rows.
 - Entries of the same Access tenant use the same `ConfigFile`. An entry with Kerberos Auth also needs `Pfx` and `ServiceAccount`; one without it should leave `Pfx` out.
 - Entries run top to bottom and connectors one at a time inside each, so a plain run never has two connectors down together. `-ParallelTenants` runs entries side by side, including two entries of the same Access tenant.
@@ -57,18 +98,20 @@ A worked example is in Getting Started, section 11.
 
 | Setting | Required | Meaning |
 |---|---|---|
-| `Name` | Yes | Your label for this connector group. Must be unique in the file. Used with `-Tenant`, on screen and in log names. Need not match the Access tenant name. |
-| `Installer` | Yes | The connector installer to run. This sets the version that is installed. |
-| `InstallerVersion` | No | The version of that installer, for example `'26.10.0.0'`. Passed to the wrapper's version gate. When left out, the wrapper reads the version from the installer's file name or file properties. |
-| `ExpectVersionPrefix` | No | Health check: the run is `Unhealthy` unless the installed version starts with this, for example `'26.10'`. |
+| `Name` | Yes | Your label for this connector group. Must be unique in the file, without regard to letter case; spaces before or after it are not part of it (see the rules above). Used with `-Tenant`, on screen and in log names. Need not match the Access tenant name. |
+| `Installer` | Yes | The connector installer to run. This sets the version that is installed. (A connector that takes an in-between step gets the `StepInstallers` installer of that step instead, 1.7.0.) |
+| `InstallerVersion` | No | The version of that installer, for example `'26.10.0.0'`, in quotes. Passed to the wrapper's version gate. When left out, the wrapper reads the version from the installer's file name or file properties. Since 1.7.0 it matters more. With `upgrade-paths.psd1` beside the scripts, a connector is refused, with nothing touched, when the version can be read neither from this setting nor from the file's name or properties (`the installer's version could not be read, so the path data cannot be applied; set InstallerVersion in the fleet entry (-InstallerVersion).`); without that file it is installed without the version check, as before. With `-ForceUninstallAndReinstall`, a connector whose group's installer version can be read neither from this setting nor from the file name is not contacted at all (`Blocked`; `DryRunFailed` in a dry run). Set it whenever the installer's file name carries no version. ROUTE shows the version the run works with. |
+| `ExpectVersionPrefix` | No | Health check: the run is `Unhealthy` unless the installed version starts with this, for example `'26.10'`. Not checked on an in-between step (`StepInstallers`), where the step's own version is checked. |
 | `ConfigFile` | Yes | The tenant's `es-config.json`. |
 | `Services` | Yes | Comma-separated list of services to install: `DirectorySyncService`, `UserAuthService`, `KerberosAuthService`, `VirtualAppService`. |
 | `ServiceAccount` | With Kerberos Auth or Virtual App | The domain account those services run as, `DOMAIN\name`. Its password is asked at run time and must not contain a double quote. |
 | `Pfx` | With Kerberos Auth | The PFX the Kerberos Auth service presents. One file for all connectors in the entry, so its certificate must name each of them. Without it the installer makes a self-signed certificate. Its password is asked at run time and must not contain a double quote. |
 | `TrustStore` | No | Folder of CA certificates. Only `.pem`, `.cer` and `.crt` files are copied, to `TrustedCerts` in the connector's staging folder, which is emptied first: the installer loads every file there, so a certificate you delete from this folder is not trusted again by the next fresh install or `-ForceReinstall`. A folder with no such file empties it too (the plan warns); if no extra CA is wanted, leave `TrustStore` out. |
 | `Syslog` | No | Syslog target as `host:port`. |
-| `ForceReinstall` | No | `$true` makes every run of this entry uninstall and reinstall a connector already on the installer's version. Usually left `$false` and given on the command line when wanted. |
+| `ForceReinstall` | No | `$true` makes every run of this entry uninstall and reinstall a connector already on the installer's version. Usually left `$false` and given on the command line when wanted. It acts on a connector on the installer's version only. `-ForceUninstallAndReinstall`, for an older connector (1.7.0), is a command-line switch with no fleet setting. |
 | `Connectors` | Yes | The servers, in the order they are done. |
+
+For `-ForceUninstallAndReinstall` (1.7.0; Command Reference), the entry of a connector must also: name a `Pfx` when Kerberos Auth is installed on the connector or in `Services`; list in `Services` every service installed on the connector (a fresh install would drop one left out); state `EnableFips` (`$true` or `$false`) when the connector's FIPS setting differs from the entry or cannot be read; and give a version the run can read, in `InstallerVersion` or in the installer's file name. Otherwise that connector is refused, with nothing touched (Troubleshooting, "Older connectors"). The fresh install takes every other setting from the entry; anything set by hand on the connector and not in the entry is lost.
 
 ### Installer settings (optional)
 
@@ -77,7 +120,7 @@ Leave any of these out to get the installer's default. They apply to every conne
 | Setting | Meaning |
 |---|---|
 | `InstallDir` | Folder the connector is installed under, as a full Windows path, for example `'D:\Program Files'`. The connector goes in `<InstallDir>\Access Connector`. Default `C:\Program Files`. An installed connector is not moved by an upgrade; the run warns when this names a different folder. |
-| `EnableFips` | `$true` installs in FIPS mode (Omnissa Access FedRAMP tenants only). FIPS mode cannot be changed after install, so a run whose setting differs from the installed connector's is refused (`Blocked`). |
+| `EnableFips` | `$true` installs in FIPS mode (Omnissa Access FedRAMP tenants only). FIPS mode cannot be changed after install, so a run whose setting differs from the installed connector's is refused (`Blocked`). With `-ForceUninstallAndReinstall` (1.7.0) the fresh install takes the entry's setting: state it (`$true` or `$false`) when the connector's setting differs or cannot be read, or the connector is refused. |
 | `DirectorySyncPort` | Directory Sync port. Default 8080. |
 | `UserAuthPort` | User Auth port. Default 8090. |
 | `KerberosAuthPort` | Kerberos Auth port, the only inbound one. Default 443. |
@@ -101,7 +144,8 @@ Known limitation: `-Mode RepairCertificate`, and the certificate step at the end
 - **Order matters.** Tenants run top to bottom and connectors top to bottom. Put the connector you can best afford to lose first.
 - **Two connectors per tenant** means one stays online during the run.
 - **Different services for one connector or a few:** give them an entry of their own with the same `ConfigFile` and a different `Name` and `Services`. See "Tenant entries are connector groups" above.
-- **A new connector version:** add the installer, change `Installer`, `InstallerVersion` and `ExpectVersionPrefix`. Nothing else changes.
+- **A new connector version:** add the installer, change `Installer`, `InstallerVersion` and `ExpectVersionPrefix`. When `upgrade-paths.psd1` has no entry for the new version yet, a run upgrades with a warning that the path is not checked: add the entry when the vendor publishes the release ([below](#the-upgrade-path-data-upgrade-pathspsd1)). Nothing else changes.
+- **An older connector with no direct upgrade to its group's installer** (1.7.0): take it there step by step (`StepInstallers`), or uninstall it and install fresh with `-ForceUninstallAndReinstall -Connector <host>`. A dry run shows both ways in ROUTE.
 - **Several domains or shares:** one fleet file per domain (`fleet.<domain>.psd1`), each in the copy of the staging folder that holds that domain's files, and list the copies under `StagingFolders`.
 
 ## Checks made on the fleet file
@@ -112,13 +156,77 @@ Before anything is contacted, the tool confirms that:
 - at least one connector is selected;
 - `Installer`, `ConfigFile` and `Services` are present for each selected tenant;
 - every file and folder named exists under the staging root (`Installer`, `ConfigFile`, `TrustStore`, `Pfx`, `InstallScript`, and `Java4shellPatch.bat` when `JavaPatchDir` is set);
-- the installer settings are valid: ports are numbers from 1 to 65535 and no two services share one, `EnableFips` is `$true` or `$false`, `InstallDir` is a full Windows path, the proxy settings have a `ProxyHost` and hold no spaces or double quotes.
+- the installer settings are valid: ports are numbers from 1 to 65535 and no two services share one, `EnableFips` is `$true` or `$false`, `InstallDir` is a full Windows path, the proxy settings have a `ProxyHost` and hold no spaces or double quotes;
+- in an SSH or WinRM run, `StepInstallers`, when it is set, is usable and every file it names is there ([above](#stepinstallers-installers-of-in-between-versions)).
+
+Before the fleet file is read, `-Mode SSH`, `WinRM`, `Stage` and `Verify` read and check `upgrade-paths.psd1` ([next section](#the-upgrade-path-data-upgrade-pathspsd1)).
 
 A setting the tool does not know (a misspelling such as `ProxyHots`) is named in a note before the plan, and ignored.
 
 If files are missing, the message lists each one. When another copy of the staging folder has them, it names that copy and the `cd` command to use.
 
 A tenant that installs Kerberos Auth without a `Pfx` gets a note that the installer will use a self-signed certificate.
+
+## The upgrade path data (upgrade-paths.psd1)
+
+Since 1.7.0 the supported upgrade paths of the connector are data, in `FleetDeploy/upgrade-paths.psd1`, beside the two `FleetDeploy` scripts. The tool's code holds no connector version: this file is the one place versions live. It is read on the admin machine only (by `-Mode SSH`, `WinRM`, `Stage` and `Verify`; not by Discover, the repair modes or `-ImportFleet`), checked before anything is contacted, and sent to each connector inside `job.json`, where the helper and `Install-AccessConnector.ps1` decide again with what they find on the server. It holds no site details and no secret. 1.7.0 has run on lab connectors to read and in dry runs on 2026-12-14, with the file as it stood before the 23.09.0.0 entry, and on 2026-12-15 with the file as it now stands, in Verify, dry runs and three real runs that took one connector step by step from 22.09.1.25 to 26.10, and on 2026-12-15 and 2026-12-16 in two real runs of `-ForceUninstallAndReinstall` (Validation Record): this section comes from its code and its offline tests, apart from what those runs showed.
+
+**Copy it with the scripts.** When you put a release on a share, copy `upgrade-paths.psd1` into the same `FleetDeploy` folder as `Invoke-AccessConnectorUpgrade.ps1` and `Invoke-ConnectorUpgradeLocal.ps1`. Without it the tool still runs, but checks no paths ([below](#without-the-file)).
+
+### What it holds
+
+| Key | Required | Meaning |
+|---|---|---|
+| `FormatVersion` | Yes | The number `1`. |
+| `Paths` | Yes | One table per installer version: `Version` (the version that installer installs), `From` (the installed versions it upgrades in place), `Product` (the product name it registers: `Access Connector` or `Workspace ONE Access Connector`), `Source` (where the entry was taken from) and `Read` (when). Optional: `Requires`, a table of `WindowsBuilds` (the Windows build numbers the installer supports), `Source` and `Read`; and `Notes`, texts printed after ROUTE for a run that installs that version. |
+| `Patch` | Yes | `AppliesTo` (the versions the hotfix in `JavaPatchDir` is for; it may be empty), `Source` and `Read`. The hotfix is applied only to a connector of the current generation that ends the run on one of these versions. |
+| `OnPremises` | Yes | `LastVersion` (the last connector version an on-premises Access release supports), `Access` (that release), `Source` and `Read`. A run that installs a version above it, or a path that goes above it, gets a warning for connectors of an on-premises Access appliance. It never stops a run: the tool cannot tell whether a tenant is on-premises. |
+| `Unproven` | No | `Versions` (starting versions from which no installer was read), `Source` and `Read`. They follow the same rules. ROUTE marks them `not proven from this version`; Verify does so only where no step path is known from them (where there is one, its `upgrade:` line names the steps without the mark). |
+| `ReinstallFrom` | No | `Versions` (the starting versions the upgrade procedure names for uninstalling and installing fresh), `Source` and `Read`. ROUTE says whether a connector's version is in the list; a version that is not is still allowed, and marked not proven. |
+
+The file of 1.7.0 was taken from an upgrade guide of December 2026 and from the owner's word of 2026-12-14 (each entry names its source and the date it was read; for 24.12.1.0 and 26.10 the two Omnissa pages the owner quoted, for 26.05 his statement): its `Paths` have entries for the installers of 23.09.0.0 (from 21.08, 22.05 and 22.09, on the owner's word, with no vendor page named) and of 24.07 to 26.10, `Patch.AppliesTo` lists 26.05 and 26.10, and `OnPremises.LastVersion` is 26.05. These are the data of that day, not properties of the tool: the file decides.
+
+### How a path is judged
+
+Versions are compared by their first three numbers: a version of two numbers (`26.10`) covers every release that starts with those two. For a connector older than its group's installer:
+
+| The file says | A run |
+|---|---|
+| The installed version is in the `From` list of the entry for the installer's version | Upgrades it in place. |
+| No entry covers the installer's version | Upgrades it, with a warning that the path is not checked (a newer installer than the file knows still runs). |
+| The installed version is named nowhere in the file, and shares its first two numbers with an item of that entry's `From` | Takes it as a later update of a listed release and upgrades it, with a warning that the path is not checked. |
+| Anything else | Refuses it, with nothing touched, and names the two ways on: step by step (`StepInstallers`, above) or uninstall and install fresh (`-ForceUninstallAndReinstall`). A version below every version the file names has no step path, and neither has a version from which no chain of listed upgrades reaches the installer's version (with the file as shipped, for example a made-up 23.05.0.0, from which no listed upgrade starts). For both, ROUTE offers only the uninstall and fresh install, marked not proven; for the second, the refusal the connector gives names both ways. |
+
+The same file gives the path a step-by-step upgrade follows: the shortest chain of listed in-place upgrades from the installed version to the group's installer, and of chains equally short the one whose version is higher at the first place they differ. With the file as shipped, from 22.05 or 22.09.x both 23.09.0.0 and 24.07 begin a chain of three runs to 26.10; the one through 24.07 is taken, and 23.09.0.0 only when 24.07 is not named under `StepInstallers` and 23.09.0.0 is.
+
+### Editing it
+
+- Edit it when the vendor publishes a release: add an entry under `Paths` for the new installer, with the installed versions it upgrades in place in `From`, its `Product`, `Source` and `Read`; and, where the vendor says so, the new version in `Patch.AppliesTo`, a new `OnPremises.LastVersion` and `Requires`. Write in `Source` who confirmed the change, and in `Read` when.
+- Write every version in quotes, as two to four numbers separated by dots (`'26.10'`, `'24.12.1.0'`). Without quotes PowerShell reads a number, which drops the zeros at its end (`26.10` becomes 26.1); the check refuses it and says so.
+- `Read` is a date written `yyyy-MM-dd`. `Source`, `Access` and `Notes` are texts of printable ASCII.
+- Two entries of `Paths` may not cover each other (`26.10` and `26.10.0.0`), nor two items of one `From` list, and each `From` item must be below its entry's `Version`. `Product` must be one of the two names above. `WindowsBuilds` holds whole numbers above 0.
+- Any other key is refused, so a misspelt key is never dropped without a word (letter case does not count).
+- The audit line of every run of `-Mode SSH`, `WinRM`, `Stage` and `Verify` names the data in force: `paths=<the newest Read date in the file>/<the first 12 characters of its SHA-256>`, or `paths=none`.
+- After an edit, run `-Mode Verify`: it checks the file before it contacts a connector, and shows on each connector's line what an upgrade to its group's installer takes.
+
+### Without the file
+
+`-Mode SSH`, `WinRM` and `Stage` say `[note] No path data file beside this script (upgrade-paths.psd1): upgrade paths are not checked, and the hotfix is applied after every install of the current generation (never on the earlier generation), as in earlier releases of this tool.` (`-Mode Verify`: `... Verify shows no upgrade path.`), and the audit line has `paths=none`. Then:
+
+- an older connector is upgraded whatever its version, and an installer whose version cannot be read is installed without the version check, as up to 1.6.0;
+- there is no ROUTE and no RECOMMENDED before `YES`, and Verify has no upgrade line;
+- `-ForceUninstallAndReinstall` stops the run (`STOP  -ForceUninstallAndReinstall needs the path data file upgrade-paths.psd1 beside this script. Nothing was contacted.`), and so does a fleet file that names `StepInstallers`.
+
+The rest of 1.7.0 applies with or without the file: both connector generations are recognised by their exact product names; a product of the legacy family, an unknown connector-like product and connector services left without a product are refused; the JAVA_HOME warnings are given.
+
+### When the file is faulty
+
+The run stops before anything is contacted, with exit code 1, an error-log entry and `stage=paths` in the audit log:
+
+- `The path data file <path> could not be read: <reason>. Nothing was contacted.`: it is not a PowerShell data file that can be read (a missing brace or quote, say).
+- `The path data file <path> is not valid. Nothing was contacted:`, then one line for each fault, `upgrade-paths.psd1: <where>: <what>`. `<where>` is `top level`, `Paths[<n>] (<Version>)` (counted from 1), `Patch`, `OnPremises`, `Unproven` or `ReinstallFrom`. For example `upgrade-paths.psd1: Paths[5] (26.10): From item 26.05 is a number; write the version in quotes, for example 'n.n.n.n' (a number drops zeros at its end)`, `upgrade-paths.psd1: top level: missing Patch`, `upgrade-paths.psd1: Patch: unknown key Applies` or `upgrade-paths.psd1: OnPremises: Read '13.12.2026' is not a date written yyyy-MM-dd`.
+
+Correct the file, or put back the copy of the release, and run again.
 
 ## Building the fleet file from a spreadsheet
 
@@ -164,8 +272,8 @@ ProxyUser, NonProxyHosts, Notes
 
 | Column | Applies to | Required | Notes |
 |---|---|---|---|
-| `Group` | The group | Yes, on every row | The connector group (fleet entry) the row belongs to. Becomes the entry's `Name`, which `-Tenant` selects. Letters, digits, `.`, `_` and `-`, starting with a letter or digit. The header `Name` or `Tenant` is also accepted. |
-| `Host` | The connector | Yes, on every row | The server's DNS name or IPv4 address: letters, digits, `.`, `_` and `-`, starting with a letter or digit. The header `Connector` or `Server` is also accepted. |
+| `Group` | The group | Yes, on every row | The connector group (fleet entry) the row belongs to. Becomes the entry's `Name`, which `-Tenant` selects. Letters `A`-`Z` and `a`-`z`, digits, `.`, `_` and `-`, starting with a letter or digit (since 1.6.0 no other letter: the Kelvin sign, for one, passed before as another case of `k`). The header `Name` or `Tenant` is also accepted. |
+| `Host` | The connector | Yes, on every row | The server's DNS name or IPv4 address: letters `A`-`Z` and `a`-`z`, digits, `.`, `_` and `-`, starting with a letter or digit (since 1.6.0 no other letter, as for `Group`). The header `Connector` or `Server` is also accepted. |
 | `SshUser` | The connector | No | As `SshUser` in the fleet file. Blank means `administrator`. No spaces, quotes, colons or slashes. |
 | `Installer`, `ConfigFile`, `Services` | The group | Yes | As in the fleet file. |
 | `ServiceAccount` | The group | With Kerberos Auth or Virtual App | `DOMAIN\name`. |
@@ -183,7 +291,7 @@ Headers:
 ### Rows and groups
 
 - Each row is one connector. Rows with the same `Group` make one connector group. Groups are written in the order they first appear, and connectors in row order, which is the order a run does them in.
-- Group names are compared without regard to case. A later row with `tenant1` joins the group `TENANT1`; it keeps the spelling of its first row, and a warning says so: `row <n> Group: 'tenant1' is taken as 'TENANT1' (row <m>); group names are not case-sensitive`.
+- Group names are compared without regard to case, and without spaces before or after them (every cell is read without them). A later row with `tenant1` or ` TENANT1 ` joins the group `TENANT1` (so the fleet file written never holds two groups of one `Name`). The group keeps the spelling of its first row, and a row that writes it in another letter case gets a warning: `row <n> Group: 'tenant1' is taken as 'TENANT1' (row <m>); group names are not case-sensitive`.
 - **A group setting is given once.** The first value in the group counts; the group's later rows may leave the cell blank or repeat the same value. A later row with a different value is a problem that names the group, the column, both values and both rows. Two values that mean the same (`yes` and `TRUE`, two spellings of one service list, `/` and `\` in a path, any case) are not a conflict. Connectors that need different settings go in groups of their own.
 - Each group needs `Installer`, `ConfigFile` and `Services`, and `ServiceAccount` as well when `Services` includes Kerberos Auth or Virtual App.
 - Blank rows are skipped. A row with values but no `Host` is a problem, and so is a `Host` that appears twice (in any case).
@@ -273,12 +381,12 @@ The choice by computer name or domain that a run makes is not used here. So when
 
 The file has the layout and key order of `fleet.example.psd1`: a header comment saying which script and version wrote it, from which spreadsheet and when, and that no passwords belong in it; the top-level settings; then `Tenants`. Only settings with a value are written. It is saved as UTF-8 without a byte-order mark, with Windows line endings.
 
-**When the file is new**, it gets `CentralLogRoot = 'FleetDeploy\FleetLogs'` and `InstallScript = 'Silent Install\Install-AccessConnector.ps1'`, and commented-out examples of `StagingRoot`, `StagingFolders` and `JavaPatchDir`. If your connector version needs the Java4Shell patch, remove the `#` in front of `JavaPatchDir`.
+**When the file is new**, it gets `CentralLogRoot = 'FleetDeploy\FleetLogs'` and `InstallScript = 'Silent Install\Install-AccessConnector.ps1'`, and commented-out examples of `StagingRoot`, `StagingFolders`, `JavaPatchDir` and (since 1.7.0) `StepInstallers`. If your connector version needs the Java4Shell patch, remove the `#` in front of `JavaPatchDir`.
 
 **When the file exists:**
 
 - It must read as a fleet file; one that does not is not replaced (`The fleet file <path> exists but could not be read, so it is not replaced: ...`).
-- Its top-level settings (`StagingRoot`, `StagingFolders`, `CentralLogRoot`, `InstallScript`, `JavaPatchDir`) are carried into the new file. Its `StagingRoot`, when set, is also the staging folder the import looks in for the files (otherwise the parent of the `FleetDeploy` folder). When that folder cannot be found, the files are not checked.
+- Its top-level settings (`StagingRoot`, `StagingFolders`, `CentralLogRoot`, `InstallScript`, `JavaPatchDir`, and since 1.7.0 `StepInstallers`) are carried into the new file. Its `StagingRoot`, when set, is also the staging folder the import looks in for the files (otherwise the parent of the `FleetDeploy` folder). When that folder cannot be found, the files are not checked.
 - Every group comes from the spreadsheet. A group in the old file that is not in the spreadsheet is not carried over, and neither is a setting of a kept group that the spreadsheet leaves blank. Notes name both before you are asked, and in the dry run (see the warnings above).
 - When it holds groups, you are asked to type `YES` before it is replaced. `-Yes` answers for you. A run that is not interactive and has no `-Yes` stops with `Not interactive: add -Yes to confirm replacing the fleet file. Nothing was written.` Anything but `YES` stops with `Not confirmed. Nothing was written.` A file that holds no groups, such as the one a partial Discover starts, is replaced without asking, because there is nothing in it to lose; it is still copied first, as below.
 - The old file is then copied to `<file>.bak-<yyyyMMdd_HHmmss>` beside it. If a file of that name exists already (two imports in the same second), `-1`, `-2` and so on is added: `<file>.bak-<yyyyMMdd_HHmmss>-1`. A copy is never overwritten, and never deleted.
@@ -310,23 +418,25 @@ pwsh ./Invoke-AccessConnectorUpgrade.ps1 -Mode Discover -Tenant TENANT1
 | Which fleet file | Chosen as for any run (see [Which file is used](#which-file-is-used)). A missing fleet file is allowed only with `-Connector` and neither `-Fleet` nor `-FleetConfig`; the plan then says `none: hosts named with -Connector`. A fleet file named with `-Fleet` or `-FleetConfig` that does not exist stops the run, `-Connector` or not. The staging folder whose file names are matched is the fleet file's `StagingRoot`, else the parent of the `FleetDeploy` folder. |
 | How it connects | SSH, with the same key, account and `-SshUser` rules as the other SSH modes. No password is asked. |
 | What it writes | `fleet.discovered_<yyyyMMdd_HHmmss>.csv` beside the script, or the file `-ExportCsv <path>` names. When `-ExportCsv` names a folder (one that exists, a path ending in `/` or `\`, or a path with no file extension), the file gets the dated name in that folder. A relative path is taken from the current folder. Before any connector is read, the run stops if that file exists already (it is never overwritten). A folder that does not exist is made, as for `-AuditLog` and `-ErrorLog`; one that cannot be made stops the run (`The folder for the draft spreadsheet could not be made: <folder> (<reason>). Nothing was read.`). After a partial read (next row) it also writes a new fleet file. |
-| On screen | The plan: the fleet file and why it was chosen, what is read, the file to be written, and each host with its group (`(new)` for one not in the fleet file). Then a line per connector with what was found (version, services, tenant, account). Items the script could not read on the connector are added to that line as `not read: ...`, as a warning. A connector that could not be reached is shown as an error, `<host>: not reached: <reason>`, followed by `Hint: ...` when SSH's reason suggests one (a key that was not accepted, a changed host key, a name that does not resolve, a port that is not reachable, too many keys offered); it still gets a row, with an empty `Group` and the reason in `Notes`. At the end: the CSV file, how many rows need values filled in (rows with a `fill:` note or no `Group`), and the next commands. |
-| Next commands | `-ImportFleet <the CSV file> -DryRun`, then the same without `-DryRun`, with the fleet file to write. After a full read of a fleet file: that file, `-Fleet <name>` when `-Fleet` was used, else `-FleetConfig '<full path>'`. Importing into it replaces its groups after you type `YES`, keeps the old file as a copy, and names every group, connector and setting it would lose (a group Discover split off as `<entry>-2` is compared with `<entry>`). A read is partial only when `-Tenant` or `-Connector` left some of the fleet file's connectors out; A connector that could not be reached still counts as read: its row says `not reached` and has no `Group`. Do not delete such a row before importing into the whole file: that removes the connector from it (the import's note names it). Fill it in by hand, or run Discover for the whole file again once the connector answers; naming every one of its hosts with `-Connector`, or choosing every group with `-Tenant`, is a full read. After a partial read, Discover itself writes a new fleet file `fleet.discovered_<yyyyMMdd_HHmmss>.psd1` in the fleet file's folder, holding those of the original's top-level settings it sets (`StagingRoot`, `StagingFolders`, `CentralLogRoot`, `InstallScript`, `JavaPatchDir`) and no groups, and the commands name it as `-FleetConfig '<full path>'`, with the warning `Only part of <fleet file> was read (<n> of its connectors left out), so the commands below import this draft into a new fleet file, <new file>, which holds the original's top-level settings and no groups yet. Importing it into <fleet file> would replace that whole file and drop the groups the draft does not hold.` Importing into that new file needs no `YES`, because it holds no groups, and carries its top-level settings over, so the Java4Shell patch folder and a custom staging root are kept. With no fleet file: neither switch (the import then writes `fleet.psd1`). |
+| On screen | The plan: the fleet file and why it was chosen, what is read, the file to be written, and each host with its group (`(new)` for one not in the fleet file). Then a line per connector with what was found (version, services, tenant, account; since 1.7.0 a connector of the earlier generation shows its product name after the version, `v<version> (Workspace ONE Access Connector)`, and where no connector product is installed the line names a product of the legacy family, an unknown connector-like product or connector services left without a product, as the notes below do). Items the script could not read on the connector are added to that line as `not read: ...`, as a warning. A connector that could not be reached is shown as an error, `<host>: not reached: <reason>`, followed by `Hint: ...` when SSH's reason suggests one (a key that was not accepted, a changed host key, a name that does not resolve, a port that is not reachable, too many keys offered); it still gets a row, with an empty `Group` and the reason in `Notes`. At the end: the CSV file, how many rows need values filled in (rows with a `fill:` note or no `Group`), and the next commands. |
+| Next commands | `-ImportFleet <the CSV file> -DryRun`, then the same without `-DryRun`, with the fleet file to write. After a full read of a fleet file: that file, `-Fleet <name>` when `-Fleet` was used, else `-FleetConfig '<full path>'`. Importing into it replaces its groups after you type `YES`, keeps the old file as a copy, and names every group, connector and setting it would lose (a group Discover split off as `<entry>-2` is compared with `<entry>`). A read is partial only when `-Tenant` or `-Connector` left some of the fleet file's connectors out; A connector that could not be reached still counts as read: its row says `not reached` and has no `Group`. Do not delete such a row before importing into the whole file: that removes the connector from it (the import's note names it). Fill it in by hand, or run Discover for the whole file again once the connector answers; naming every one of its hosts with `-Connector`, or choosing every group with `-Tenant`, is a full read. After a partial read, Discover itself writes a new fleet file `fleet.discovered_<yyyyMMdd_HHmmss>.psd1` in the fleet file's folder, holding those of the original's top-level settings it sets (`StagingRoot`, `StagingFolders`, `CentralLogRoot`, `InstallScript`, `JavaPatchDir`, `StepInstallers`) and no groups, and the commands name it as `-FleetConfig '<full path>'`, with the warning `Only part of <fleet file> was read (<n> of its connectors left out), so the commands below import this draft into a new fleet file, <new file>, which holds the original's top-level settings and no groups yet. Importing it into <fleet file> would replace that whole file and drop the groups the draft does not hold.` Importing into that new file needs no `YES`, because it holds no groups, and carries its top-level settings over, so the Java4Shell patch folder and a custom staging root are kept. With no fleet file: neither switch (the import then writes `fleet.psd1`). |
 | Exit code and audit log | Exit code 1 when any connector was not reached (the CSV file is still written), else 0. With `-AuditLog`: one line with `mode=Discover`, `stage=discover`, the number of connectors, how many were not reached and the file written; `outcome=FAILED` when any was not reached. |
 
 The CSV file is UTF-8 with a byte-order mark (so Excel reads it correctly), comma-separated, with every field quoted, the header in the order above and Windows line endings. Where the regional settings use `;` as the list separator, Excel does not split a comma-separated file when it opens it, and each row lands in one cell: open it with Data > From Text/CSV instead, and choose the comma as the delimiter.
 
 ### What is read, and what leaves the connector
 
-The script on the connector looks only at the places below, and sends back only what the second column names. It writes nothing on the connector.
+The script on the connector looks only at the places below, and sends back only what the second column names. It writes nothing on the connector. Since 1.7.0 the same read also runs before `YES` in an upgrade or dry run over SSH, and over WinRM with `-ForceUninstallAndReinstall`, to show ROUTE (Command Reference); it reads both connector generations, `Access Connector` and the earlier `Workspace ONE Access Connector`, each with its own service names, folder and registry key.
 
 | Where | Sent back | Not sent back |
 |---|---|---|
-| Windows | The computer name and its DNS name | |
-| The installer's uninstall entries | The installed version and install location of the entry named `Access Connector` (each entry's display name is read to find it) | Anything else in those entries |
-| The four connector services | Whether each is installed, its name, its state and the account it runs as | The service's program path, which is used on the connector only to find the install folder |
-| The install folder | The folder the connector was found in: from the uninstall entry or a service's program path, else the default | |
-| `HKLM\SOFTWARE\Omnissa\Access Connector` | `WS1_SYSLOG_HOSTNAME`, `IS_NET_API_LOGON_USERNAME`, `InstallDir` and `WS1_INSTALLED_SERVICES`, each read by name | No other value is read: the key's values are never listed, and no value whose name contains `PASS` is read. |
+| Windows | The computer name and its DNS name; since 1.7.0 also the Windows build (`CurrentBuildNumber`), the time Windows last started, and whether Windows reports a restart pending (Component Based Servicing) | |
+| The installer's uninstall entries | The installed version, install location and key (the product code, and whether it is one) of the entries named `Access Connector` or `Workspace ONE Access Connector` (each entry's display name is read to find them). Since 1.7.0 also: the name and version of an entry of the legacy family (`VMware Identity Manager Connector`); the name, version and publisher of another entry from VMware or Omnissa with `connector` in its name (the publisher of such entries is read to tell); and the name, version, install location and whether the key is a product code of a Java, JRE, OpenJDK or JDK entry, with whether it lies inside the connector's folder | Anything else in those entries; the uninstall string is never read |
+| The connector services of both generations | Whether each is installed, its name, its state, the account it runs as and its generation | The service's program path, which is used on the connector only to find the install folder |
+| Other Windows services (1.7.0) | The name and state of a service whose program lies in a connector folder, and that folder | Every other service |
+| The install folder | The folder of the connector's generation: from a service's program path or the uninstall entry, else the default | |
+| `HKLM\SOFTWARE\Omnissa\Access Connector` (for the earlier generation `HKLM\SOFTWARE\VMware\Workspace ONE Access`) | `WS1_SYSLOG_HOSTNAME`, `IS_NET_API_LOGON_USERNAME`, `InstallDir` and `WS1_INSTALLED_SERVICES`, each read by name | No other value is read: the key's values are never listed, and no value whose name contains `PASS` is read. |
+| `%ProgramData%\AccessConnectorUpgradeState\last-change.json` (1.7.0), the state file `Install-AccessConnector.ps1` keeps | Its fields `Word`, `Time`, `Route`, `RemovedVersion`, `RemovedGeneration`, `RestartReason`, `UninstallExit` and `JavaLeft`, and whether its folder is locked to Administrators and SYSTEM (read from the folder's owner and access list) | The file holds no secret, account or host name. A folder or file that is a link is never followed: the file is then not read, and only that it is not locked is sent |
 | `<install folder>\Support\scripts\install.properties` | The lines whose name is `INSTALL_DIR`, `TENANT_URL`, `TRUST_CERTS`, `SYSLOG_CONFIGURATIONS`, `PROXY_HOST`, `PROXY_PORT`, `PROXY_USER`, `NON_PROXY_HOSTS`, `FIPS_ENABLED`, `DIRECTORY_SYNC_SVC_PORT`, `USER_AUTH_SVC_PORT`, `KERBEROS_AUTH_SVC_PORT` or `VIRTUAL_APP_SYNC_SVC_PORT` | The file is read line by line, and each line's name is checked before anything is kept. The value of every other line, the client secrets (`*_CLIENT_SECRET`) and the PFX password (`SSL_CERT_PASS`) that the same file holds included, is never kept, compared or sent back. |
 | The four service definition files (`<service>.xml`) | Whether the Java4Shell patch flag (`UseBASE64Intrinsics`) is present | Anything else in them |
 | Kerberos Auth `conf\application.properties` | The port number from its `eks.http.server.port` line (443 when there is none) | Every other line, including the keystore's encrypted password, is passed over and not kept |
@@ -350,7 +460,7 @@ On the admin machine, the file names in `Installers`, `Configs`, `ChildCerts` an
 | `Pfx` | Only with Kerberos Auth serving a certificate that is not the installer's self-signed one: the one `.pfx` in `ChildCerts` whose name (without `.pfx`) is the certificate's subject or one of its DNS names, in any case. Otherwise blank, or taken from the fleet entry when Kerberos Auth is installed. |
 | `TrustStore` | Only when the connector was installed with trusted certificates (`TRUST_CERTS` is not empty). For a connector whose fleet entry sets `TrustStore`, the entry's folder: it wins over the generic `TrustedCerts`. Otherwise `TrustedCerts`, when that folder in the staging folder holds at least one `.pem`, `.cer` or `.crt` file. Otherwise blank. |
 | `Syslog` | `WS1_SYSLOG_HOSTNAME`, else `SYSLOG_CONFIGURATIONS` |
-| `InstallDir` | `INSTALL_DIR` without its `\Access Connector\` ending; blank when that is `C:\Program Files` (the default) |
+| `InstallDir` | `INSTALL_DIR` without its `\Access Connector\` ending (`\Workspace ONE Access\` for the earlier generation, since 1.7.0); blank when that is `C:\Program Files` (the default) |
 | `EnableFips` | `TRUE` when `FIPS_ENABLED` is `true`; otherwise blank |
 | The four `...Port` columns | Only a port that differs from the default (8080, 8090, 443, 8008) |
 | `ProxyHost`, `ProxyPort`, `ProxyUser`, `NonProxyHosts` | From `install.properties`, when `PROXY_HOST` is not empty |
@@ -387,8 +497,11 @@ What was found and what to do, joined with `; `, in this order:
 
 | Note | Meaning |
 |---|---|
-| `installed <version>` | The version on the connector |
-| `no Access Connector found` | No uninstall entry and no connector service was found |
+| `installed <version>` | The version on the connector; since 1.7.0 `installed <version> (Workspace ONE Access Connector)` for a connector of the earlier generation |
+| `no Access Connector found` | No connector product, no connector service and (since 1.7.0) no other connector-like product was found |
+| `<name> <version> found: another product, not a connector this tool upgrades` | (1.7.0) No connector product, but a product of the legacy family (`VMware Identity Manager Connector`). A run refuses that server: no connector installer upgrades it |
+| `a connector-like product this tool does not know is installed: <name> <version>` | (1.7.0) No connector product, but a product of VMware or Omnissa with `connector` in its name. A run refuses that server, with nothing touched |
+| `connector services are registered but no connector product: <names>` | (1.7.0) Connector services, or services that run from a connector folder, without a product, as an uninstall that was cut short or still waits for a restart can leave them. A run refuses that server until they are gone |
 | `tenant <host>` | The Access tenant it is registered with |
 | `fill: <columns>` | Required columns that are still blank: `Installer`, `ConfigFile`, `Services`, and `ServiceAccount` when Kerberos Auth or Virtual App is installed. The import refuses the row until they are filled in. Optional columns are never listed here. |
 | `set Pfx if a PFX is used: without one the installer makes a self-signed certificate` | Kerberos Auth is installed and no PFX was matched or taken from the fleet entry. Left out when the self-signed note below is given. |

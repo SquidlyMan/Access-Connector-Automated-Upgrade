@@ -38,7 +38,9 @@ Before pointing the fleet file at a new installer, read Omnissa's release notes 
 - whether a new `es-config.json` must be generated for the upgrade (Omnissa's release notes for 26.05 say so; Getting Started, quick start, "What to have ready", says where to make one);
 - which custom settings have to be supplied again.
 
-The tool installs what you give it. It does not check compatibility with the Access service, or Omnissa's supported upgrade path: given an older connector, it runs the new installer as an upgrade whatever the gap. When your connectors' version is not among those the new version can be upgraded from, upgrade through one that is, one run per step (Getting Started, 14.18). Omnissa's 24.12 upgrade guide says that Access does not support mixing versions of the User Auth service: upgrade every User Auth connector of a tenant in the same change window.
+The tool installs what you give it. It does not check compatibility with the Access service. Up to 1.6.0 it does not check Omnissa's supported upgrade path either: given an older connector, it runs the new installer as an upgrade whatever the gap. When your connectors' version is not among those the new version can be upgraded from, upgrade through one that is, one run per step (Getting Started, 14.18). Omnissa's 24.12 upgrade guide says that Access does not support mixing versions of the User Auth service: upgrade every User Auth connector of a tenant in the same change window.
+
+Since 1.7.0 (built and tested offline; on lab connectors in reads and dry runs, on 2026-12-15 in three real runs that took one connector step by step from 22.09.1.25 to 26.10, and on 2026-12-15 and 2026-12-16 in two real runs that uninstalled two connectors on 21.08.0.1 and installed them fresh) the tool checks the path against `FleetDeploy/upgrade-paths.psd1`, which holds the supported upgrade paths as data: for each installer version, the installed versions it upgrades in place. An older connector with no listed direct upgrade to the group's installer is refused, with nothing touched, and a dry run's ROUTE section shows, per connector, the path and how many runs it takes, before anything is changed. The same file holds the versions the hotfix is for and the last connector version an on-premises Access release supports (a run that installs a version above it gets a warning, never a stop: the tool cannot tell whether a tenant is on-premises). Keep the file current: when Omnissa publishes a release, add its entry from the release notes, and write in it who confirmed the change and when. Without the file the tool checks no path, as up to 1.6.0. How It Works describes the rule.
 
 ### Settings the tool carries
 
@@ -49,7 +51,7 @@ The tool installs what you give it. It does not check compatibility with the Acc
 | Kerberos certificate | Yes (`Pfx`), and put back after an upgrade |
 | Syslog target | Yes (`Syslog`) |
 | Outbound proxy, custom ports, install folder, FIPS mode | Yes, since 1.4.0 (`ProxyHost` and the rest; see the Fleet File Reference). Not yet proven by a real run. |
-| Java memory or other hand edits to service files | No. Reapply by hand after an upgrade. |
+| Java memory or other hand edits to service files | No. Reapply by hand after an upgrade. `-ForceUninstallAndReinstall` (1.7.0) keeps nothing but what the fleet entry names and the configuration file; its ROUTE lists what is lost. |
 
 ## 2. Choose the route per environment
 
@@ -74,6 +76,7 @@ One staging folder per trust boundary. Each holds the tool and that boundary's f
     FleetDeploy\
         Invoke-AccessConnectorUpgrade.ps1
         Invoke-ConnectorUpgradeLocal.ps1
+        upgrade-paths.psd1
         fleet.psd1
         FleetLogs\
     Silent Install\Install-AccessConnector.ps1
@@ -83,7 +86,7 @@ One staging folder per trust boundary. Each holds the tool and that boundary's f
     TrustedCerts\
 ```
 
-Keep the two scripts in `FleetDeploy` and the wrapper identical in every copy. Update all copies together. Since 1.5.5 the wrapper carries the same version as the two `FleetDeploy` scripts, so `-Help` on each shows whether a copy is complete.
+Keep the two scripts and `upgrade-paths.psd1` in `FleetDeploy`, and the wrapper, identical in every copy. Update all copies together. Since 1.5.5 the wrapper carries the same version as the two `FleetDeploy` scripts, so `-Help` on each shows whether a copy is complete. `upgrade-paths.psd1` (1.7.0) is data, not a script: a copy without it still runs, but checks no upgrade path, and refuses `-ForceUninstallAndReinstall` and `StepInstallers` before anything is contacted. The installers of in-between versions, for connectors you take forward step by step, can go in `Installers` too; the fleet file names them under `StepInstallers`, relative to the staging root.
 
 ### Several domains or forests
 
@@ -107,6 +110,7 @@ Where domains do not trust each other, a file share in one is usually not readab
 - Where neither exception can be had (a domain Group Policy puts the policy back at the next refresh, change control does not allow it, or the security team is alerted when it changes), decide beforehand whether the run is to accept the record with `-AllowPasswordsInEventLog`, and plan to change the configuration file, PFX, service account and proxy passwords afterwards ([Security](Security.md#when-the-policy-cannot-be-lifted--allowpasswordsineventlog)). `-Yes` does not accept it.
 - Sysmon or endpoint security software that records process command lines keeps the passwords too, whatever the tool does; it cannot see them. If the connectors run such software, treat the passwords as recorded and plan to change them after the run.
 - If the connectors run an endpoint-protection product with a firewall of its own, open port 22 there as well, for `C:\Windows\System32\OpenSSH\sshd.exe`: it can drop SSH while Windows Firewall lets it in and ping still answers.
+- Decide whether Windows Firewall is to be on. The limit that `-AllowFrom` sets, by hand or through the GPO below, is a Windows Firewall rule: it holds only where Windows Firewall is on for the profile of the connector's network, and where Group Policy does not ignore local rules. Where it is off, port 22 is open to every address that can reach the server. `Install-OpenSSHServer.ps1` never turns the firewall on; since 1.0.5 it says which it found (`In force`, `NOT in force` with a warning, or `local rules not in force`), on screen and in its audit line ([Security](Security.md#the-set-up-scripts-in-prerequisites)). On a connector, `Get-NetFirewallProfile -PolicyStore ActiveStore | Format-Table Name, Enabled` shows it.
 
 ### Many connectors: Deploy-OpenSSH-GPO.ps1
 
@@ -122,25 +126,25 @@ $ou = 'OU=Access Connectors,DC=example,DC=local'
 ```
 
 3. Run the same command without `-WhatIf`. It shows the plan again and goes on only when you type `YES` (`-Yes` instead, for a run with nobody at the keyboard). It refuses to run without `-AllowFrom`, unless you add `-AllowFromAnyAddress`: a computer where the GPO installs OpenSSH Server then accepts port 22 from any address, through the install's own firewall rule. Rules limited before stay as they are. It writes the payload, a small startup wrapper and a settings file with the keys and networks into the GPO's own folder in SYSVOL, registers the startup script, checks all of it and links the GPO last. If a step fails, a GPO made in that run is deleted again, so nothing is left linked but empty.
-4. Restart the connectors when it suits you: a startup script runs only while a computer starts, and `gpupdate` alone does not run it. One restart is enough on Windows Server. Then, elevated on each connector, `gpresult /r /scope computer` must list the GPO under Applied Group Policy Objects. The payload's own logs are in `C:\ProgramData\ssh\logs` there, except when payload 1.0.3 or later found that folder not safe to use and stopped (Troubleshooting, `C:\ProgramData\ssh is not safe to use`); its audit log holds the host key fingerprint as `hostKey=` (Getting Started, section 4.6).
+4. Restart the connectors when it suits you: a startup script runs only while a computer starts, and `gpupdate` alone does not run it. One restart is enough on Windows Server. Then, elevated on each connector, `gpresult /r /scope computer` must list the GPO under Applied Group Policy Objects. The payload's own logs are in `C:\ProgramData\ssh\logs` there, except when payload 1.0.3 or later found that folder not safe to use and stopped (Troubleshooting, `C:\ProgramData\ssh is not safe to use`); its audit log holds the host key fingerprint as `hostKey=` (Getting Started, section 4.6). Since payload 1.0.5 the audit line also holds the firewall state the run read, `firewallProfiles=` and `firewall=` (which says `NOT in force` where Windows Firewall is off, and `local rules not in force` where Group Policy ignores them), and the warnings, `warnings=` and `warn=`; each warning is also a `[WARN]` line in the error log beside it. An error log after a startup run is then not a failure by itself: read `outcome=` in the audit line.
 5. To change the keys or a setting later, run it again with every setting: a rerun replaces the GPO's settings, and its plan lists what changes. For another OU, give it a GPO of its own with `-GpoName`: the script refuses a GPO that is linked to another OU as well, unless you add `-AllowOtherLinks`.
 
 Keys are only added. A key taken out of the GPO stays trusted on the computers that already ran it, until its line is deleted from `C:\ProgramData\ssh\administrators_authorized_keys` there; `Deploy-OpenSSH-GPO.ps1 -Help` (UNDOING IT) has a command for it. Removing the GPO, or its link, does not remove OpenSSH Server or the keys from a computer that already ran it.
 
 Run `Install-OpenSSHServer.ps1` by hand on one connector first, with the same settings: what only a computer can tell, such as a `-Source` folder that is not there, fails on that computer at every startup. Computers that take their updates from WSUS need Windows Update allowed for Features on Demand by policy, or a Features on Demand share the computer accounts can read, given as `-PayloadParameters @{ Source = '\\fileserver.example.local\FoD' }`.
 
-Version 1.0.0 of the script has run against one domain in the lab, for one OU, with `-WhatIf` first; two of its servers, which already had OpenSSH Server, applied the GPO at their next restart. On 2026-12-02 it updated that GPO, `-WhatIf` first, replacing the payload with `Install-OpenSSHServer.ps1` 1.0.2, and on 2026-12-03 with 1.0.3. On 2026-12-09 a server of that OU, already set up, ran payload 1.0.3 at a restart and changed nothing (that it was this GPO's payload is known by elimination; Validation Record). Version 1.0.1 of the deployer, and the payload 1.0.4 that ships with it, have not run against a domain yet; a plan made with them shows a new payload hash, and a GPO keeps the payload it has until the deployer runs again. Not yet run: `-PayloadParameters`, and a computer that installs OpenSSH Server through it. Since 1.0.2 the payload starts sshd only after the key, firewall and `sshd_config` steps; run by hand, that is proven on a first install and on a server where OpenSSH Server was installed but had never started, not yet through the GPO at startup. Over SSH with key sign-in, run the deployer on the domain's PDC emulator: the session has no network credentials, and on another domain controller `Get-ADDomain` failed with `Unable to contact the server` (Troubleshooting).
+Version 1.0.0 of the script has run against one domain in the lab, for one OU, with `-WhatIf` first; two of its servers, which already had OpenSSH Server, applied the GPO at their next restart. On 2026-12-02 it updated that GPO, `-WhatIf` first, replacing the payload with `Install-OpenSSHServer.ps1` 1.0.2, and on 2026-12-03 with 1.0.3. On 2026-12-09 a server of that OU, already set up, ran payload 1.0.3 at a restart and changed nothing (that it was this GPO's payload is known by elimination; Validation Record). Version 1.0.1 of the deployer has not run against a domain yet, and neither payload 1.0.4 nor the payload 1.0.5 that ships with 1.6.0 has run on a server; a plan made with a new payload shows a new payload hash, and a GPO keeps the payload it has (1.0.3 in the lab) until the deployer runs again. Until then its computers run that payload, which says `In force` where Windows Firewall is off and keeps its warnings in no log. Not yet run: `-PayloadParameters`, and a computer that installs OpenSSH Server through it. Since 1.0.2 the payload starts sshd only after the key, firewall and `sshd_config` steps; run by hand, that is proven on a first install and on a server where OpenSSH Server was installed but had never started, not yet through the GPO at startup. Over SSH with key sign-in, run the deployer on the domain's PDC emulator: the session has no network credentials, and on another domain controller `Get-ADDomain` failed with `Unable to contact the server` (Troubleshooting).
 
 ## 5. Take a safety net
 
-The tool keeps copies of the keytab and of the Kerberos Auth configuration before it changes them, and restarts the services if an install fails. It does not snapshot the server. For production connectors, take a virtual machine snapshot or backup before the change window and remove it once the connector is confirmed healthy.
+The tool keeps copies of the keytab and of the Kerberos Auth configuration before it changes them, and restarts the services if an install fails. It does not snapshot the server. For production connectors, take a virtual machine snapshot or backup before the change window and remove it once the connector is confirmed healthy. Before `-ForceUninstallAndReinstall` (1.7.0) the snapshot is the only way back: the tool has no rollback for an uninstall, and a snapshot does not restore services deleted in the Access console.
 
 ## 6. Run the change
 
 A sequence that has worked:
 
 1. **Verify everything.** `-Mode Verify`. Fix anything red before you start.
-2. **Dry run the tenant.** `-Tenant <name> -DryRun`. This proves every password and file before any service stops.
+2. **Dry run the tenant.** `-Tenant <name> -DryRun`. This proves every password and file before any service stops. Since 1.6.0 it goes on to every connector after one fails for a reason of its own, so one dry run shows each connector's result; it stops only where an account or password was refused (and, over SSH, before anything is asked, where a connector fails the sign-in check).
 3. **Upgrade the first connector only.** `-Tenant <name> -Connector <first host>`. Sign in through Access and confirm the tenant still works on the remaining connector while this one is down, and on this one when it is back.
 4. **Upgrade the rest of the tenant.** `-Tenant <name>`. Connectors already on the new version are skipped by the installer step.
 5. **Verify again.** `-Mode Verify`.
@@ -148,6 +152,17 @@ A sequence that has worked:
 7. **Test a sign-in** by each method the connector serves, including a Kerberos sign-in where Kerberos Auth is installed.
 
 Allow about ten minutes per connector. In testing each connector took between nine and eighteen minutes.
+
+### Older connectors (1.7.0)
+
+Built and tested offline; on lab connectors Verify, Discover, dry runs (over SSH and WinRM) and a command without `-DryRun` that stopped before `YES` for a step with `-Parallel`, on 2026-12-15 step by step for real on one connector without Kerberos Auth, over SSH, from 22.09.1.25 to 26.10, and on 2026-12-15 and 2026-12-16 an uninstall and fresh install for real on each of two connectors without Kerberos Auth, over SSH, from 21.08.0.1 to 26.05 and to 26.10 (Validation Record). Plan it in a lab first.
+
+1. **Read ROUTE of a dry run.** `-Tenant <name> -DryRun` reads each connector, read-only, before anything is changed (over SSH before anything is asked; over WinRM only with `-ForceUninstallAndReinstall`, after the sign-in, and otherwise ROUTE shows each group's plan) and shows, per connector, the version installed, the path to the group's installer, how many runs it takes, the hotfix, and what a real run does. A connector marked as stopping the run would stop a real run there, and the connectors after it are not attempted: settle it first, or leave it out with `-Connector`.
+2. **Choose a way on** for each connector that has no listed direct upgrade:
+   - **Step by step:** put the installers of the in-between versions under `Installers` and name them under `StepInstallers` at the top of the fleet file. Each run takes one listed in-place step per connector and ends `Success` with `RUN AGAIN`; check the connector, then run the same command again until the group's installer is installed. Not with `-Parallel` or `-Mode Stage`. On a Kerberos Auth connector a step below the group's installer may not get the PFX certificate back until the last step: take it out of the Kerberos method's service hosts first (RECOMMENDED says so).
+   - **Uninstall and install fresh:** `-ForceUninstallAndReinstall -Connector <host>`, one connector of a tenant per run, with a snapshot taken first. Add `-RemoveJava` to also uninstall a Java program installed inside the connector's own folder. ROUTE lists what is lost; record hand edits (Java memory in the service `.xml` files) first. A Kerberos Auth connector needs a `Pfx` in its fleet entry. If the uninstall needs a restart, the run stops before the install (`RestartNeeded`): restart the server yourself, then run the same command again.
+3. **Do the console steps yourself.** The tool does no Access console work. RECOMMENDED lists what the upgrade procedure says to do there: move the connector out of the services it runs, and before an uninstall, the vendor's step of deleting its services. In the lab on 2026-12-16 a connector whose two services had been deleted in the console that way came back after a run of `-ForceUninstallAndReinstall` (21.08.0.1 to 26.10.0.0, the same configuration file): one entry, both services active at the new version; after a run of 2026-12-15, a connector whose services were not deleted showed as one entry at its new version too, seen on 2026-12-16 (Validation Record). Tried once each, on connectors without Kerberos Auth.
+4. **For on-premises Access**, mind the warning: stop at the last connector version the path data names for your Access release.
 
 ### Faster, with more risk
 
@@ -175,6 +190,7 @@ It asks for the account the job runs as (a domain admin for a connector with Ker
 
 - **New server:** add it to the fleet entry and run the normal command with `-Connector <host>`. See Getting Started, section 10.
 - **Reinstall a broken connector:** `-ForceReinstall -Connector <host>`.
+- **An older connector with no listed direct upgrade (1.7.0):** step by step with `StepInstallers`, or `-ForceUninstallAndReinstall -Connector <host>` ([Older connectors](#older-connectors-170) above). `-ForceReinstall` acts only on a connector already on the installer's version.
 - **Add or remove a service on an installed connector:** change `Services` in its fleet entry and run with `-ForceReinstall`. Do not try a silent `msiexec ... REMOVE=<feature>`; it fails and damages the connector's saved settings (Engineering Notes).
 - **After removing Kerberos Auth:** disable the Active Directory user account named after that connector, which the vendor set-up created.
 
@@ -184,12 +200,12 @@ It asks for the account the job runs as (a domain admin for a connector with Ker
 |---|---|
 | Health report | `-Mode Verify` |
 | Fleet kept in a spreadsheet | Change the sheet; `-ImportFleet <file> -DryRun`, then without `-DryRun` |
-| Next connector release | New installer in `Installers`; update `Installer`, `InstallerVersion`, `ExpectVersionPrefix`; dry run; upgrade |
+| Next connector release | New installer in `Installers`; update `Installer`, `InstallerVersion`, `ExpectVersionPrefix`; with 1.7.0, add the release's supported upgrade paths to `upgrade-paths.psd1` from its release notes (who confirmed it, and when), if the tool's copy does not list it yet; dry run, and read ROUTE; upgrade |
 | Certificate renewal for Kerberos Auth | New PFX in `ChildCerts` (same or new file name in `Pfx`); `-Mode RepairCertificate -DryRun`, then without `-DryRun` |
 | Empty keytab | `-Mode RepairKeytab` |
 | Audit trail | Run with `-AuditLog <folder>` every time; one line is appended per run, naming the accounts used on the connectors (since 1.5.5 also for a run refused before it starts, an error the tool did not expect, or Ctrl+C) |
 
-Verify marks a certificate that has expired, so a scheduled `-Mode Verify` doubles as a certificate check. Since 1.5.1 its exit code is 1 when any connector could not be read or has a red line (a service down, the keytab empty or missing, a wrong certificate for a group with a `Pfx`), and the error log names what is red; a yellow line (nothing installed, a Java process without the patch flag) keeps exit code 0, so look at the output as well.
+Verify marks a certificate that has expired, so a scheduled `-Mode Verify` doubles as a certificate check. Since 1.5.1 its exit code is 1 when any connector could not be read or has a red line (a service down, the keytab empty or missing, a wrong certificate for a group with a `Pfx`), and the error log names what is red; a yellow line (nothing installed, a Java process without the patch flag; since 1.7.0 the flag only on a version the path data lists the hotfix for, and also a service of the other connector generation still registered) keeps exit code 0, so look at the output as well. Since 1.7.0 Verify also says what an upgrade to the group's installer takes, from the path data.
 
 ## 9. Rolling back
 
@@ -198,13 +214,14 @@ The tool does not downgrade a connector. If an upgrade leaves a connector unheal
 1. Read the message: it names each failed check. Many have a direct fix (`RepairKeytab`, `RepairCertificate`, a restart).
 2. If the installer itself failed, the tool has already restarted the services that were running before. Check with `-Mode Verify`.
 3. If the connector cannot be recovered, restore the snapshot or backup from step 5, or uninstall and clean install the previous version by pointing a fleet entry at the previous installer.
+4. After `-ForceUninstallAndReinstall` (1.7.0) there is no old installation to go back to: if the install failed, the message says that no connector is installed; fix the cause and run the same command again, which installs fresh, or restore the snapshot.
 
 Because the run stops at the first unhealthy connector, the tenant's other connectors are still on the old version and still serving.
 
 ## 10. Keeping the tool itself up to date
 
 1. Pull the new version of this repository.
-2. Copy `FleetDeploy/Invoke-AccessConnectorUpgrade.ps1`, `FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1` and `Silent Install/Install-AccessConnector.ps1` to every staging folder, keeping the previous files as dated backups. Copy the spreadsheet templates (`FleetDeploy/fleet.example.xlsx`, `fleet.example.csv`) as well if you use them.
+2. Copy `FleetDeploy/Invoke-AccessConnectorUpgrade.ps1`, `FleetDeploy/Invoke-ConnectorUpgradeLocal.ps1`, `FleetDeploy/upgrade-paths.psd1` (since 1.7.0) and `Silent Install/Install-AccessConnector.ps1` to every staging folder, keeping the previous files as dated backups. Without `upgrade-paths.psd1` beside them the scripts check no upgrade path; if you added entries to your copy, compare it with the new one before you replace it. Copy the whole `Silent Install` folder of the same release: since 1.7.0 the helper refuses a job that an `Install-AccessConnector.ps1` of an earlier release cannot take. Copy the spreadsheet templates (`FleetDeploy/fleet.example.xlsx`, `fleet.example.csv`) as well if you use them.
 3. Run `-Help` to confirm the version (since 1.5.5 the wrapper's `-Help` shows the same version as the two `FleetDeploy` scripts), then `-Mode Verify`.
 
 Do not update the scripts while a run is in progress.

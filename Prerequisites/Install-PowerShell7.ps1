@@ -27,7 +27,7 @@ param(
     [int]$RetryDelaySeconds  = 10,
     [int]$NetworkWaitSeconds = 30,
     # For Install-PowerShell7.cmd, which reads it from its own arguments and passes it on: the
-    # launcher then does not wait for a key after a failure. The script never waits.
+    # launcher then never waits (as with any argument). The script never waits.
     [switch]$NoPause,
     [switch]$Help,
 
@@ -40,7 +40,7 @@ param(
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1: drawing a progress bar slows web requests to a crawl.
 $ProgressPreference = 'SilentlyContinue'
-$script:Version   = '1.0.2'
+$script:Version   = '1.0.3'
 $script:Name      = 'Install-PowerShell7.ps1'
 $script:UiWidth   = 78
 $script:Started   = Get-Date
@@ -160,7 +160,7 @@ function Show-Help {
     Write-UiParam '-MaxAttempts <n>' 'Tries for each web request, and for msiexec while another installation is running (1618). 1 to 20. Default 4.'
     Write-UiParam '-RetryDelaySeconds <n>' 'Pause before the second try; it grows with each try, and is three times longer when GitHub limits the request rate (HTTP 403 or 429). 0 to 600. Default 10.'
     Write-UiParam '-NetworkWaitSeconds <n>' 'Before downloading, wait up to this long for github.com to resolve (useful in a startup script). 0 = do not wait. Not used behind a proxy, or when the package comes from -MsiSource. Default 30.'
-    Write-UiParam '-NoPause' 'For Install-PowerShell7.cmd: do not wait for a key after a failure or a restart code (see STARTING IT). The script itself never waits; it accepts the switch so that the launcher can pass it on.'
+    Write-UiParam '-NoPause' 'For Install-PowerShell7.cmd: never wait (see STARTING IT). The launcher already never waits when it is given arguments, -NoPause among them, so the switch is kept for command lines that have it. The script itself never waits; it accepts the switch so that the launcher can pass it on.'
     Write-UiParam '-Help' 'Show this help.'
     Write-UiSection 'EXAMPLES'
     Write-UiCaption '# Install or update: double-click the launcher, or run it from cmd.exe'
@@ -190,8 +190,8 @@ function Show-Help {
     Write-UiSection 'STARTING IT'
     Write-UiText 'Install-PowerShell7.cmd starts this script in 64-bit Windows PowerShell with the execution policy bypassed for that one process; the computer''s own policy is not changed. An execution policy set by Group Policy still applies and wins over the bypass: then sign the script, or ask for the policy to change.'
     Write-UiText 'That is why the examples go through the launcher or -ExecutionPolicy Bypass. Started as .\Install-PowerShell7.ps1, the script runs only where the policy allows it: Windows 10 and 11 allow no script by default (Restricted), and RemoteSigned, the default on Windows Server, refuses a downloaded copy until Unblock-File (or Unblock in the file''s Properties) clears it.'
-    Write-UiText 'Double-clicked, the launcher asks Windows for elevation when needed. Started from cmd.exe or PowerShell with arguments (.\ in front works in both), it passes them to the script unchanged and does not ask for elevation: to install that way, start it from an elevated window. /? shows this help.'
-    Write-UiText 'When the script does not succeed (an exit code other than 0, 3010 or 1641), or the launcher cannot start it, the launcher waits for a key before it ends, so that a window opened by double-click stays open until the error is read. After 0 it ends at once, and the run log holds the result. After 3010 or 1641 (installed, a restart is needed) it says to restart Windows, and waits for a key when it was started without arguments (double-clicked). It never waits when it runs as SYSTEM (a startup script or a task), or with -NoPause (the launcher also takes -NoPa and -NoPause:$true, by the first four characters). Either way it passes the exit code back. In a scheduled task, startup script or deployment tool, start the .ps1 directly as in the last example.'
+    Write-UiText 'Started without arguments in a window without administrator rights (double-clicked, typed in a console, or started by a script), the launcher asks Windows for elevation. The work then runs in a new, elevated window, and the window or script that started the launcher waits until that window closes, then passes its exit code back; closing the elevated window with its close button instead returns -1073741510, not the script''s exit code. When Windows does not start the elevated window (the prompt is declined, for example), or starts it without a handle to wait on, the launcher says so and returns 1. Started from cmd.exe or PowerShell with arguments (.\ in front works in both), it passes them to the script unchanged and does not ask for elevation: to install that way, start it from an elevated window. /? shows this help.'
+    Write-UiText 'The launcher waits only in a window of its own: the elevated window it opened, or one that Explorer opened to run it without arguments (a double-click, which it reads from the process table; when that cannot be read, or Windows PowerShell is missing, the window is not taken for its own). There, after 0 it keeps the window open for up to 60 seconds, or until a key is pressed, so that the result can be read (with its input redirected, that wait ends at once, silently); after 3010 or 1641 (installed, a restart is needed) it says to restart Windows and waits for a key; and after any other exit code, or when the script is not beside it, it waits for a key, so that the error can be read. It never waits anywhere else: typed in a console, from a script or PowerShell, in a scheduled task or by Group Policy, with arguments, as SYSTEM, or with -NoPause (the launcher also takes -NoPa and -NoPause:$true, by the first four characters). So a console or a script that starts it without arguments and without administrator rights is held up until the elevated window closes: up to 60 seconds after a success, or until a key is pressed there after a failure or a restart code. Either way it passes the exit code back. In a scheduled task, startup script or deployment tool, start the .ps1 directly as in the last example.'
     Write-UiText 'Not over SSH. Replacing PowerShell 7 over SSH can end the session and stop the install half-way, especially when the OpenSSH default shell is pwsh. So a run inside an SSH session (SSH_CONNECTION or SSH_CLIENT is set, or sshd is among its parent processes) installs and updates nothing: it stops with exit code 1 before it looks up a release, reads -MsiSource or downloads anything, also when PowerShell 7 is already current, and says so in the error log and the audit log. Run it at the console, by Remote Desktop, or through WinRM (Enter-PSSession or Invoke-Command) instead. -CheckOnly works over SSH.'
     Write-UiText 'Every parameter is named, with a dash. A word the script does not know (checkonly, or /CheckOnly as cmd.exe programs spell switches) stops the run before anything is done, and so does a quoted folder ending in a backslash that swallowed the rest of the command line; one at the very end is read as the folder it names.'
     Write-UiSection 'OUTPUT'
