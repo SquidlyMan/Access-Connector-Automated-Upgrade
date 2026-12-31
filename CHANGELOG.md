@@ -2,6 +2,13 @@
 
 Versions are those of `Invoke-AccessConnectorUpgrade.ps1` and `Invoke-ConnectorUpgradeLocal.ps1`, which are released together, and since 1.5.5 of `Install-AccessConnector.ps1` too.
 
+## 1.7.2 - 2026-12-30
+
+Documents only; what a run does is unchanged.
+
+- **SSH from a Windows admin machine: the health report and a dry run are proven.** On 2026-12-28, 1.7.1 ran `-Mode Verify` against eight connectors of four groups across two domains, and a dry run of one connector, over SSH from Windows (PowerShell 7.6.11, the Windows OpenSSH client, key given with `-SshKey`, staging folder on a network share). Both ended with exit code 0. README, the Getting Started guide, the AI guide and the Validation Record now say so. A real install over SSH from Windows, the other SSH modes from Windows, and SSH from Linux are still built, not proven.
+- **Scripts on a network share refused as "not digitally signed".** PowerShell 7 on Windows refused to start the tool from a staging folder on a share (`\\server\share`). The Getting Started error table now names that cause and the way round it: start the tool as `pwsh -ExecutionPolicy Bypass -File .\Invoke-AccessConnectorUpgrade.ps1 ...`, which relaxes the policy for that process only.
+
 ## 1.7.1 - 2026-12-19
 
 Wording only; what a run does is unchanged.

@@ -1047,7 +1047,7 @@ The exit code is 0 when every selected connector succeeded and 1 otherwise, so a
 
 | What you see | What to do |
 |---|---|
-| "... is not digitally signed. You cannot run this script on the current system" | Windows blocked the scripts of a downloaded ZIP. Unblock them (section 6), or start PowerShell as `pwsh -ExecutionPolicy Bypass`. |
+| "... is not digitally signed. You cannot run this script on the current system" | Windows blocked the scripts of a downloaded ZIP, or of a staging folder on a network share (`\\server\share`). Unblock a ZIP (section 6), or start the tool as `pwsh -ExecutionPolicy Bypass -File .\Invoke-AccessConnectorUpgrade.ps1 ...`, which relaxes the policy for that process only. |
 | `ssh ... Permission denied` or a password prompt in your own test | The key is not accepted, or the account does not exist on that server (SSH gives the same answer). Check the account name, then recheck section 4.4 and the `icacls` line. |
 | "The SSH sign-in check failed on ... connector(s)" | The run stopped before it asked anything; nothing was changed. The line above it, one per connector, says why, with a hint when SSH's reason suggests one (next rows). Fix the sign-in, or leave those connectors out: the message names the others for `-Connector`. |
 | "cannot reach <host> over SSH: ... Permission denied (publickey)" | The connector refused the sign-in: the account does not exist there, or its key was not accepted, and SSH does not say which. Check the account name first (`SshUser` in the fleet file, or `-SshUser`): an `Invalid user` event in the connector's `OpenSSH/Operational` event log means it does not exist. Then the key: name it with `-SshKey`, or add it to the SSH settings file (section 4.7). The hint ends with `Test by hand:` and the command to copy, such as `ssh administrator@<host> hostname` (section 4.6). |
@@ -1183,7 +1183,7 @@ Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
 - A connector server can be the admin machine once PowerShell 7 is installed on it. Install or update it there at the console or by Remote Desktop: `Install-PowerShell7.ps1` refuses to run over SSH (section 13). If that server is also in the fleet file, the tool reaches it through its own SSH server, like any other connector. That has not been tried: do that connector last, on its own with `-Connector`, or from another machine.
 - On Linux, the message that names another copy of the staging folder finds only copies listed as full paths under `StagingFolders` in the fleet file. On macOS it also looks under `/Volumes`, and on Windows on every drive.
 
-**Status:** SSH is proven from a Mac, and WinRM from a Windows machine (Kerberos Auth: 5.2). Not yet proven: SSH from a Windows or Linux admin machine, and a connector server running the tool against itself.
+**Status:** SSH is proven from a Mac, the health report (`-Mode Verify`) and a dry run over SSH also from a Windows machine, and WinRM from a Windows machine (Kerberos Auth: 5.2). Not yet proven: a real install and the other SSH modes from a Windows admin machine, SSH from a Linux admin machine, and a connector server running the tool against itself.
 
 ### 14.2 SSH is not allowed on the connector servers
 
@@ -1254,7 +1254,7 @@ Test-WSMan connector1.example.local
 
 - Always name the group with `-Tenant`. An SSH run of every group stops at its sign-in check, before it asks anything, because the WinRM-only connectors do not answer over SSH ("cannot reach ... over SSH"). A WinRM run of every group would also take the SSH group's Kerberos Auth connectors over WinRM, which in testing worked only with Microsoft's `spn_prefix` value on the admin machine, and for dry runs only (section 5.2).
 - The repair modes reach only the SSH group.
-- SSH modes from a Windows admin machine are not yet proven. The proven pair is a Mac for the SSH group and a Windows machine for the WinRM group; both can work from one staging folder on a share.
+- Over SSH from a Windows admin machine, only the health report (`-Mode Verify`) and a dry run are proven so far. The proven pair for changes is a Mac for the SSH group and a Windows machine for the WinRM group; both can work from one staging folder on a share.
 
 **Status:** each route is proven on its own (14.1, 14.2); both for one fleet file have not been run.
 
@@ -2153,7 +2153,7 @@ pwsh ./Invoke-AccessConnectorUpgrade.ps1 -Mode Verify -AuditLog ./logs/ `
 - The two `FleetDeploy` scripts and `Install-AccessConnector.ps1` must be the same version. Update every copy of the staging folder at the same time, and not while a scheduled job (14.8) is still waiting on a connector.
 - When an admin or an admin machine leaves, delete its key's line from `C:\ProgramData\ssh\administrators_authorized_keys` on every connector. Neither script removes a key, and a key taken out of the GPO stays trusted on the connectors that already ran it. `Deploy-OpenSSH-GPO.ps1 -Help` (UNDOING IT) has a command to run on each connector.
 
-**Status:** not yet run: SSH modes from a Windows machine, several admins at once, and updating by `git pull`.
+**Status:** not yet run: SSH modes from a Windows machine other than the health report and a dry run, several admins at once, and updating by `git pull`.
 
 ### 14.32 Connectors hardened to a security baseline
 

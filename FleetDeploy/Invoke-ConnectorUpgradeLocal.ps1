@@ -35,7 +35,7 @@ param(
     [switch]$Help
 )
 
-$script:Version  = '1.7.1'
+$script:Version  = '1.7.2'
 $script:UiWidth  = 78
 $script:Name     = 'Invoke-ConnectorUpgradeLocal.ps1'
 $script:Started  = Get-Date
